@@ -1508,6 +1508,7 @@ straddle (block の末尾をまたぐ 32-bit 命令):
 
 - 位置 NH-1 から始まる 32-bit 命令は、その block では出さず、下半分を carry `{lo, pc, ftq, foff, exc, deny}` に入れる。carry と結合するのは、次の block の `start_pc` が carry の pc+2 (= 次の整列 block の先頭) と等しいときだけである。等しくない block が来たら carry を捨てる (FQ2 により、その block は redirect の後のものなので、捨てるのが正しい)。
 - straddle 命令の op は、下半分がある block の `(ftq, foff=NH-1)` を持つ。
+- 【決定】(Phase 16 P1.5) straddle する direct の CFI (BR、JAL、JAL_CALL) は block の exit として予測できる。bpu は、straddle する taken exit (`exit_foff = NH-1` で 16-bit でない。BTB の slot に `s_rvc` を持たせた) の block に `pred.str` を立て、その次に carry block (`pred.carry`) を enqueue する。carry block は次の整列 block を fetch するだけで自分の op を持たず、同じ target へ exit し、学習しない (ftq は update を出さない)。taken の block の bubble のサイクルに enqueue するので、ふつうの taken exit と同じ 1 bubble で済む。extract は carry block で carry の op だけを出し、その op が予測 exit なら `pred_taken` を付ける。種別は下半分だけで決まるので (`pd.cfi[NH-1]` は direct の CFI か NONE、`pd.str` が straddle を示す) x0 で検査し、target は上半分が要るので検査せず BRU に任せる。JALR の straddle は予測しない (V4)。理由: op の持ち主を下半分の block のままにすれば、PC の再構成 (base + foff) も BRU の照合も変わらない。次の block の入口で予測する案 (op を次の block の entry に持たせる) は、foff の範囲の外の PC を表す仕掛けが backend まで要る。
 - 【決定】op の fault は、op のバイトが属する各部分の fault を、program order の前の部分から順に見て最初のものとする。具体的には、まず下半分 (その block の `exc` と、属する granule の PMP 拒否) を見て、無ければ上半分 (次の block の `exc` と granule の拒否) を見る。上半分による fault の tval は上半分の VA (= pc+2) とし、epc は pc とする。block 内の 32-bit 命令が 2 つの granule にまたがる場合も同じ規則に従う。理由: 特権仕様は「fault を起こした部分のアドレス」を tval とする。旧コアは、straddle の上半分と slot-1 の dword について fault ビットを見ておらず、`fb_ifault[tail+1]` を 0 に固定していた (推定の cross-page の穴、`heliodor_core.veryl:1204-1207, 3864-3867`)。新コアは op ごとに、自分のバイトが覆う部分すべての fault を合流させるので、この穴は構造的に生じない。
 - fault を持つ op を 1 つ出したら、extract は次の flush まで出力を止める。fault op の `insn` は 0 とする (比較対象外、§5.12)。
 
@@ -1518,7 +1519,7 @@ straddle (block の末尾をまたぐ 32-bit 命令):
 | V1. 予測 exit の `exit_foff` が命令の開始である | exit を消す (fall-through) | 整列 block の末尾 |
 | V2. exit の位置にある命令が CFI である | exit を消す | 同上 |
 | V3. exit が直接分岐 (BR/JAL 系) なら `target == pc+imm` | target を訂正する (taken のまま) | `pc+imm` |
-| V4. exit が straddle 命令でない | exit を消す。straddle する CFI は block の exit にしない | 整列 block の末尾 (carry で結合する) |
+| V4. exit が straddle 命令でない。ただし `pred.str` があり direct の CFI なら straddle の exit を認める (carry block が続く) | exit を消す | 整列 block の末尾 (carry で結合する) |
 | V5. exit より前 (exit が無ければ block 全体) に、予測されていない JAL が無い | 最初の JAL を exit にする | その target |
 | V6. exit の種別が pd と一致する (例: RET と予測した命令が ret の形をしている) | `res.exit_kind` を pd に合わせる。target は backend が検証する | 出さない |
 
@@ -1537,7 +1538,7 @@ straddle (block の末尾をまたぐ 32-bit 命令):
 - 不正な RVC: `c_expander` が illegal を出した lane は、`insn` を不正命令として decode させ、illegal-instruction の tval を `cinsn` (16 bit) にする。旧コアは命令を 32'h0 に置き換えていたため tval が 0 になっていた (`heliodor_core.veryl:1221`)。この差は trace diff の MASK 項目にする (D4)。
 - fetch fault の op は、§5.5 のとおりこの境界で class ビットを捨て、`NONE` に例外を付けた op になる。
 - `pc` は XOp に載せて decode まで運ぶ (decode は使わない、§R.2)。decode より後の op は `(ftq, foff)` だけを運ぶ。PC の読み手は §F.3 の【決定】のとおり。
-- JAL の target は、V3 と V5 によって通常は front end で確定しており、mispredict しない。例外は block の末尾をまたぐ (straddle する) JAL である: V4 により straddle する CFI は exit にならないので、未予測のまま出て、BRU の resolve で mispredict として直る (M1b で判明)。どちらの場合も link の計算に PC が要るので `fu_bru` で実行する (§X.8 の【決定】)。
+- JAL の target は、V3 と V5 によって通常は front end で確定しており、mispredict しない。例外は block の末尾をまたぐ (straddle する) JAL である: BTB が学習するまでは未予測のまま出て、BRU の resolve で mispredict として直る (M1b で判明)。学習した後は carry block で予測する (§F.7、Phase 16 P1.5) が、target は BRU が照合する。どちらの場合も link の計算に PC が要るので `fu_bru` で実行する (§X.8 の【決定】)。
 
 ### F.9 redirect の消費と正しさの網
 

@@ -17,6 +17,10 @@
 /// - bp_btb has BTB_LAT = 1: the sequential successor is looked up
 ///   speculatively and dropped when the block turns out taken, one bubble
 ///   per taken block; the ftq depth hides it
+/// - a taken exit that straddles into the next aligned block is followed
+///   by a carry block for that next block, enqueued in the bubble cycle, so
+///   it costs no more than any taken exit. The carry block owns no op and
+///   trains nothing; the straddling op stays in the block it starts in
 /// - a return target comes from the stack at the prediction stage, so the
 ///   table stores none for it
 /// - a held block re-reads the table instead of freezing its result: the
@@ -85,6 +89,9 @@ pub module bpu::<CFG: core_cfg> #(
     var r_top : logic    <64>;
     var r_ckpt: RasCkpt      ;
     var hist_q: logic<HIST_W>; // path history after the fired blocks
+    var cry_q   : logic        ; // a carry block is to be enqueued before p1
+    var cry_pc_q: logic    <64>;
+    var cry_tg_q: logic    <64>;
 
     // Prediction of the block in p1: a return takes the stack top.
     let ret : logic     = is_pop(b_pred.exit_kind);
@@ -98,8 +105,10 @@ pub module bpu::<CFG: core_cfg> #(
     let base  : logic<64> = p1_pc_q & ~((CFG::FETCH_BYTES - 1) as 64);
     let x_pc  : logic<64> = base + {pred.exit_foff, 1'b0};
     let ret_pc: logic<64> = x_pc + (if b_rvc ? 64'd2 : 64'd4);
+    let x_str : logic     = pred.exit_v && pred.exit_foff == (NH - 1) as FOFF_W && !b_rvc;
 
-    let enq_v: logic = p1_v_q && !i_rcv.valid;
+    let cry_v: logic = cry_q && !i_rcv.valid;
+    let enq_v: logic = p1_v_q && !i_rcv.valid && !cry_q;
     let fire : logic = enq_v && i_enq_ready;
     let taken: logic = fire && pred.exit_v;
 
@@ -109,9 +118,8 @@ pub module bpu::<CFG: core_cfg> #(
     let rk   : CfiKind         = i_rcv.pd.cfi[i_rcv.foff] as CfiKind;
     let rapp : logic           = i_rcv.apply && i_rcv.taken;
     // The keep point is a 16-bit op when the next halfword starts an
-    // instruction (or it is the block's last halfword: a 32-bit op there is
-    // carried and owned by the next block).
-    let rrvc : logic           = i_rcv.foff == NH - 1 || i_rcv.pd.start[i_rcv.foff + 1];
+    // instruction; at the last halfword the predecode says.
+    let rrvc : logic           = if i_rcv.foff == NH - 1 ? !i_rcv.pd.str : i_rcv.pd.start[i_rcv.foff + 1];
     let rbase: logic  <64>     = i_rcv.start_pc & ~((CFG::FETCH_BYTES - 1) as 64);
     let rx_pc: logic  <64>     = rbase + {i_rcv.foff, 1'b0};
     let rhist: logic  <HIST_W> = if rapp ? hist_push(rck.hist, rx_pc, i_rcv.pc) : rck.hist;
@@ -229,7 +237,13 @@ pub module bpu::<CFG: core_cfg> #(
             p1_pc_q = 64'd0;
             nxt_q   = 64'd0;
             hist_q  = 0;
+            cry_q   = 1'b0;
         } else {
+            if i_rcv.valid || (cry_v && i_enq_ready) {
+                cry_q = 1'b0;
+            } else if taken && x_str {
+                cry_q = 1'b1;
+            }
             if i_rcv.valid {
                 hist_q = rhist;
             } else if taken {
@@ -248,13 +262,32 @@ pub module bpu::<CFG: core_cfg> #(
         }
     }
 
-    assign o_enq_valid       = enq_v;
-    assign o_enq.start_pc    = p1_pc_q;
-    assign o_enq.pred        = pred;
+    always_ff {
+        if taken {
+            cry_pc_q = seq_pc(p1_pc_q);
+            cry_tg_q = pred.target;
+        }
+    }
+
+    var e_pred: BlockPred;
+    always_comb {
+        e_pred = pred;
+        e_pred.str = x_str;
+        if cry_q {
+            e_pred           = 0 as BlockPred;
+            e_pred.exit_v    = 1'b1;
+            e_pred.target    = cry_tg_q;
+            e_pred.carry     = 1'b1;
+        }
+    }
+
+    assign o_enq_valid       = cry_v || enq_v;
+    assign o_enq.start_pc    = if cry_q ? cry_pc_q : p1_pc_q;
+    assign o_enq.pred        = e_pred;
     var e_meta: BpMeta;
     var e_ckpt: BpCkpt;
-    assign e_meta.dir        = d_meta;
-    assign e_meta.btb        = b_meta;
+    assign e_meta.dir        = if cry_q ? 0 as DirMeta : d_meta;
+    assign e_meta.btb        = if cry_q ? 0 as BtbMeta : b_meta;
     assign e_ckpt.hist       = hist_q;
     assign e_ckpt.ras        = r_ckpt;
     assign o_enq.meta        = e_meta as PredMeta;

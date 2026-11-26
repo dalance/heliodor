@@ -32,7 +32,8 @@ MIS = [("cm.mispred", "all retired"), ("cm.mis_br", "conditional"), ("front.btb.
        ("cm.mis_jal", "JAL (straddling)"), ("cm.mis_jalr", "indirect JALR"), ("cm.mis_ret", "return"),
        ("front.pdr.V5", "predecode: JAL not in BTB"), ("front.pdr.V3", "predecode: wrong direct target"),
        ("front.pdr.V1", "predecode: exit not on a start"), ("front.pdr.V2", "predecode: exit not a CFI"),
-       ("front.pdr.V4", "predecode: straddling exit"), ("front.dir.mis", "trained blocks with a wrong direction"),
+       ("front.pdr.V4", "predecode: straddling exit"), ("front.carry", "straddling exits predicted (not a miss)"),
+       ("front.carry_nop", "  carry blocks with nothing to carry"), ("front.dir.mis", "trained blocks with a wrong direction"),
        ("front.dir.alloc", "  of which allocated a TAGE entry"), ("front.dir.afail", "  of which found none free")]
 
 

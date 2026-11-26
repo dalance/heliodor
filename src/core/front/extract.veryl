@@ -27,6 +27,10 @@
 ///   (tval pc + 2). A carried op precedes every op of the block it joins,
 ///   so it always takes lane 0 and the other ops shift up by one lane; this
 ///   is the only lane-specific case
+/// - such an op can be the block's predicted exit (str) when bpu follows
+///   the block with a carry block, which then emits the carried op only.
+///   Its kind is checked from the lower half; its target is not checked
+///   here, the BRU does
 pub module extract::<CFG: core_cfg> (
     clk               : input  clock                                                                         ,
     rst               : input  reset                                                                         ,
@@ -57,6 +61,11 @@ pub module extract::<CFG: core_cfg> (
     o_ev_dq_full      : output logic                                                                         ,
     /// Event: an op that matched a trigger entered the DQ
     o_ev_trig         : output logic                                                                         ,
+    /// Registered with o_pdr: a carry block entered x1 and
+    /// completed a straddling op, or found none
+    o_ev_carry        : output logic                                                                         ,
+    /// See o_ev_carry.
+    o_ev_carry_nop    : output logic                                                                         ,
     /// Registered with o_pdr, which check caused it:
     /// {V5, V4, V3, V2, V1} (definitions below)
     o_ev_pdr          : output logic                        <5>                                              ,
@@ -70,8 +79,8 @@ pub module extract::<CFG: core_cfg> (
     /// V1  the exit is not on an instruction start             (redirect)
     /// V2  the exit is on a start, but not on a control-flow op (redirect)
     /// V3  the exit is a direct branch/jump with another target (redirect)
-    /// V4  the exit is a 32-bit op starting at the last halfword, whose
-    /// outcome belongs to the next block                    (redirect)
+    /// V4  the exit is a 32-bit op starting at the last halfword, and
+    /// no carry block follows                               (redirect)
     /// V5  an unpredicted JAL before the exit (or with no exit)  (redirect)
     /// V6  the exit's control-flow kind differs from the predicted one
     /// (no redirect: the next fetch address is unchanged, so only the ftq
@@ -217,6 +226,7 @@ pub module extract::<CFG: core_cfg> (
     var x1_str_q : logic                  ; // the block ends in a straddling instruction
     var x1_scx_q : exc_pkg::ExcRec        ; // its lower-part fault
     var car_v_q  : logic                  ;
+    var car_pt_q : logic                  ; // the carried op is the predicted exit
     var car_lo_q : logic          <16>    ;
     var car_pc_q : logic          <64>    ;
     var car_ftq_q: FtqTag                 ;
@@ -224,6 +234,7 @@ pub module extract::<CFG: core_cfg> (
     var stop_q   : logic                  ;
     var pdr_q    : PdRedirect             ;
     var pdr_ev_q : logic          <5>     ;
+    var cry_ev_q : logic          <2>     ; // {carry_nop, carry}
 
     // ---- x0: the FBQ head ----
 
@@ -231,6 +242,7 @@ pub module extract::<CFG: core_cfg> (
     let b_base: logic   <64>     = b.id.start_pc & ~((FB - 1) as 64);
     let b_s   : logic   <FOFF_W> = b.id.start_pc[FOFF_W:1];
     let b_exc : logic            = b.id.exc.valid;
+    let b_cry : logic            = b.id.pred.carry;
 
     // Parcels of the block, with a zero parcel past its end.
     var hw  : logic<16> [NH + 1];
@@ -245,7 +257,10 @@ pub module extract::<CFG: core_cfg> (
         for h in 0..NH {
             w32[h]  = {hw[h + 1], hw[h]};
             is32[h] = hw[h][1:0] == 2'b11;
-            cfi[h]  = if h + 1 == NH && is32[h] ? CfiKind::NONE : cfi_of(hw[h], w32[h][31:16]);
+            cfi[h]  = cfi_of(hw[h], w32[h][31:16]);
+            if h + 1 == NH && is32[h] && !is_direct(cfi[h]) {
+                cfi[h] = CfiKind::NONE;
+            }
         }
     }
 
@@ -255,19 +270,24 @@ pub module extract::<CFG: core_cfg> (
     let e_car_pc: logic          <64> = if x1_v_q ? (x1_id_q.start_pc & ~((FB - 1) as 64)) + FB - 2 : car_pc_q;
     let e_car_ft: FtqTag              = if x1_v_q ? x1_id_q.ftq : car_ftq_q;
     let e_car_ex: exc_pkg::ExcRec     = if x1_v_q ? x1_scx_q : car_ex_q;
+    let e_car_pt: logic               = if x1_v_q ? x1_ex_v_q && x1_ex_f_q == (NH - 1) as FOFF_W : car_pt_q;
     let car_hit : logic               = e_car_v && b.id.start_pc == e_car_pc + 2;
 
     let st    : logic<NH> = start_mask(b_s, !car_hit, is32);
     let str_at: logic     = st[NH - 1] && is32[NH - 1];
 
-    // Prediction check (V1-V6, see the header); j_v is V5.
+    // Prediction check (V1-V6, see the header); j_v is V5. A carry block
+    // is not checked: it emits no op of its own.
     let p      : BlockPred         = b.id.pred;
     let e      : logic    <FOFF_W> = p.exit_foff;
-    let exit_ok: logic             = p.exit_v && st[e] && cfi[e] != CfiKind::NONE && !(e == NH - 1 && is32[e]);
+    let e_str  : logic             = e == NH - 1 && is32[e];
+    let exit_ok: logic             = p.exit_v && st[e] && cfi[e] != CfiKind::NONE && !(e_str && !p.str);
     var jal_m  : logic    <NH>    ;
     always_comb {
         for h in 0..NH {
-            jal_m[h] = st[h] && (cfi[h] == CfiKind::JAL || cfi[h] == CfiKind::JAL_CALL) && (!exit_ok || h <: e);
+            // A straddling JAL's target needs the next block.
+            jal_m[h] = st[h] && (cfi[h] == CfiKind::JAL || cfi[h] == CfiKind::JAL_CALL) && (!exit_ok || h <: e)
+                && !(h == NH - 1 && is32[h]);
         }
     }
     let j_oh : logic<NH>     = tree_first::<NH>(jal_m);
@@ -279,7 +299,7 @@ pub module extract::<CFG: core_cfg> (
     let tgt_j: logic<64>     = b_base + {j, 1'b0} + dir_imm(w_j);
     let tgt_e: logic<64>     = b_base + {e, 1'b0} + dir_imm(w_e);
     let k_e  : logic<3>      = cfi[e];
-    let v3   : logic         = !j_v && exit_ok && is_direct(k_e) && tgt_e != p.target;
+    let v3   : logic         = !j_v && exit_ok && is_direct(k_e) && !e_str && tgt_e != p.target;
     let v6   : logic         = !j_v && exit_ok && k_e != p.exit_kind;
     let rm   : logic         = !j_v && p.exit_v && !exit_ok; // exit removed (V1, V2, V4)
     let v1   : logic         = rm && !st[e];
@@ -294,18 +314,19 @@ pub module extract::<CFG: core_cfg> (
             cp.exit_foff = j;
             cp.exit_kind = cfi[j] as CfiKind;
             cp.target    = tgt_j;
+            cp.str       = 1'b0;
         } else if exit_ok {
             cp.exit_kind = k_e as CfiKind;
-            if is_direct(k_e) {
+            if is_direct(k_e) && !e_str {
                 cp.target = tgt_e;
             }
         } else {
             cp = 0 as BlockPred;
         }
     }
-    let fix   : logic             = !b_exc && (j_v || v3 || v6 || rm);
-    let redir : logic             = !b_exc && (j_v || v3 || rm);
-    let c_pred: BlockPred         = if b_exc ? p : cp;
+    let fix   : logic             = !b_exc && !b_cry && (j_v || v3 || v6 || rm);
+    let redir : logic             = !b_exc && !b_cry && (j_v || v3 || rm);
+    let c_pred: BlockPred         = if b_exc || b_cry ? p : cp;
     let c_last: logic    <FOFF_W> = if c_pred.exit_v ? c_pred.exit_foff : (NH - 1) as FOFF_W;
 
     // The carried op, joined with this block's first halfword.
@@ -315,8 +336,9 @@ pub module extract::<CFG: core_cfg> (
         cop.ftq  = e_car_ft;
         cop.foff = (NH - 1) as FOFF_W;
         cop.pc   = e_car_pc;
-        cop.insn = {hw[0], e_car_lo};
-        cop.exc  = e_car_ex;
+        cop.insn       = {hw[0], e_car_lo};
+        cop.pred_taken = e_car_pt;
+        cop.exc        = e_car_ex;
         if !e_car_ex.valid {
             if b_exc {
                 cop.exc      = b.id.exc;
@@ -474,6 +496,7 @@ pub module extract::<CFG: core_cfg> (
             stop_q   = 1'b0;
             pdr_q    = 0 as PdRedirect;
             pdr_ev_q = 0;
+            cry_ev_q = 0;
         } else if kill {
             x1_v_q   = 1'b0;
             x1_cv_q  = 1'b0;
@@ -481,6 +504,7 @@ pub module extract::<CFG: core_cfg> (
             stop_q   = 1'b0;
             pdr_q    = 0 as PdRedirect;
             pdr_ev_q = 0;
+            cry_ev_q = 0;
         } else {
             pdr_q.valid = enter && redir;
             pdr_q.ftq   = b.id.ftq;
@@ -488,6 +512,7 @@ pub module extract::<CFG: core_cfg> (
             pdr_q.taken = !rm;
             pdr_q.pc    = if rm ? b_base + FB : c_pred.target;
             pdr_ev_q    = if enter && redir ? {j_v, v4, v3, v2, v1} : 5'd0;
+            cry_ev_q    = if enter && b_cry ? {!car_hit, car_hit} : 2'd0;
             if f_push {
                 stop_q = 1'b1;
             }
@@ -512,8 +537,10 @@ pub module extract::<CFG: core_cfg> (
             // Starts still to emit: a faulted block emits only its entry
             // op (which carries the fault); otherwise every start up to the
             // corrected exit, without a straddling op at the last halfword
-            // (it is carried into the next block).
-            x1_rem_q  = if b_exc ?
+            // (it is carried into the next block). A carry block has none.
+            x1_rem_q  = if b_cry ?
+                0
+            : if b_exc ?
                 (st & ((1 as NH) << b_s))
             :
                 st & ~(if str_at ? (1 as NH) << (NH - 1) : 0) & ((({1'b0 repeat NH - 1, 1'b1} << c_last) << 1) - 1)
@@ -522,7 +549,7 @@ pub module extract::<CFG: core_cfg> (
             x1_ex_f_q = c_pred.exit_foff;
             x1_tgt_q  = c_pred.target;
             x1_cop_q  = cop;
-            x1_str_q  = str_at && !b_exc && c_last == (NH - 1) as FOFF_W;
+            x1_str_q  = str_at && !b_exc && !b_cry && c_last == (NH - 1) as FOFF_W;
             x1_scx_q  = 0 as exc_pkg::ExcRec;
             if b.id.tr_hit[NH - 1] != 0 {
                 x1_scx_q = trig_exc(b.id.tr_hit[NH - 1], b.id.tr_dm[NH - 1], exc_pkg::TvSel::PC);
@@ -539,6 +566,7 @@ pub module extract::<CFG: core_cfg> (
             car_pc_q  = e_car_pc;
             car_ftq_q = e_car_ft;
             car_ex_q  = e_car_ex;
+            car_pt_q  = e_car_pt;
         }
     }
 
@@ -552,6 +580,7 @@ pub module extract::<CFG: core_cfg> (
         o_pdw.pred     = c_pred;
         o_pdw.last     = c_last;
         o_pdw.pd.start = st;
+        o_pdw.pd.str   = str_at;
         for h in 0..NH {
             o_pdw.pd.cfi[h] = if st[h] ? cfi[h] : CfiKind::NONE;
         }
@@ -560,6 +589,8 @@ pub module extract::<CFG: core_cfg> (
     assign o_fb_take          = enter;
     assign o_pdr              = pdr_q;
     assign o_ev_pdr           = pdr_ev_q;
+    assign o_ev_carry         = cry_ev_q[0];
+    assign o_ev_carry_nop     = cry_ev_q[1];
     assign o_ev_cut_block_end = push && done && !f_push && allowed != {1'b1 repeat FW};
     assign o_ev_dq_full       = x1_v_q && lv[0] && !dq_rdy;
     always_comb {
@@ -581,7 +612,7 @@ pub module extract::<CFG: core_cfg> (
         i_enter   : enter                                         ,
         i_blk_ftq : b.id.ftq                                      ,
         i_blk_pc  : b.id.start_pc                                 ,
-        i_blk_next: if c_pred.exit_v ? c_pred.target : b_base + FB,
+        i_blk_next: if c_pred.exit_v && !c_pred.str ? c_pred.target : b_base + FB,
         i_kill                                                    ,
         i_redirect                                                ,
         o_chk                                                     ,

@@ -211,3 +211,57 @@ CoreMark の定常状態 (§7.2 と同じ測り方):
 | Block RAM tile | 25.5 | 29.5 | +4 |
 
 `bp_dir` 自体は LUT 1,034 (うち LUTRAM 768)、FF 81、RAMB 8。`bpu` の残り (履歴の hash) が LUT +252。残りの差は PRED_META と PRED_CKPT を広げたことで、それを持つ FTQ と分岐の checkpoint の側に出る。
+
+## 9. P1.5 の結果 (2026-11-26、branch `phase16/perf`)
+
+### 9.1 建てたもの
+
+straddle する taken exit を予測できるようにした。op の持ち主は下半分の block のまま変えず、bpu がその block の次に carry block を enqueue する。carry block は次の整列 block を fetch するだけで自分の op を持たず、同じ target へ exit する (設計書 §F.7 の【決定】(Phase 16 P1.5))。
+
+- BTB の cond slot に `s_rvc` を足し、`exit_foff = NH-1` の exit が 16-bit か 32-bit かを区別する。tail slot は既存の `t_rvc` を使う。
+- `BlockPred` に `str` (exit が straddle し carry block が続く) と `carry` (carry block)、`PdInfo` に `str` (位置 NH-1 で 32-bit の op が始まる) を足した。
+- bpu は straddle の taken exit を出したら、taken の bubble のサイクルに carry block を enqueue する。bubble は増えない。
+- extract は `pred.str` のある straddle の exit を認め、carry block で carry の op に `pred_taken` を付けて出す。種別は下半分から決め (`pd.cfi[NH-1]` は direct の CFI か NONE)、target は BRU が照合する。JALR の straddle は今までどおり予測しない (V4)。
+- ftq は carry block の update を出さない。
+- 副次の修正: 以前は straddle する op の `pd.cfi` が NONE だったので、BTB の slot が学習のたびに消え、straddle する JAL_CALL の recover で RAS の push が落ちていた (§7.6 の return の外れの元)。下半分から種別を決めるようにしたので、これも直った。
+- event `front.carry` (carry block が straddle の op を完成させた) と `front.carry_nop` (carry block に完成させる op が無かった) を足した。
+
+### 9.2 性能
+
+CoreMark の定常状態:
+
+| 構成 | ビルド | P1 IPC | P1.5 IPC | CoreMark/MHz | 条件分岐の外れ MPKI (P1 → P1.5) | 予測した straddle の exit (/kI) |
+|---|---|---|---|---|---|---|
+| W2 | -O2 | 1.298 | 1.438 | 4.37 | 5.58 → 1.19 | 4.56 |
+| W4 | -O2 | 1.668 | 1.845 | 5.60 | 4.62 → 1.26 | 3.54 |
+| W2 | -O3 + B | 0.888 | 1.410 | 4.63 | 18.50 → 1.45 | 20.95 |
+| W4 | -O3 + B | 1.157 | 1.746 | 5.73 | 13.92 → 1.39 | 15.49 |
+
+- 第 1 目標 (W2 1.35、W4 1.7) を -O2 と -O3 + B の両方で超えた。P0 で測った完全な方向予測の天井 (W2 1.33 / W4 1.72) は straddle を含んでいたので、それも超える。
+- 外れはほぼ TAGE の方向の外れだけになった (W2 1.18 MPKI)。straddle の JAL と return の外れは 0、V4 も 0、`carry_nop` も 0。
+- fe_mis は W2 0.66 %、W4 0.68 % で、P2 (回復の短縮) で取れる量はもう小さい。CPI スタックの最大項目は ld_other (W2 17.4 %、W4 28.8 %)。
+
+他の bench (1 回の実行全体の IPC、P1 → P1.5): dhrystone W2 1.102 → 1.430、W4 1.452 → 1.661。fpmm (W2 1.482、W4 1.807) と spmv (W2 0.910、W4 1.160) はサイクルまで同じ。
+
+### 9.3 ゲート
+
+すべて pass、`fell_back` 0。boot のサイクル数は P1 (§8.4) との比。
+
+| ゲート | 結果 | サイクル |
+|---|---|---|
+| G0 (`veryl test`) | 874 pass / 0 fail | |
+| GL-B (`test_w2_linux_boot_lockstep`) | pass、mismatch 0 (retire stream は不変) | 13,039,687 → 11,551,191 (−11.4 %) |
+| N=1 boot (`test_soc_linux_boot`) | pass | 13,070,000 → 11,563,365 (−11.5 %) |
+| hvlinux (`test_soc_hvlinux`) | pass | 17,284,911 → 15,410,225 (−10.8 %) |
+| N=2 SMP boot (`test_soc_smp_linux_boot_2hart`) | pass | 17,705,739 → 15,559,344 (−12.1 %) |
+| W4 N=2 SMP boot (`test_w4_smp_linux_boot_2hart`) | pass | 15,235,699 → 14,539,539 (−4.6 %) |
+
+`fire_check.py` (G0 + boot 3 本) は全行 ok。新しい行 `front.carry` は G0 で 126。
+
+### 9.4 規模 (Vivado、`core_w2`、P1 `057210a7` との比)
+
+| 項目 | P1 | P1.5 | 差 |
+|---|---|---|---|
+| LUT | 308,997 | 308,025 | −972 (−0.3 %) |
+| FF | 98,213 | 98,488 | +275 |
+| Block RAM tile | 29.5 | 29.5 | 0 |
