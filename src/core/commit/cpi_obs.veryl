@@ -1,0 +1,117 @@
+/// Cycle accounting: one CpiPerf class per cycle, so the classes sum to the
+/// cycle count.
+///
+/// # Owns
+///
+/// - exactly one bit of o_perf is set in every cycle after reset; base when
+///   commit retired an op, otherwise the first class that applies:
+///   1. the ROB is empty: refilling after a kill or a predecode redirect,
+///      by its cause, until the ROB receives an op; else the ifu waits
+///      for an icache fill, then for a fetch walk, else other
+///   2. the head is not done: by its unit (load with the dcache busy or
+///      not, store or atomic, DIV or FDIV, other)
+///   3. the head is done: a store, or other
+///
+/// # Rationale
+///
+/// - observation only: it reads the decision of the cycle and drives
+///   nothing but the registered event
+/// - the ROB empty classes split the cost of the front end by what made
+///   the ROB run dry; a refill that overlaps older ops still in the ROB is
+///   charged to those ops
+pub module cpi_obs::<CFG: core_cfg> (
+    clk         : input  clock                                                    ,
+    rst         : input  reset                                                    ,
+    /// Ops commit retires this cycle
+    i_retire_cnt: input  logic                       <core_types::<CFG>::RETIRE_CNT_W>,
+    /// The commit window's lane 0, the ROB head
+    i_head      : input  core_types::<CFG>::RobCm                                 ,
+    /// A kill of this cycle and its redirect
+    i_kill      : input  core_types::<CFG>::Kill                                  ,
+    /// See i_kill.
+    i_redirect  : input  core_types::<CFG>::Redirect                              ,
+    /// A predecode redirect of this cycle
+    i_pdr       : input  logic                                                    ,
+    /// Dispatch allocates an op in the ROB this cycle
+    i_alloc     : input  logic                                                    ,
+    /// The ifu waits for an icache fill
+    i_ic_wait   : input  logic                                                    ,
+    /// The ifu waits for a fetch walk
+    i_xlate_wait: input  logic                                                    ,
+    /// No dcache miss, uncached access or writeback is outstanding
+    i_dc_idle   : input  logic                                                    ,
+    /// Registered, the class of the previous cycle
+    o_perf      : output core_types::<CFG>::CpiPerf                               ,
+) {
+    import core_types::<CFG>::*;
+    import opclass_pkg::FuKind;
+
+    enum Rcv: logic<2> {
+        NONE,
+        MIS,
+        PDR,
+        FLUSH,
+    }
+
+    var rcv_q: Rcv;
+    always_ff {
+        if_reset {
+            rcv_q = Rcv::NONE;
+        } else if i_kill.valid {
+            rcv_q = if i_redirect.kind == RedirKind::BR || i_redirect.kind == RedirKind::BR_CM ? Rcv::MIS : Rcv::FLUSH;
+        } else if i_pdr {
+            rcv_q = Rcv::PDR;
+        } else if i_alloc {
+            rcv_q = Rcv::NONE;
+        }
+    }
+
+    let fu  : FuKind = i_head.ent.fu;
+    let busy: logic  = i_head.valid && !i_head.done;
+
+    var c: CpiPerf;
+    always_comb {
+        c = 0 as CpiPerf;
+        if i_retire_cnt != 0 {
+            c.base = 1'b1;
+        } else if !i_head.valid {
+            if rcv_q == Rcv::MIS {
+                c.fe_mis = 1'b1;
+            } else if rcv_q == Rcv::PDR {
+                c.fe_pdr = 1'b1;
+            } else if rcv_q == Rcv::FLUSH {
+                c.fe_flush = 1'b1;
+            } else if i_ic_wait {
+                c.fe_ic = 1'b1;
+            } else if i_xlate_wait {
+                c.fe_tlb = 1'b1;
+            } else {
+                c.fe_other = 1'b1;
+            }
+        } else if busy && fu == FuKind::LOAD {
+            if i_dc_idle {
+                c.ld_other = 1'b1;
+            } else {
+                c.ld_mem = 1'b1;
+            }
+        } else if busy && (fu == FuKind::STORE || fu == FuKind::ATOMIC) {
+            c.st = 1'b1;
+        } else if busy && (fu == FuKind::DIV || fu == FuKind::FDIV) {
+            c.long = 1'b1;
+        } else if busy {
+            c.exec = 1'b1;
+        } else if i_head.ent.sq_v {
+            c.cm_st = 1'b1;
+        } else {
+            c.cm_other = 1'b1;
+        }
+    }
+
+    always_ff {
+        if_reset {
+            o_perf = 0 as CpiPerf;
+        } else {
+            o_perf = c;
+        }
+    }
+}

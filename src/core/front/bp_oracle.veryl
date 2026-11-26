@@ -1,0 +1,192 @@
+/// Trace-driven prediction oracle for ceiling measurements, simulation only.
+///
+/// # Owns
+///
+/// - MODE 1 (DIR): a conditional branch bp_btb holds a slot for is
+///   predicted with its traced direction; MODE 2 (COND): every
+///   conditional branch is, with its traced target; MODE 3 (ALL): every
+///   control-flow op is. In modes 1 and 2 the jumps come from the bp_btb
+///   tail slot and its returns from the RAS, as without the oracle
+/// - for a block on the correct path entered at trace position i_pos,
+///   o_n counts the records the block covers and o_rpos is the position
+///   after the recover record's keep point
+///
+/// # Rationale
+///
+/// - the trace is the retired control-flow ops of an earlier run of the
+///   same program, in order, one record each
+///   (`{v, taken, rvc, kind<3>, 2'b0, pc<64>, target<64>}`,
+///   test/gates/bp_trace.py). The records of a block are those from its
+///   position whose pc lies in the block, up to the first taken one
+/// - the position is speculative state of the bpu, carried by the ftq
+///   entry and returned in the recover record, so a wrong prediction
+///   resynchronizes it the way the RAS is repaired
+/// - a 32-bit op at the block's last halfword is never an exit (extract
+///   drops one), so its record is covered but not predicted
+pub module bp_oracle::<CFG: core_cfg> #(
+    /// 0 never instantiated; 1 DIR, 2 COND, 3 ALL
+    param MODE: u32    = 0      ,
+    /// $readmemh image of the trace
+    param FILE: string = ""     ,
+    /// Records the image may hold
+    param N   : u32    = 1 << 20,
+) (
+    /// Start pc and trace position of the block in the
+    /// bpu's prediction stage
+    i_pc      : input  logic                       <64>,
+    /// See i_pc.
+    i_pos     : input  core_types::<CFG>::OrcPos       ,
+    /// The bp_btb lookup of that block
+    i_tail    : input  core_types::<CFG>::BlockPred    ,
+    /// See i_tail.
+    i_tail_rvc: input  logic                           ,
+    /// See i_tail.
+    i_meta    : input  bpu_pkg::<CFG>::BtbMeta         ,
+    /// The block's prediction before the RAS; o_ras when
+    /// the exit is the tail slot's, so a return takes the
+    /// RAS top
+    o_pred    : output core_types::<CFG>::BlockPred    ,
+    /// See o_pred.
+    o_rvc     : output logic                           ,
+    /// See o_pred.
+    o_ras     : output logic                           ,
+    /// Records the predicted block covers
+    o_n       : output core_types::<CFG>::OrcPos       ,
+    /// The recover record of this cycle
+    i_rcv     : input  core_types::<CFG>::BpRecover    ,
+    /// Trace position of the block prediction restarts with
+    o_rpos    : output core_types::<CFG>::OrcPos       ,
+) {
+    import core_types::<CFG>::*;
+    import bpu_pkg::<CFG>::*;
+
+    const RW: u32 = 136;
+
+    #[allow(initial_assign)]
+    var mem: logic<RW> [N];
+    initial {
+        $readmemh(FILE, mem);
+    }
+
+    struct Rec {
+        v     : logic        ,
+        taken : logic        ,
+        rvc   : logic        ,
+        kind  : logic   <3>  ,
+        pad   : logic   <2>  ,
+        pc    : logic   <64> ,
+        target: logic   <64> ,
+    }
+
+    function rd (
+        p: input logic<32>,
+    ) -> Rec {
+        return if p <: N ? mem[p] as Rec : 0 as Rec;
+    }
+
+    function base_of (
+        pc: input logic<64>,
+    ) -> logic<64> {
+        return pc & ~((CFG::FETCH_BYTES - 1) as 64);
+    }
+
+    // Records of the block: hit[j] for the j-th record from i_pos.
+    var r  : Rec          [NH];
+    var hit: logic        [NH];
+    var off: logic<FOFF_W>[NH];
+    always_comb {
+        for j in 0..NH {
+            r[j]   = rd(i_pos + j);
+            off[j] = r[j].pc[FOFF_W:1];
+            hit[j]  = r[j].v && r[j].pc >= i_pc && r[j].pc <: base_of(i_pc) + CFG::FETCH_BYTES;
+            if j != 0 {
+                hit[j] = hit[j] && hit[j - 1] && !r[j - 1].taken;
+            }
+        }
+    }
+
+    // The first taken record that can be an exit.
+    var t_v  : logic        ;
+    var t_rec: Rec          ;
+    var t_brk: logic        ; // it may stand for a conditional exit
+    var known: logic        ; // bp_btb holds a slot at its offset
+    always_comb {
+        t_v   = 1'b0;
+        t_rec = 0 as Rec;
+        for j in 0..NH {
+            if hit[j] && r[j].taken && !t_v && (r[j].rvc || off[j] != NH - 1) {
+                t_v   = 1'b1;
+                t_rec = r[j];
+            }
+        }
+        known = 1'b0;
+        for k in 0..BP_SLOTS {
+            let sm: SlotMeta = i_meta.slots[k] as SlotMeta;
+            if sm.v && sm.foff == t_rec.pc[FOFF_W:1] {
+                known = 1'b1;
+            }
+        }
+        t_brk = t_v && t_rec.kind == CfiKind::BR && (MODE != 1 || known);
+    }
+
+    var p   : BlockPred;
+    var prvc: logic    ;
+    var pras: logic    ;
+    always_comb {
+        p    = 0 as BlockPred;
+        prvc = 1'b0;
+        pras = 1'b0;
+        if MODE == 3 {
+            if t_v {
+                p.exit_v    = 1'b1;
+                p.exit_foff = t_rec.pc[FOFF_W:1];
+                p.exit_kind = t_rec.kind as CfiKind;
+                p.target    = t_rec.target;
+                prvc        = t_rec.rvc;
+            }
+        } else if i_tail.exit_v && (!t_brk || i_tail.exit_foff <: t_rec.pc[FOFF_W:1]) {
+            p    = i_tail;
+            prvc = i_tail_rvc;
+            pras = 1'b1;
+        } else if t_brk {
+            p.exit_v    = 1'b1;
+            p.exit_foff = t_rec.pc[FOFF_W:1];
+            p.exit_kind = CfiKind::BR;
+            p.target    = t_rec.target;
+        }
+    }
+
+    var n: logic<32>;
+    always_comb {
+        n = 0;
+        for j in 0..NH {
+            if hit[j] && (!p.exit_v || off[j] <= p.exit_foff) {
+                n += 1;
+            }
+        }
+    }
+
+    assign o_pred = p;
+    assign o_rvc  = prvc;
+    assign o_ras  = pras;
+    assign o_n    = n;
+
+    // Records of the keep block up to and including its op at i_rcv.foff.
+    var rr: Rec       [NH];
+    var ri: logic     [NH];
+    var rn: logic<32>     ;
+    always_comb {
+        rn = 0;
+        for j in 0..NH {
+            rr[j] = rd(i_rcv.orc + j);
+            ri[j] = rr[j].v && rr[j].pc >= i_rcv.start_pc && rr[j].pc <= base_of(i_rcv.start_pc) + {i_rcv.foff, 1'b0};
+            if j != 0 {
+                ri[j] = ri[j] && ri[j - 1] && !rr[j - 1].taken;
+            }
+            if ri[j] {
+                rn += 1;
+            }
+        }
+    }
+    assign o_rpos = if i_rcv.apply ? i_rcv.orc + rn : i_rcv.orc;
+}

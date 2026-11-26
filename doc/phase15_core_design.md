@@ -2681,6 +2681,25 @@ commit サイクルに評価する組合せモジュールで、入力はすべ�
 
 `o_perf` に出す本章の事象 (§5.15): (MD で §D.15 の `CorePerf.dbg` と `chk_debug` を足す) retire した lane 数ごとのサイクル数、group を切った理由ごと (alone, 例外, poison, store 予算, drain 待ち, limit, irq, kill)、outcome の種別ごと (TRAP, REPLAY, RETIRE_FLUSH の kind 別, T8 backstop)、`irq_take`、`head_started_q` による受付待ちサイクル、partial kill の採用と破棄 (walk 中、連続、full 優先)、full kill の kind 別、walk サイクル数、`exc_q` の置き換え。
 
+CPI スタック (`cpi_obs`、`CorePerf.cpi`、Phase 16 の P0 で追加)。毎サイクルをちょうど 1 つの class に入れるので、class の合計はサイクル数に等しい。commit が 1 つ以上 retire したサイクルは `base`、retire が 0 のサイクルは、次の順で最初に当てはまる class とする。
+
+| 順 | 条件 | class |
+|---|---|---|
+| 1 | ROB が空 (lane 0 が無効) で、kill か PdRedirect の後、ROB にまだ op が入っていない | kill が BR/BR_CM なら `fe_mis`、PdRedirect なら `fe_pdr`、その他の kill なら `fe_flush` |
+| 2 | ROB が空で、ifu が icache の fill を待っている / fetch の walk を待っている / それ以外 | `fe_ic` / `fe_tlb` / `fe_other` |
+| 3 | 先頭が未完了の load。dcache が idle でない (miss、uncached、writeback が出ている) / idle | `ld_mem` / `ld_other` |
+| 4 | 先頭が未完了の store か atomic | `st` |
+| 5 | 先頭が未完了の DIV か FDIV (fsqrt、fround を含む) | `long` |
+| 6 | 先頭が未完了のその他の op | `exec` |
+| 7 | 先頭は完了しているが retire しない: store (retire_ok か SB の予算待ち) / それ以外 (drain、trap、replay、割込みの受付) | `cm_st` / `cm_other` |
+
+- 回復の class (`fe_mis` など) は、ROB が空になってから新しい path の最初の op が ROB に入るまでを数える。回復中でも ROB に古い op が残っている間は、その op の class に入る。したがって `fe_mis` は「予測外れ 1 回の代金のうち、古い op の実行で隠れなかった部分」である。
+- `ld_mem` は dcache 全体の状態で判定する近似で、先頭の load 自身が miss したかどうかは見ない。CoreMark のように miss が少ない負荷では差は無い。
+- 分岐の種類別の予測外れ (`CmPerf.mis_br`/`mis_jal`/`mis_jalr`/`mis_ret`) は、retire した mispredict を命令の形で分ける (サイクル単位で、同じサイクルの 2 つ目は数えない)。`BtbPerf.cold` は、bp_btb の update で、taken の条件分岐の exit に lookup 時の slot が無かったものを数える。これは BTB に無いために not-taken と予測した外れで、`mis_br` の内数である。方向予測器 (TAGE) が直せるのは `mis_br - cold` の部分である。
+- 集計は `test/gates/perf_report.py` (CPI スタック、MPKI、1 と 10 iteration の差からの定常状態)。
+
+予測の天井 (`bp_oracle`、`HELIODOR_OBS` の下で `heliodor_core` の `BP_ORACLE` が 0 でないときだけ実体化する)。前の実行の retire trace (制御 op ごとに `{pc, taken, target, 種別}`) を読み、bpu の予測を置き換える。MODE 1 (dir) は bp_btb が slot を持つ条件分岐の方向だけ、MODE 2 (cond) はすべての条件分岐 (target を含む)、MODE 3 (all) はすべての制御 op を trace どおりに予測する。trace 上の位置は bpu の投機状態として持ち、ftq のエントリに入れて recover の record で返すので、予測が外れた後も RAS と同じ方法で正しい位置に戻る。正しい path の上では、block の trace は「位置から始まり、pc が block の中にあり、最初の taken までの record」である。RTL の中で完全な方向予測を作ること (resolve の結果を予測の時点に持ち込むこと) は、run-ahead の深さだけ未来の値が要るのでできない。trace を使う方法は、retire の流れが timing に依存しないプログラム (bench) でだけ正しい。0 サイクルの redirect の天井は作っていない (fetch の再開は 8 段の pipeline を通るので、段を飛ばす口を作ると実際の機構と同じだけの変更になる)。代わりに `fe_mis` が予測外れの代金の上限を与える。
+
 `chk_commit` と `chk_rob` (観測専用、sticky) の項目:
 
 - retire が lane 0 から連続している。1 サイクルの flush は高々 1 つ。TRAP、REPLAY、割込み受付のサイクルに lane の record が他に無い。
