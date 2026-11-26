@@ -16,28 +16,40 @@ freezes the cycle count and the retired-instruction count when the program write
 |---|---|---|---|---|
 | Dhrystone | 2-wide | 271,031 | 264,835 | 0.977 |
 | Dhrystone | 4-wide | 207,221 | 264,835 | 1.278 |
-| CoreMark | 2-wide | 384,011 | 374,358 | 0.975 |
-| CoreMark | 4-wide | 316,724 | 374,358 | 1.182 |
+| CoreMark | 2-wide | 341,194 | 343,861 | 1.008 |
+| CoreMark | 4-wide | 281,741 | 343,861 | 1.220 |
 | FP matrix multiply (`fpmm`) | 2-wide | 1,048,864 | 1,517,201 | 1.447 |
 | FP matrix multiply (`fpmm`) | 4-wide | 866,089 | 1,517,201 | 1.752 |
 | Sparse matrix-vector product (`spmv`) | 2-wide | 41,763 | 37,656 | 0.902 |
 | Sparse matrix-vector product (`spmv`) | 4-wide | 32,709 | 37,656 | 1.151 |
 
-CoreMark is the upstream EEMBC source, vendored under `test/c/coremark/`, with one
-iteration. The frequency-independent figure is iterations times 10^6 divided by
-the cycles: CoreMark/MHz is about **2.60** for the 2-wide core and **3.16** for
-the 4-wide core. The harness times the whole program, and the one-time setup is not
-amortized over a single iteration, so this is a conservative lower bound on the
-steady-state score, not an official one. `spmv` has few instructions and misses
-the cache on almost every load, so its IPC mostly shows the memory latency.
+CoreMark is the upstream EEMBC source, vendored under `test/c/coremark/`, built
+with `-O2 -march=rv64imafdc` and run for one iteration. The harness times the whole
+program, one-time setup included, so the steady state comes from a second image
+that runs 10 iterations (`coremark10`): the difference of the two runs is the cost
+of 9 iterations. Per iteration the 2-wide core takes 319,188 cycles for 329,214
+instructions (IPC 1.03) and the 4-wide core 261,449 cycles (IPC 1.26). The
+frequency-independent figure is 10^6 divided by the cycles of one iteration:
+CoreMark/MHz is **3.13** for the 2-wide core and **3.82** for the 4-wide core.
+These are not official scores.
+
+A second build, `coremark_o3` (and `coremark_o3_10`), uses `-O3
+-march=rv64gc_zba_zbb_zbs`, closer to the conditions of published scores. Per
+iteration it retires 304,628 instructions in 398,409 cycles on the 2-wide core (IPC
+0.76, CoreMark/MHz 2.51) and in 326,160 cycles on the 4-wide core (IPC 0.93,
+CoreMark/MHz 3.07). `test/gates/perf_report.py` computes the steady state and the
+cycle breakdown from the test output.
+
+`spmv` has few instructions and misses the cache on almost every load, so its IPC
+mostly shows the memory latency.
 
 The instruction counts are exact and equal in both configurations. The cycle counts
 are exact too, and they are reproducible: a rerun gives the same numbers.
 
 ### Run them
 
-The benchmarks are `#[ignore]` tests, so pass `--ignored`. All eight run in about
-four minutes:
+The benchmarks are `#[ignore]` tests, so pass `--ignored`. The 1-iteration runs
+take a minute or less each, the 10-iteration CoreMark runs up to about ten minutes:
 
 ```bash
 veryl test --ignored --test test_cbench_              # the 2-wide and 4-wide benchmarks
@@ -50,8 +62,8 @@ Each test prints a line `arch: tohost=00000001 cycles=<n> instret=<n> ...` and
 `make -C test/c/dhrystone`, `make -C test/c/bench` and `make -C test/c/coremark`.
 The first two use the benchmark sources of the riscv-tests clone in
 `test/riscv-arch-test/upstream` (see
-[Getting started](getting-started.md#rebuild-test-programs)); CoreMark is vendored.
-A CoreMark image rebuilt with a different compiler can differ from the committed
+[Getting started](getting-started.md#rebuild-test-programs)); CoreMark is vendored,
+and its makefile builds all four images. A CoreMark image rebuilt with a different compiler can differ from the committed
 one, and then its cycle count differs too.
 
 ## Linux boots and litmus
