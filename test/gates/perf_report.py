@@ -28,6 +28,8 @@ import fire_check as fc  # noqa: E402
 
 CPI = ["base", "fe_mis", "fe_pdr", "fe_flush", "fe_ic", "fe_tlb", "fe_other", "ld_mem", "ld_other", "st", "long",
        "exec", "cm_st", "cm_other"]
+LDW = ["iq_fence", "iq_sel", "pipe", "ready", "pk_fill", "pk_busy", "pk_sq", "pk_head", "pk_xlate", "done",
+       "other"]
 MIS = [("cm.mispred", "all retired"), ("cm.mis_br", "conditional"), ("front.btb.cold", "  of which no BTB slot"),
        ("cm.mis_jal", "JAL (straddling)"), ("cm.mis_jalr", "indirect JALR"), ("cm.mis_ret", "return"),
        ("front.pdr.V5", "predecode: JAL not in BTB"), ("front.pdr.V3", "predecode: wrong direct target"),
@@ -84,6 +86,10 @@ def report(name, r, per=None):
         for k in CPI:
             v = r.get("cpi." + k, 0)
             print("  %-9s %12.0f %6.2f%% %7.4f" % (k, v, 100.0 * v / c if c else 0, v / n if n else 0))
+        print("ld_other by where the head load is (cycles, % of cycles)")
+        for k in LDW:
+            v = r.get("ldw." + k, 0)
+            print("  %-9s %12.0f %6.2f%%" % (k, v, 100.0 * v / c if c else 0))
         print("mispredicts (count, MPKI)")
         for k, label in MIS:
             v = r.get(k, 0)
