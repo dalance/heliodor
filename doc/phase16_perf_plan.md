@@ -348,3 +348,26 @@ CoreMark の定常状態は §10.1 の oracle と同値 (W2 -O2 1.438 → 1.516�
 | Block RAM tile | 29.5 | 29.5 | 0 |
 
 10 ns の制約で見た最悪経路は両方とも同じ VU → VRF の経路 (slack −12.497 ns) で、VIPT は CP を動かさない。LSU 側では、dcache data の write enable に入る最悪経路が 6.41 → 9.10 ns (24 → 34 段)、LQ が 7.67 → 8.23 ns に伸びた。どちらも CP の経路より短い。
+
+## 12. load レイテンシの 2 サイクル目の oracle (2026-11-27)
+
+VIPT の後、load の select から consumer の select までは 4 サイクル。2 サイクル目の候補を 2 つの oracle で値付けした (どちらも commit しない実験パッチ)。
+
+- O1 (ROB の完了を早める): mem pipe が R で例外の無い load の完了を ROB に直接渡し、ROB の done を W ではなく R の edge で立てる。§10.2 の done (LQ は完了、ROB の完了は次のサイクル) の区分を消す形。
+- O2 (m0 も畳む): `u_m1` も素通しにし、AGU、翻訳、dcache の要求を 1 サイクルにする。`LD_LAT` と `NP_RESP_LAT` は `1 + RESP_LAT`、NP の slot は grant の次のサイクル。load-use は 3 サイクルになり、ROB の完了も同じだけ早まる。
+
+CoreMark の定常状態 (IPC):
+
+| 構成 | ビルド | VIPT | O1 | O2 |
+|---|---|---|---|---|
+| W2 | -O2 | 1.516 | 1.516 (+0.0 %) | 1.583 (+4.4 %) |
+| W4 | -O2 | 1.999 | 1.999 (+0.0 %) | 2.152 (+7.6 %) |
+| W2 | -O3 + B | 1.495 | 1.496 | 1.572 (+5.1 %) |
+| W4 | -O3 + B | 1.911 | 1.912 | 2.080 (+8.8 %) |
+
+- O1 は効かない。先頭の load が早く retire しても、後続の consumer は値を待つので、待ちのサイクルが次の op に移るだけになる。§10.2 の done の区分は帰属の付け替えで、レバーではない。
+- 2 サイクル目の価値はすべて consumer への値の到着にある。実装は 2 通り。
+  - 投機 wakeup: hit の判定の前に起こし、R の応答を consumer へ bypass する。miss のときは取り消しと再発行が要る。
+  - O2 をそのまま実装する: 実装は小さく、gate は bench 14 本と spmv の lockstep を通った。
+- O2 の Vivado (`core_w2`、VIPT との比): LUT 308,416 → 309,130 (+714)、FF 97,897 → 97,418 (−479)、BRAM は同じ。最悪経路は VU → VRF (−12.497 ns) のままで変わらない。LSU では、BRU の kill から dcache data の write enable までの経路が 9.10 → 11.51 ns に、LQ への経路が 8.23 → 10.56 ns に伸び、10 ns を超える。
+- W2 の第 2 目標 1.6 には O2 でも届かない (1.583)。残りは別のレバーが要る。
