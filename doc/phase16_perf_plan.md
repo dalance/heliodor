@@ -48,13 +48,14 @@ W2 の CoreMark (1 iteration) の性能イベント:
 |---|---|---|
 | P0 | 計測の土台 | CoreMark の複数 iteration の bench を足す。公開値と比べる条件のビルドを足す。retire 0 の cycle を原因別 (front end が空、予測外れの回復中、ROB の先頭が実行待ち、load 待ち、資源の満杯) に数える CPI スタックのイベントと集計を足す。分岐の種類別の外れの数 (条件分岐、間接、return、BTB に無い) を数える。完全な方向予測、完全な BTB、0 cycle の redirect などの天井の測定の口を足す (観測用なので `HELIODOR_OBS` の下)。 |
 | P1 | 方向予測 | 大域履歴 (`bp_hist`) と TAGE 系の方向予測 (`bp_dir`、base は bimodal か gshare)。設計書 §F の M3 の計画 (meta と checkpoint の形、学習は meta から行う) に従う。履歴の定義 (block 単位で bubble を許すか、1 block 遅れの履歴か) は P0 の測定で決める。 |
+| P1.5 | straddle | block の末尾をまたぐ 32-bit の制御 op を、次の block の入口 (carry) で予測できるようにする。P0 で追加 (§7.6)。 |
 | P2 | 予測外れの代金 | redirect から fetch の再開までの段数、分岐の解決の早さ、rename の checkpoint の数 (walk での回復を減らす)。 |
 | P3 | 間接分岐と return | ITTAGE 系の間接分岐予測 (`bp_ind`)。保留していた RAS の改善 (Phase 15 の J と M)。 |
 | P4 | front end の帯域 | taken 分岐の 1 cycle の泡を L0 BTB か next-line 予測で消す。W4 で 1 cycle に 2 block を取る。 |
 | P5 | back end | issue port の構成、load-use のレイテンシ、IQ の分け方。P0 の CPI スタックで効くと分かったものだけ。 |
 | P6 | メモリ系 | L1D の prefetch、MSHR の数、L2 の miss と uncached の経路を tag の結果の前に出す案 (Phase 15 の MS で後に回したもの)。spmv と boot で効く。 |
 
-P1 と P2 を先に入れ、P3 と P4 を続ける。P5 と P6 は P0 の内訳で効くと分かった分だけ入れる。
+P1、P1.5、P2 を先に入れ、P3 と P4 を続ける。P5 に入る前に、load-use のレイテンシを 1 サイクル縮める oracle で天井を測る。P5 と P6 は P0 の内訳で効くと分かった分だけ入れる。
 
 ## 6. ゲート
 
@@ -144,3 +145,5 @@ CM は CoreMark -O2。「定常」は 10 と 1 iteration の差、CM1 は 1 iter
 - P2 (回復) で取れるのは fe_mis の残りで、天井の状態で W2 3.4 %、W4 4.0 %。現状のまま P2 だけを入れても fe_mis 10 % の一部 (外れ 1 回あたり約 5.7 サイクルが隠れずに見えている) で、段を 2-3 減らして fe_mis が 3 割ほど減ると見て W2 で約 3 %。P1 の後では効きが小さくなる。
 - 予測と無関係に大きいのは `ld_other` (W2 21 %、W4 29 %): ROB の先頭が load で、dcache は idle。load-to-use のレイテンシか、load の issue が遅いことを示す。完全な予測の下でも 18 % (W2) / 28 % (W4) 残り、W4 では最大の項目になる。第 2 目標には P5 (load-use のレイテンシ) が要る。
 - 目標の見直しの提案: 第 1 目標 (W2 1.35、W4 1.7) は「P1 + straddle + P2」で届く範囲とし、P1 単独の目標とはしない。第 2 目標 (1.6 / 2.0) は予測の天井 (1.33 / 1.72) を超えるので、P5 の load 経路 (ld_other) と P4 の帯域が必須で、P0 の時点ではその上限は測れていない。P5 に入る前に、load-use レイテンシを 1 サイクル減らす oracle で天井を測る。
+
+【決定】(2026-11-26、ユーザ) 上の提案を採る。P1.5 を手順に足し、第 1 目標は P1 + P1.5 + P2 で届く範囲として扱う。
