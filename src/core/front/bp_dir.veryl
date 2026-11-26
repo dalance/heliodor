@@ -1,0 +1,359 @@
+/// TAGE direction predictor for the bp_btb conditional slots.
+///
+/// # Owns
+///
+/// - the direction of slot k is a function of the tables, the looked-up
+///   start_pc and history, and the bp_btb row of the same lookup only; the
+///   tables hold no speculative state (no recover port)
+/// - update writes only from its metadata, its checkpointed history and the
+///   outcome, and never reads the tables. A sub-entry reallocated between
+///   lookup and update is trained as if it were the old one; that costs
+///   accuracy only
+/// - each table is DIR_ROWS rows with a registered read and one write, no
+///   reset; a lookup and an update of the same row in one cycle read the
+///   row as it was before the update
+/// - for DIR_ROWS cycles after reset the write port clears one row per
+///   cycle, every lookup misses and training is dropped
+///
+/// # Rationale
+///
+/// - a row holds one sub-entry per bp_btb slot, so one read covers the
+///   whole block; the sub-entry tag also hashes in the slot's offset, so a
+///   slot the bp_btb gives to another branch does not inherit its
+///   predictions
+/// - the base prediction is the bp_btb slot counter; the provider is the
+///   longest-history hit, and a newly allocated provider that is still weak
+///   defers to the next shorter hit
+/// - a misprediction allocates one sub-entry in a longer table whose entry
+///   is free (invalid or not useful), alternating between the first two
+///   candidates; with none free, the useful bits of the longer tables are
+///   cleared instead, so an entry stays protected only while it keeps
+///   being right where its alternative is wrong
+pub module bp_dir::<CFG: core_cfg> (
+    clk       : input  clock                           ,
+    rst       : input  reset                           ,
+    /// Lookup of the block entered at i_lk_pc with history
+    /// i_lk_hist, every cycle
+    i_lk_valid: input  logic                           ,
+    /// See i_lk_valid.
+    i_lk_pc   : input  logic                       <64>,
+    /// See i_lk_valid.
+    i_lk_hist : input  logic  <bpu_pkg::<CFG>::HIST_W> ,
+    /// The bp_btb result of the same lookup (BTB_LAT =
+    /// DIR_LAT): slot offsets and base counters
+    i_btb     : input  bpu_pkg::<CFG>::BtbMeta         ,
+    /// Predicted direction of each slot, for the lookup of
+    /// the previous cycle
+    o_tk      : output logic  <bpu_pkg::<CFG>::BP_SLOTS>,
+    /// See o_tk.
+    o_meta    : output bpu_pkg::<CFG>::DirMeta         ,
+    /// Training of one committed block per cycle, written
+    /// at the edge
+    i_upd     : input  core_types::<CFG>::BpUpdate     ,
+    o_ev      : output core_types::<CFG>::DirPerf      , // registered training events
+) {
+    import core_types::<CFG>::*;
+    import bpu_pkg::<CFG>::*;
+
+    const DK: u32 = DIR_N * BP_SLOTS; // sub-entry arrays, table-major
+
+    // XOR-fold of the newest len history bits.
+    function fold_idx (
+        h  : input logic<HIST_W>,
+        len: input u32          ,
+    ) -> logic<DIR_IDX_W> {
+        var r: logic<DIR_IDX_W>;
+        r = 0;
+        for b in 0..HIST_W {
+            if b <: len {
+                r[b % DIR_IDX_W] = r[b % DIR_IDX_W] ^ h[b];
+            }
+        }
+        return r;
+    }
+    function fold_tag (
+        h  : input logic<HIST_W>,
+        len: input u32          ,
+        w  : input u32          ,
+    ) -> logic<DIR_TAG_W> {
+        var r: logic<DIR_TAG_W>;
+        r = 0;
+        for b in 0..HIST_W {
+            if b <: len {
+                r[b % w] = r[b % w] ^ h[b];
+            }
+        }
+        return r;
+    }
+    function idx_of (
+        pc : input logic<64>    ,
+        h  : input logic<HIST_W>,
+        len: input u32          ,
+    ) -> logic<DIR_IDX_W> {
+        return pc[DIR_IDX_W:1] ^ pc[2 * DIR_IDX_W:DIR_IDX_W + 1] ^ fold_idx(h, len);
+    }
+    function tag_of (
+        pc : input logic<64>    ,
+        h  : input logic<HIST_W>,
+        len: input u32          ,
+    ) -> logic<DIR_TAG_W> {
+        return pc[DIR_IDX_W + DIR_TAG_W:DIR_IDX_W + 1] ^ fold_tag(h, len, DIR_TAG_W) ^ (fold_tag(h, len, DIR_TAG_W - 1) << 1);
+    }
+    // Sub-entry tag of the slot at foff.
+    function stag (
+        t   : input logic<DIR_TAG_W>,
+        foff: input logic<FOFF_W>   ,
+    ) -> logic<DIR_TAG_W> {
+        return t ^ (foff as DIR_TAG_W);
+    }
+    // Highest set bit of x as a one-hot; 0 when x is 0.
+    function last_of (
+        x: input logic<DIR_N>,
+    ) -> logic<DIR_N> {
+        var r: logic<DIR_N>;
+        var f: logic<DIR_N>;
+        for i in 0..DIR_N {
+            r[i] = x[DIR_N - 1 - i];
+        }
+        f = tree_first::<DIR_N>(r);
+        for i in 0..DIR_N {
+            r[i] = f[DIR_N - 1 - i];
+        }
+        return r;
+    }
+    function enc (
+        x: input logic<DIR_N>,
+    ) -> logic<DIR_PROV_W> {
+        var r: logic<DIR_PROV_W>;
+        r = 0;
+        for i in 0..DIR_N {
+            if x[i] {
+                r = r | (i as DIR_PROV_W);
+            }
+        }
+        return r;
+    }
+    function is_weak (
+        c: input logic<3>,
+    ) -> logic {
+        return c == 3'd3 || c == 3'd4;
+    }
+
+    // ---- Tables ----
+
+    var swp_q: logic           ; // reset sweep in progress
+    var swi_q: logic<DIR_IDX_W>;
+    always_ff {
+        if_reset {
+            swp_q = 1'b1;
+            swi_q = 0;
+        } else if swp_q {
+            swi_q = swi_q + 1;
+            if swi_q == DIR_ROWS - 1 {
+                swp_q = 1'b0;
+            }
+        }
+    }
+
+    var r_idx: logic<DIR_IDX_W>     [DIR_N];
+    var r_tag: logic<DIR_TAG_W>     [DIR_N];
+    for i in 0..DIR_N :g_lk {
+        assign r_idx[i] = idx_of(i_lk_pc, i_lk_hist, dir_len(i));
+        assign r_tag[i] = tag_of(i_lk_pc, i_lk_hist, dir_len(i));
+    }
+
+    var w_idx: logic<DIR_IDX_W>         [DIR_N];
+    var w_vt : logic                    [DK]   ;
+    var w_c  : logic                    [DK]   ;
+    var w_u  : logic                    [DK]   ;
+    var d_vt : logic<1 + DIR_TAG_W>     [DK]   ;
+    var d_c  : logic<3>                 [DK]   ;
+    var d_u  : logic                    [DK]   ;
+    var rd_vt: logic<1 + DIR_TAG_W>     [DK]   ;
+    var rd_c : logic<3>                 [DK]   ;
+    var rd_u : logic                    [DK]   ;
+    for e in 0..DK :g_tab {
+        var vt_q: logic<1 + DIR_TAG_W> [DIR_ROWS];
+        var c_q : logic<3>             [DIR_ROWS];
+        var u_q : logic                [DIR_ROWS];
+        always_ff {
+            if i_lk_valid {
+                rd_vt[e] = vt_q[r_idx[e / BP_SLOTS]];
+                rd_c[e]  = c_q[r_idx[e / BP_SLOTS]];
+                rd_u[e]  = u_q[r_idx[e / BP_SLOTS]];
+            }
+            if w_vt[e] {
+                vt_q[w_idx[e / BP_SLOTS]] = d_vt[e];
+            }
+            if w_c[e] {
+                c_q[w_idx[e / BP_SLOTS]] = d_c[e];
+            }
+            if w_u[e] {
+                u_q[w_idx[e / BP_SLOTS]] = d_u[e];
+            }
+        }
+    }
+
+    // ---- Lookup ----
+
+    var lk_v_q : logic                      ;
+    var lk_tg_q: logic<DIR_TAG_W>    [DIR_N];
+    always_ff {
+        if_reset {
+            lk_v_q  = 1'b0;
+            for i in 0..DIR_N {
+                lk_tg_q[i] = 0;
+            }
+        } else if i_lk_valid {
+            lk_v_q  = !swp_q;
+            lk_tg_q = r_tag;
+        } else {
+            lk_v_q = 1'b0;
+        }
+    }
+
+    var meta: DirMeta              ;
+    var tk  : logic   <BP_SLOTS>   ;
+    always_comb {
+        meta = 0 as DirMeta;
+        for k in 0..BP_SLOTS {
+            var sm  : SlotMeta     ;
+            var ds  : DirSlot      ;
+            var hit : logic<DIR_N> ;
+            var p1h : logic<DIR_N> ;
+            var a1h : logic<DIR_N> ;
+            var base: logic        ;
+            sm   = i_btb.slots[k] as SlotMeta;
+            base = sm.ctr[1];
+            ds   = 0 as DirSlot;
+            for i in 0..DIR_N {
+                hit[i]     = lk_v_q && rd_vt[i * BP_SLOTS + k] == {1'b1, stag(lk_tg_q[i], sm.foff)};
+                ds.free[i] = !rd_vt[i * BP_SLOTS + k][DIR_TAG_W] || !rd_u[i * BP_SLOTS + k];
+            }
+            p1h  = last_of(hit);
+            a1h  = last_of(hit & ~p1h);
+            ds.pv   = p1h != 0;
+            ds.prov = enc(p1h);
+            ds.alt  = base;
+            for i in 0..DIR_N {
+                if p1h[i] {
+                    ds.pctr = rd_c[i * BP_SLOTS + k];
+                    ds.pu   = rd_u[i * BP_SLOTS + k];
+                }
+                if a1h[i] {
+                    ds.alt = rd_c[i * BP_SLOTS + k][2];
+                }
+            }
+            meta.slots[k] = ds;
+            tk[k]         = if !ds.pv ? base : if is_weak(ds.pctr) && !ds.pu ? ds.alt : ds.pctr[2];
+        }
+    }
+    assign o_meta = meta;
+    assign o_tk   = tk;
+
+    // ---- Update ----
+
+    let u  : BpUpdate                  = i_upd;
+    let um : BpMeta                    = u.meta as BpMeta;
+    let uc : BpCkpt                    = u.ckpt as BpCkpt;
+    let uh : logic   <HIST_W>          = uc.hist;
+    var u_tg: logic<DIR_TAG_W> [DIR_N];
+    for i in 0..DIR_N :g_up {
+        assign u_tg[i] = tag_of(u.start_pc, uh, dir_len(i));
+        always_comb {
+            w_idx[i] = if swp_q ? swi_q : idx_of(u.start_pc, uh, dir_len(i));
+        }
+    }
+
+    var pick_q: logic; // which of the first two candidates the next allocation takes
+    var ev_pv : logic<BP_SLOTS>;
+    var ev_mis: logic<BP_SLOTS>;
+    var ev_al : logic<BP_SLOTS>;
+    var ev_af : logic<BP_SLOTS>;
+    always_comb {
+        for e in 0..DK {
+            w_vt[e] = swp_q;
+            w_c[e]  = 1'b0;
+            w_u[e]  = 1'b0;
+            d_vt[e] = 0;
+            d_c[e]  = 0;
+            d_u[e]  = 1'b0;
+        }
+        ev_pv  = 0;
+        ev_mis = 0;
+        ev_al  = 0;
+        ev_af  = 0;
+        for k in 0..BP_SLOTS {
+            var sm   : SlotMeta     ;
+            var ds   : DirSlot      ;
+            var act  : logic        ;
+            var tkn  : logic        ;
+            var pred : logic        ;
+            var above: logic<DIR_N> ;
+            var cand : logic<DIR_N> ;
+            var c1   : logic<DIR_N> ;
+            var c2   : logic<DIR_N> ;
+            var sel  : logic<DIR_N> ;
+            var grow : logic        ;
+            sm   = um.btb.slots[k] as SlotMeta;
+            ds   = um.dir.slots[k] as DirSlot;
+            act  = !swp_q && u.valid && um.btb.hit && sm.v && sm.foff <= u.last && u.pd.start[sm.foff]
+                && u.pd.cfi[sm.foff] == CfiKind::BR;
+            tkn  = u.res.exit_v && u.res.exit_foff == sm.foff;
+            pred = if !ds.pv ? sm.ctr[1] : if is_weak(ds.pctr) && !ds.pu ? ds.alt : ds.pctr[2];
+            for i in 0..DIR_N {
+                above[i] = !ds.pv || i >: ds.prov;
+            }
+            cand = ds.free & above;
+            c1   = tree_first::<DIR_N>(cand);
+            c2   = tree_first::<DIR_N>(cand & ~c1);
+            sel  = if pick_q && c2 != 0 ? c2 : c1;
+            grow = act && pred != tkn && above != 0;
+            for i in 0..DIR_N {
+                if act && ds.pv && ds.prov == i {
+                    w_c[i * BP_SLOTS + k] = 1'b1;
+                    d_c[i * BP_SLOTS + k] = if tkn ? (if ds.pctr == 3'd7 ? 3'd7 : ds.pctr + 3'd1) : (if ds.pctr == 3'd0 ? 3'd0 : ds.pctr - 3'd1);
+                    if ds.pctr[2] != ds.alt {
+                        w_u[i * BP_SLOTS + k] = 1'b1;
+                        d_u[i * BP_SLOTS + k] = ds.pctr[2] == tkn;
+                    }
+                }
+                if grow && sel[i] {
+                    w_vt[i * BP_SLOTS + k] = 1'b1;
+                    d_vt[i * BP_SLOTS + k] = {1'b1, stag(u_tg[i], sm.foff)};
+                    w_c[i * BP_SLOTS + k]  = 1'b1;
+                    d_c[i * BP_SLOTS + k]  = if tkn ? 3'd4 : 3'd3;
+                    w_u[i * BP_SLOTS + k]  = 1'b1;
+                    d_u[i * BP_SLOTS + k]  = 1'b0;
+                }
+                if grow && cand == 0 && above[i] {
+                    w_u[i * BP_SLOTS + k] = 1'b1;
+                    d_u[i * BP_SLOTS + k] = 1'b0;
+                }
+            }
+            ev_pv[k]  = act && ds.pv;
+            ev_mis[k] = act && pred != tkn;
+            ev_al[k]  = grow && cand != 0;
+            ev_af[k]  = grow && cand == 0;
+        }
+    }
+
+    // ---- Events ----
+
+    var ev_q: DirPerf;
+    always_ff {
+        if_reset {
+            pick_q = 1'b0;
+            ev_q   = 0 as DirPerf;
+        } else {
+            if ev_al != 0 {
+                pick_q = !pick_q;
+            }
+            ev_q.prov  = ev_pv != 0;
+            ev_q.mis   = ev_mis != 0;
+            ev_q.alloc = ev_al != 0;
+            ev_q.afail = ev_af != 0;
+        }
+    }
+    assign o_ev = ev_q;
+}

@@ -1353,7 +1353,7 @@ struct FtqRead   { base: logic<64>, pred: BlockPred }          // BRU read port 
 | `DQ_N` | `extract` | 8 | 16 | 旧 fetch buffer は 8 records。4×FETCH_W とする。 |
 | `BP_BTB_N` / `BP_SLOTS` (`bpu_pkg`) | `bpu` | 4096 / 2 | 4096 / 3 | blkpred は 4096 entry。8 B の dword で cond slot 2 個が kernel の 98.1 % を覆った (`blkpred.veryl:14-21`)。32 B の block では 1 個足す。`bpu_pkg` は `BP_SLOTS = FETCH_W/2 + 1` と導く。tag は 16 bit。 |
 | `BP_RAS_N` (`bpu_pkg`) | `bpu` | 16 | 32 | 旧 ras は 16。`bpu_pkg` は `BP_RAS_N = 8×FETCH_W` と導く。 |
-| `PRED_META_W` / `PRED_CKPT_W` | `bpu` (幅の検査) | 17 / 68 | 27 / 69 | 【決定】(M1b) `bpu_pkg` の layout から決まる幅。meta は `BtbMeta {hit, tail_v, tail_foff, slots[BP_SLOTS] {v, foff, ctr}}` (2 + FOFF_W + BP_SLOTS×(3 + FOFF_W) bit)、ckpt は `RasCkpt {tos, top}` (idx_w(BP_RAS_N) + 64 bit)。構成値との不一致は `bpu_pkg::LAYOUT_ERR` が非 0 になり、`tb/test_front_unit.veryl` が両構成で 0 を検査する (§F.2 の「elaborate 時に検査」の実体)。理由: 不透明型の幅は予測器の中身が決まった時点でそれに合わせる約束だった。 |
+| `PRED_META_W` / `PRED_CKPT_W` | `bpu` (幅の検査) | 41 / 132 | 63 / 133 | 【決定】(M1b) `bpu_pkg` の layout から決まる幅。(Phase 16 P1) meta は `BpMeta {dir: DirMeta, btb: BtbMeta}` に、ckpt は `BpCkpt {hist, ras: RasCkpt}` に広げた (`DirMeta` は slot ごとに `{pv, prov, pctr, pu, alt, free[DIR_N]}`、hist は `HIST_W` = 64 bit)。M1b の時点では meta は `BtbMeta {hit, tail_v, tail_foff, slots[BP_SLOTS] {v, foff, ctr}}` (2 + FOFF_W + BP_SLOTS×(3 + FOFF_W) bit)、ckpt は `RasCkpt {tos, top}` (idx_w(BP_RAS_N) + 64 bit)。構成値との不一致は `bpu_pkg::LAYOUT_ERR` が非 0 になり、`tb/test_front_unit.veryl` が両構成で 0 を検査する (§F.2 の「elaborate 時に検査」の実体)。理由: 不透明型の幅は予測器の中身が決まった時点でそれに合わせる約束だった。 |
 
 最終値は M3 の sweep で、`ftq_full`/`fbq_full`/`dq_full` の発火数と IPC の膝の位置を見て決めるとしていた。`BP_SLOTS` は、commit された block 範囲あたりの条件分岐数を census で数えて決める。【決定】(M3、U21) M3 で sweep したのは `FTQ_N` だけで、W2 を 32 にした (§3.3、§F.3)。`FBQ_N`、`DQ_N`、`BP_*` は sweep せず上の値のままとする。予測器の大きさは、予測器の構成 (§F.4) と一緒に計画に残す。
 
@@ -1415,7 +1415,7 @@ ftq は recover の起点 (keep point) を bpu に 1 つの record `BpRecover` �
 内部構造 (bpu の中だけで差し替える):
 
 - 表の部品 `bp_btb`, `bp_dir`, `bp_ind`。サイクル t に `{lk_valid, lk_pc, lk_hist}` を受け取り、登録済みの結果をちょうど t+`LAT` に出す。`LAT` と meta の配置は `bpu_pkg` に部品ごとに公表し、bpu の段制御 (taken の後に捨てる lookup の数、override の整列) はこの値だけから導く。表の部品は投機状態を持たない (recover ポートが無い)。update は、運ばれてきた `meta` と `ckpt` から行う。表を読み直さず、commit 済み history から index を再計算しない。
-- 投機状態は `bp_hist` (global/path history) と `bp_ras` だけであり、`PredCkpt` で戻す。
+- 投機状態は path history と `bp_ras` だけであり、`PredCkpt` で戻す。【決定】(Phase 16 P1) history は `bpu` の 1 本のレジスタ `hist_q` と `bpu_pkg::hist_push` で持ち、`bp_hist` という module は作らない。理由: 中身がレジスタ 1 本と関数 1 つで、module にしても配線が増えるだけである。
 - 【決定】update は meta から行い、学習のための読み出しポート (旧 blkpred の dt コピー) を持たない。理由: 表を 1R1W のまま保て、SRAM が半分で済む。旧コアでは、TAGE と iBTB が committed history から index を再計算する前提 (`tage.veryl:13-20`) が Stage-A/B の分割で崩れていた (推定)。その種のずれも起きなくなる。
 - 【決定】表の index は `start_pc` (halfword 単位) の hash とし、slot の offset は `start_pc` からの相対で表す。理由: 予測は、学習したときと同じ入口位置でしか使われない。したがって旧コアの mid-dword re-entry と decode-alignment aliasing (re-entry guard を緩めたら ext_taken_redir が 0 から 1476 に増えた) は発生源で消え、別の guard が要らない。call の整列 block の途中へ return しても別の entry を読むので、旧コアが run-ahead RAS を断念した call→ret→call の空転も起きない。代償は、同じ整列 block への入口ごとに entry を消費すること。【計画】容量は `bp_btb` の hit 率で決める (予測器とともに M3 から計画に移した)。
 
@@ -1435,7 +1435,7 @@ history と RAS の修復 (所有者 `bp_hist`, `bp_ras`):
 この手順は、partial kill、PdRedirect、commit backstop、その他の full kill で共通であり、どれでも正確に戻る。旧コアの「commit 済みの twin から戻す」と「16×64 の RAS 全コピー」は、early redirect では近似にすぎなかったが、これを置き換える。
 
 - 不変条件 (所有者 `bp_hist`): block n の lookup に実際に使った history を `ckpt(n)` として ftq に入れ、update はその `ckpt(n)` で行う。recover の後に出す最初の lookup は、正しい path で予測していたら使っていたはずの history を使う。
-- 【計画】(M3 から計画に移した、上の予測器の【決定】) history の定義: block n+1 の lookup が block n の bit を待つ (cond を含む block ごとに bubble) か、1 block 遅れた history を使うか。TAGE の的中率と bpu の bubble を測って決める。上の不変条件はどちらの定義でも成り立つ。
+- 【決定】(Phase 16 P1) history の定義: taken の exit だけで更新する path history とする。taken の exit ごとに 1 bit shift し、その命令の PC と target の 8 bit を XOR する (`hist_push`)。not-taken の block は history を変えない。理由: taken の block の後は `BTB_LAT=1` の bubble で次の lookup が 1 サイクル後になるので、次の lookup はちょうど更新後の history を使える。not-taken の block の次の lookup は同じサイクルに出るが、history は変わらないので待つ必要が無い。したがって「block n の bit を待つ bubble」も「1 block 遅れの history」も要らない。recover は ckpt の hist に、keep point が taken ならその push を足す。CoreMark の trace モデルでは、cond の outcome を 1 bit ずつ入れる古典的な大域履歴と的中率がほぼ同じだった (straddle 以外の外れ 1.09 対 1.00 MPKI、表の大きさは同じ。`doc/phase16_perf_plan.md` §8)。
 - `bp_ras` は BP_RAS_N entry の循環スタックで、投機側 1 本だけを持つ (arch stack は持たない)。`ckpt` は `{tos, top の値}`。push/pop は最終予測の段で exit_kind に従って行い、RET の target はその段の top から取る。溢れたら最古を上書きする。
 
 旧予測器の扱い:
@@ -1444,8 +1444,8 @@ history と RAS の修復 (所有者 `bp_hist`, `bp_ras`):
 |---|---|---|---|
 | `blkpred` | dword index、tag 付き、cond slot 2 個 (13-bit offset + 2-bit ctr) と tail slot 1 個 (kind、64-bit target)、clocked 1R1W、2 サイクル RMW (別コピー dt) | `bp_btb` の母体で、M1 の唯一の表。block を `FETCH_BYTES` に、slot 数を `BP_SLOTS` に一般化し、index/tag を `start_pc` 単位にする。`LAT` を公表する。学習は meta から行い、dt コピーを捨てる。straddle する CFI は学習しない (§F.7 V4)。 | M1b |
 | `btb` | 命令 PC で index、lane ごとに全複製 (d0/d1)、`BTB_SYNC_READ` が私有 const | 部品としては使わない。lane 複製は 4 lane で 4 コピーになり、拡張しない。役割は `bp_btb` が吸収する。2 段の BTB が要るなら `bp_btb` の大容量段として作る (【計画】: taken block の bubble 率で判断。予測器とともに M3 から計画に移した)。 | - |
-| `bht` | gshare 8192×2b、index は core が計算、予測 2 + commit 側の読み 1 | `bp_dir` の base 表。block 単位の row (BP_SLOTS 個の ctr) にする。index は bpu 内で計算する。commit 側の読みポート (TAGE の altpred 用) は meta で置き換えて削除する。 | 計画 (M3 では建てない) |
-| `tage` | 3 表 (hist 8/21/55)、register file、2 port、committed history から index を再計算して学習 | `bp_dir` の provider。history は `bp_hist` から受け取る。fold 幅を param にする (`tage.veryl:74-99` の 10/8 固定を解消)。学習は ckpt と meta から行う。`LAT` を公表する。大きな reset loop は valid bit に置き換える。 | 計画 (M3 では建てない) |
+| `bht` | gshare 8192×2b、index は core が計算、予測 2 + commit 側の読み 1 | `bp_dir` の base 表。block 単位の row (BP_SLOTS 個の ctr) にする。index は bpu 内で計算する。commit 側の読みポート (TAGE の altpred 用) は meta で置き換えて削除する。 | Phase 16 P1: 別表は作らず、`bp_btb` の slot の 2-bit counter を `bp_dir` の base にした |
+| `tage` | 3 表 (hist 8/21/55)、register file、2 port、committed history から index を再計算して学習 | `bp_dir` の provider。history は `bp_hist` から受け取る。fold 幅を param にする (`tage.veryl:74-99` の 10/8 固定を解消)。学習は ckpt と meta から行う。`LAT` を公表する。大きな reset loop は valid bit に置き換える。 | Phase 16 P1 で `bp_dir` として建てた (4 表、各 1024 行、行に slot ごとの sub-entry) |
 | `ibtb` | 512 entry、index = gshare ^ 間接 path history (core 内で計算)、2 複製 | `bp_ind`。間接になりうるのは exit slot だけなので、block あたり 1 回読む。path history は `bp_hist` から受け取る。学習は運ばれた状態で行う。 | 計画 (M3 では建てない) |
 | `ras` | spec/arch/run-ahead の 3 本、recover は arch→spec の全コピー、`5'd16` リテラル | `bp_ras` に作り直す。ckpt `{tos, top}`、DEPTH を param にする、pop-then-push を追加する。 | M1b |
 

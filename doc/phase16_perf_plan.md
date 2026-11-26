@@ -147,3 +147,67 @@ CM は CoreMark -O2。「定常」は 10 と 1 iteration の差、CM1 は 1 iter
 - 目標の見直しの提案: 第 1 目標 (W2 1.35、W4 1.7) は「P1 + straddle + P2」で届く範囲とし、P1 単独の目標とはしない。第 2 目標 (1.6 / 2.0) は予測の天井 (1.33 / 1.72) を超えるので、P5 の load 経路 (ld_other) と P4 の帯域が必須で、P0 の時点ではその上限は測れていない。P5 に入る前に、load-use レイテンシを 1 サイクル減らす oracle で天井を測る。
 
 【決定】(2026-11-26、ユーザ) 上の提案を採る。P1.5 を手順に足し、第 1 目標は P1 + P1.5 + P2 で届く範囲として扱う。
+
+## 8. P1 の結果 (2026-11-26、branch `phase16/perf`)
+
+### 8.1 履歴の定義を trace モデルで決めた
+
+P0 の oracle の trace (`test/hex/orc/coremark{,10}.orc.hex`) を Python の TAGE モデル (`test/gates/bp_model.py`) に流し、定常状態 (10 と 1 iteration の差) の条件分岐の外れを比べた。block 境界をまたぐ 32-bit の分岐 (straddle) は方向予測では直らないので、taken なら外れとして別に数えた。commit での更新の遅れ (16 分岐) を入れても値はほとんど変わらない (下は遅れ 16)。
+
+| 予測器 | 外れ MPKI | うち straddle | straddle 以外 |
+|---|---|---|---|
+| bimodal | 16.04 | 4.45 | 11.59 |
+| TAGE 4 表、cond の outcome を 1 bit ずつ入れる大域履歴、長さ 8/16/32/64 | 5.57 | 4.45 | 1.12 |
+| TAGE 4 表、taken の exit だけで更新する path history (1 bit shift)、長さ 8/16/32/64 | 5.46 | 4.45 | 1.01 |
+| 同、2 bit shift、長さ 16/32/64/128 | 5.44 | 4.45 | 1.00 |
+| 同、2 bit shift、6 表 8..128 | 5.40 | 4.45 | 0.95 |
+
+モデルの bimodal (16.0) は実機 (17.0) に、straddle の 4.45 は P0 の oracle の残り (4.45) に合っている。taken だけで更新する path history は、古典的な大域履歴と同じ精度が出る。この定義では not-taken の block が履歴を変えず、taken の block の後には元から 1 サイクルの bubble がある。そのため、計画で比べるつもりだった「block ごとに bubble を払う」と「1 block 遅れの履歴」のどちらも要らない (設計書 §F.4 の【決定】)。表を増やしても 0.05 MPKI しか減らないので、4 表、1 bit shift、64 bit の履歴を採った。
+
+### 8.2 建てたもの
+
+- `bp_dir` (新規): TAGE。4 表 × 1024 行、tag 9 bit、3-bit counter、1-bit useful。行は bp_btb の slot ごとの sub-entry を持ち、1 回の読みで block 全体を覆う。sub-entry の tag には slot の offset を XOR し、slot が別の分岐に移っても前の予測を引き継がない。base は bp_btb の slot の 2-bit counter。新しく割り当てた弱い provider は alt に従う。外れたら provider より長い表の空き 1 つに割り当て、空きが無ければ長い表の useful を落とす。学習は meta と ckpt の履歴から行い、表を読み直さない。リセット後 1024 サイクルで valid を掃く。
+- `bpu`: path history のレジスタ `hist_q` (64 bit) と recover での復元。`PredMeta` = `{DirMeta, BtbMeta}`、`PredCkpt` = `{hist, RasCkpt}` (W2 41 / 132 bit、W4 63 / 133 bit)。
+- `bp_btb`: slot の方向を `bp_dir` から受ける (`i_s_tk`)。
+- イベント `front.dir.{prov,mis,alloc,afail}` (`DirPerf`) を発火の行列と `perf_report.py` に足した。
+
+### 8.3 性能
+
+CoreMark の定常状態 (§7.2 と同じ測り方):
+
+| 構成 | ビルド | P0 IPC | P1 IPC | 天井 (dir) | CoreMark/MHz | 条件分岐の外れ MPKI (P0 → P1) |
+|---|---|---|---|---|---|---|
+| W2 | -O2 | 1.031 | 1.298 | 1.329 | 3.94 | 17.01 → 5.58 |
+| W4 | -O2 | 1.259 | 1.668 | 1.720 | 5.07 | 16.53 → 4.62 |
+| W2 | -O3 + B | 0.765 | 0.888 | | 2.91 | 29.52 → 18.50 |
+| W4 | -O3 + B | 0.934 | 1.157 | | 3.80 | 26.61 → 13.92 |
+
+- 天井までの伸びしろのうち W2 で 90 %、W4 で 89 % を取った。残る条件分岐の外れの大半は straddle (V4、W2 4.94 / W4 3.24 MPKI) で、TAGE の方向の外れは W2 1.13、W4 1.21 MPKI。
+- fe_mis は W2 10.2 → 3.9 %、W4 10.9 → 4.5 %。CPI スタックの最大項目は ld_other (W2 18.4 %、W4 28.2 %) になった。
+
+他の bench (1 回の実行全体の IPC、P0 → P1): dhrystone W2 0.977 → 1.102、W4 1.278 → 1.452。fpmm W2 1.447 → 1.482、W4 1.752 → 1.807。spmv W2 0.902 → 0.910、W4 1.151 → 1.160。悪化したものは無い。
+
+### 8.4 ゲート
+
+すべて pass、`fell_back` 0。boot のサイクル数は CLAUDE.md 記載値 (P1 以前) との比。
+
+| ゲート | 結果 | サイクル |
+|---|---|---|
+| G0 (`veryl test`) | 874 pass / 0 fail | |
+| GL-B (`test_w2_linux_boot_lockstep`) | pass、mismatch 0 (retire stream は不変) | 14,619,969 → 13,039,687 (−10.8 %) |
+| N=1 boot (`test_soc_linux_boot`) | pass | 14,695,563 → 13,070,000 (−11.1 %) |
+| hvlinux (`test_soc_hvlinux`) | pass | 18,792,075 → 17,284,911 (−8.0 %) |
+| N=2 SMP boot (`test_soc_smp_linux_boot_2hart`) | pass | 19,446,659 → 17,705,739 (−9.0 %) |
+| W4 N=2 SMP boot (`test_w4_smp_linux_boot_2hart`) | pass | 15,235,699 (W4 は予測器の slot が 3 本で W2 と形が違うので足した) |
+
+`fire_check.py` (G0 + boot 3 本) は全行 ok。`front.dir.*` は G0 で prov 2,106,079、mis 60,659、alloc 35,462、afail 940。
+
+### 8.5 規模 (Vivado、`core_w2`、`fae0861b` との比)
+
+| 項目 | P0 | P1 | 差 |
+|---|---|---|---|
+| LUT | 306,295 | 308,997 | +2,702 (+0.9 %) |
+| FF | 95,261 | 98,213 | +2,952 (+3.1 %) |
+| Block RAM tile | 25.5 | 29.5 | +4 |
+
+`bp_dir` 自体は LUT 1,034 (うち LUTRAM 768)、FF 81、RAMB 8。`bpu` の残り (履歴の hash) が LUT +252。残りの差は PRED_META と PRED_CKPT を広げたことで、それを持つ FTQ と分岐の checkpoint の側に出る。

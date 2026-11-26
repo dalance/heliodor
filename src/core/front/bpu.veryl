@@ -3,11 +3,17 @@
 /// # Owns
 ///
 /// - the ckpt enqueued with block n is the speculative state used to
-///   predict block n, before n's own push or pop
+///   predict block n (path history and RAS), before n's own update
 /// - the lookup index never depends on a table result of the same cycle
+/// - the path history a lookup uses is the one the correct path would use:
+///   only a taken exit changes it, and the lookup issued in the cycle a
+///   block fires taken is dropped anyway; recover restores it from the
+///   ckpt and pushes the keep point's own taken exit
 ///
 /// # Rationale
 ///
+/// - the direction of a conditional slot comes from bp_dir (TAGE), read
+///   in parallel with bp_btb and combined in the prediction stage
 /// - bp_btb has BTB_LAT = 1: the sequential successor is looked up
 ///   speculatively and dropped when the block turns out taken, one bubble
 ///   per taken block; the ftq depth hides it
@@ -47,6 +53,7 @@ pub module bpu::<CFG: core_cfg> #(
     /// A predicted-taken block cost one lookup slot
     o_ev_taken_bubble: output logic                           ,
     o_ev_btb         : output core_types::<CFG>::BtbPerf      ,
+    o_ev_dir         : output core_types::<CFG>::DirPerf      ,
 ) {
     import core_types::<CFG>::*;
     import bpu_pkg::<CFG>::*;
@@ -70,11 +77,14 @@ pub module bpu::<CFG: core_cfg> #(
     var b_rvc : logic        ;
     var b_ras : logic        ; // a return exit takes the RAS top
     var b_meta: BtbMeta      ;
+    var d_meta: DirMeta      ;
+    var d_tk  : logic<BP_SLOTS>;
     var orc_n : OrcPos       ;
     var orc_r : OrcPos       ;
     var orc_q : OrcPos       ;
     var r_top : logic    <64>;
     var r_ckpt: RasCkpt      ;
+    var hist_q: logic<HIST_W>; // path history after the fired blocks
 
     // Prediction of the block in p1: a return takes the stack top.
     let ret : logic     = is_pop(b_pred.exit_kind);
@@ -86,13 +96,30 @@ pub module bpu::<CFG: core_cfg> #(
         }
     }
     let base  : logic<64> = p1_pc_q & ~((CFG::FETCH_BYTES - 1) as 64);
-    let ret_pc: logic<64> = base + {pred.exit_foff, 1'b0} + (if b_rvc ? 64'd2 : 64'd4);
+    let x_pc  : logic<64> = base + {pred.exit_foff, 1'b0};
+    let ret_pc: logic<64> = x_pc + (if b_rvc ? 64'd2 : 64'd4);
 
     let enq_v: logic = p1_v_q && !i_rcv.valid;
     let fire : logic = enq_v && i_enq_ready;
     let taken: logic = fire && pred.exit_v;
 
+    // Recover: the keep point's own call or return, and its history push,
+    // when it was taken.
+    let rck  : BpCkpt          = i_rcv.ckpt as BpCkpt;
+    let rk   : CfiKind         = i_rcv.pd.cfi[i_rcv.foff] as CfiKind;
+    let rapp : logic           = i_rcv.apply && i_rcv.taken;
+    // The keep point is a 16-bit op when the next halfword starts an
+    // instruction (or it is the block's last halfword: a 32-bit op there is
+    // carried and owned by the next block).
+    let rrvc : logic           = i_rcv.foff == NH - 1 || i_rcv.pd.start[i_rcv.foff + 1];
+    let rbase: logic  <64>     = i_rcv.start_pc & ~((CFG::FETCH_BYTES - 1) as 64);
+    let rx_pc: logic  <64>     = rbase + {i_rcv.foff, 1'b0};
+    let rhist: logic  <HIST_W> = if rapp ? hist_push(rck.hist, rx_pc, i_rcv.pc) : rck.hist;
+
     // The lookup index uses registered state and the recover record only.
+    // hist_q is current for every lookup that is used: a not-taken block
+    // does not change it, and a taken one drops the lookup issued with it.
+    let lk_hist: logic<HIST_W> = if i_rcv.valid ? rhist : hist_q;
     let lk_pc: logic<64> = if i_rcv.valid ?
         i_rcv.pc
     : if !run_q ?
@@ -113,10 +140,24 @@ pub module bpu::<CFG: core_cfg> #(
         o_pred    : t_pred,
         o_exit_rvc: t_rvc ,
         o_meta    : b_meta,
+        i_s_tk    : d_tk  ,
         o_tail    : t_tail,
         o_tail_rvc: t_trvc,
         i_upd             ,
         o_ev      : o_ev_btb,
+    );
+
+    inst u_dir: bp_dir::<CFG> (
+        clk                ,
+        rst                ,
+        i_lk_valid: 1'b1   ,
+        i_lk_pc   : lk_pc  ,
+        i_lk_hist : lk_hist,
+        i_btb     : b_meta ,
+        o_tk      : d_tk   ,
+        o_meta    : d_meta ,
+        i_upd              ,
+        o_ev      : o_ev_dir,
     );
 
     #[ifdef(HELIODOR_OBS)]
@@ -164,15 +205,7 @@ pub module bpu::<CFG: core_cfg> #(
         assign orc_q  = 0;
     }
 
-    // Recover: the keep point's own call or return, when it was taken.
-    let rk   : CfiKind     = i_rcv.pd.cfi[i_rcv.foff] as CfiKind;
-    let rapp : logic       = i_rcv.apply && i_rcv.taken;
-    // The keep point is a 16-bit op when the next halfword starts an
-    // instruction (or it is the block's last halfword: a 32-bit op there is
-    // carried and owned by the next block).
-    let rrvc : logic       = i_rcv.foff == NH - 1 || i_rcv.pd.start[i_rcv.foff + 1];
-    let rbase: logic  <64> = i_rcv.start_pc & ~((CFG::FETCH_BYTES - 1) as 64);
-    let rret : logic  <64> = rbase + {i_rcv.foff, 1'b0} + (if rrvc ? 64'd2 : 64'd4);
+    let rret : logic  <64> = rx_pc + (if rrvc ? 64'd2 : 64'd4);
 
     inst u_ras: bp_ras::<CFG> (
         clk                                          ,
@@ -183,7 +216,7 @@ pub module bpu::<CFG: core_cfg> #(
         i_op_pop   : taken && ret,
         i_op_val   : ret_pc                          ,
         i_rst_valid: i_rcv.valid                     ,
-        i_rst_ckpt : i_rcv.ckpt as RasCkpt           ,
+        i_rst_ckpt : rck.ras                         ,
         i_rst_push : rapp && is_push(rk),
         i_rst_pop  : rapp && is_pop(rk),
         i_rst_val  : rret                            ,
@@ -195,7 +228,13 @@ pub module bpu::<CFG: core_cfg> #(
             p1_v_q  = 1'b0;
             p1_pc_q = 64'd0;
             nxt_q   = 64'd0;
+            hist_q  = 0;
         } else {
+            if i_rcv.valid {
+                hist_q = rhist;
+            } else if taken {
+                hist_q = hist_push(hist_q, x_pc, pred.target);
+            }
             run_q = 1'b1;
             if i_rcv.valid || !run_q || (p1_v_q && !fire) || !p1_v_q {
                 p1_v_q  = 1'b1;
@@ -212,8 +251,14 @@ pub module bpu::<CFG: core_cfg> #(
     assign o_enq_valid       = enq_v;
     assign o_enq.start_pc    = p1_pc_q;
     assign o_enq.pred        = pred;
-    assign o_enq.meta        = b_meta as PredMeta;
-    assign o_enq.ckpt        = r_ckpt as PredCkpt;
+    var e_meta: BpMeta;
+    var e_ckpt: BpCkpt;
+    assign e_meta.dir        = d_meta;
+    assign e_meta.btb        = b_meta;
+    assign e_ckpt.hist       = hist_q;
+    assign e_ckpt.ras        = r_ckpt;
+    assign o_enq.meta        = e_meta as PredMeta;
+    assign o_enq.ckpt        = e_ckpt as PredCkpt;
     assign o_enq.orc         = orc_q;
     assign o_ev_taken_bubble = taken;
 }
