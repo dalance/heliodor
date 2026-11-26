@@ -302,3 +302,49 @@ memory pipe の m1 (TLB、PMP/PMA) のレジスタを素通しにし、`LD_LAT` 
 
 1. VIPT 化で m1 段を消す (−1 サイクル)。
 2. 2 サイクル目の候補 (投機 wakeup、load の ROB 完了を 1 サイクル早める) を oracle で値付けしてから選ぶ。
+
+## 11. P5a VIPT の結果 (2026-11-27、branch `phase16/perf`)
+
+### 11.1 建てたもの
+
+dcache の index (INDEX_W 6 + line 64 B) がページ内 offset に収まるので、dcache を VA で引き始め、TLB と PMP/PMA の判定を同じサイクルに並べた (設計書 §L.2 の【決定】(Phase 16 P5))。
+
+- `mem_pipe` の `u_m2` を素通しにし、m1 と m2 を 1 段にした。load の select から consumer の select までが 5 → 4 サイクル。
+- `LD_LAT` と `NP_RESP_LAT` を `2 + RESP_LAT` にし、`mem_port_arb` の NP token を 2 段にした (slot は grant の 2 サイクル後)。
+
+### 11.2 露見した潜在バグとその修正
+
+タイミングが 1 サイクル縮んだことで、G0 の 4 本 (`test_w2_smp_ad_2hart`、`test_w4_smp_ad_2hart`、`test_axi_ad_reorder`、`test_lsu`) が落ちた。1 と 2 は VIPT 以前からある RTL の穴、3 は harness の前提で、VIPT 自体の誤りではない。
+
+1. 同じ hart の AMO と投機 walk の A bit 更新が同じ PTE の dword で交差する。atomic の watch と PTW の clean はどちらも line の離脱 (inv、evict、probe) しか見ておらず、同じ hart の別クライアントの排他書き込みを見ていなかった。walker が読み、AMO が書き、walker が古い値で上書きして AMO の結果が消える。修正: dcache が STORE_EXCL の通ったクライアント (one-hot) と line を `o_xw_np` / `o_xw_line` で出し、atomic の watch と 2 本の walker の clean が自分以外の書き込みを見る。
+2. PTW の REQ 状態で `w_wr_q && !clean` が `mem_acc` より優先していた。grant を受けたサイクルに clean が落ちると WAIT へ進まずに読み直しへ戻り、要求が二重になって応答の id がずれる (`chk_ptw` bit 3)。修正: `mem_acc` を先に見て必ず WAIT へ進める。取り下げは slot 側が既に扱っている。
+3. `test_lsu` の harness が atomic の slot を grant の 3 サイクル後と決め打ちしていた。遅延の段を `at_g_q` にし、probe を入れる位相を 0 〜 3 で振る。atomic の稀な事象 (fail、watch、backoff) は刺激を変えるたびに構成ごとに出たり消えたりしたので、読みと書きの間の窓を狙う低頻度の probe を足し、各構成 4 seed (`h6` 〜 `h9` を追加) にした。
+
+### 11.3 性能
+
+CoreMark の定常状態は §10.1 の oracle と同値 (W2 -O2 1.438 → 1.516、W4 -O2 1.845 → 1.999)。CoreMark/MHz は W2 4.60、W4 6.07。修正 (§11.2) の前後で boot のサイクル数は同じ。
+
+### 11.4 ゲート
+
+すべて pass、`fell_back` 0。サイクルは P1.5 (§9.3) との比。
+
+| ゲート | 結果 | サイクル |
+|---|---|---|
+| G0 (`veryl test`) | 874 pass / 0 fail | |
+| GL-B (`test_w2_linux_boot_lockstep`) | pass、mismatch 0、hash `60e504ab77211f61` (不変) | 11,551,191 → 11,065,191 (−4.2 %) |
+| N=1 boot (`test_soc_linux_boot`) | pass | 11,563,365 → 11,057,220 (−4.4 %) |
+| hvlinux (`test_soc_hvlinux`) | pass | 15,410,225 → 14,999,441 (−2.7 %) |
+| N=2 SMP boot (`test_soc_smp_linux_boot_2hart`) | pass | 15,559,344 → 14,900,664 (−4.2 %) |
+| W4 N=2 SMP boot (`test_w4_smp_linux_boot_2hart`) | pass | 14,539,539 → 13,873,539 (−4.6 %) |
+
+`fire_check.py` (G0 + boot 3 本) は `dc.ev_skid` の 1 行だけ 0。done の event が同じサイクルの fill の event の後ろで skid に待たされる偶然の一致で、P1.5 の G0 でも 1 回しか出ていなかった。skid の論理は変えていない。matrix のもう一方の gate `act:w2` は ACT の image が揃っていないので回していない。
+
+### 11.5 規模とタイミング (Vivado、`core_w2`、`5811edf4` との比)
+
+| 項目 | 基準 | VIPT | 差 |
+|---|---|---|---|
+| LUT | 308,759 | 308,416 | −343 |
+| FF | 98,440 | 97,897 | −543 |
+| Block RAM tile | 29.5 | 29.5 | 0 |
+
+10 ns の制約で見た最悪経路は両方とも同じ VU → VRF の経路 (slack −12.497 ns) で、VIPT は CP を動かさない。LSU 側では、dcache data の write enable に入る最悪経路が 6.41 → 9.10 ns (24 → 34 段)、LQ が 7.67 → 8.23 ns に伸びた。どちらも CP の経路より短い。
