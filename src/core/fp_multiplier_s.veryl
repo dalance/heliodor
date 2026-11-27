@@ -5,6 +5,9 @@
 /// (stage 2); PIPE=0 bypasses the midpoint register → identical combinational result.
 pub module fp_multiplier_s #(
     param PIPE: u32 = 0,
+    // Registers the normalized significand before the rounding: one more
+    // cycle, the result answers inputs of PIPE + 1 cycles before.
+    param NORM: bit = 0,
 ) (
     clk     : input  clock     ,
     rst     : input  reset     ,
@@ -176,37 +179,63 @@ pub module fp_multiplier_s #(
     let s1_sign_sel: logic     = if PIPE == 1 ? s1_sign_q : s1_sign;
     let s1_rm_sel  : logic<3>  = if PIPE == 1 ? s1_rm_q : i_rm;
 
-    // ===== Stage 2: normalize + round =====
+    // ===== Stage 2a: leading-one normalize (+ NORM register) =====
+    var n_m  : logic<27>;
+    var n_stk: logic    ;
+    var n_e  : logic<11>;
+    always_comb {
+        // Normalize full 48-bit product so leading 1 lands at bit 47.
+        let lz48      : logic<9>  = clz::<48>(s1_prod_sel);
+        let lead_shift: logic<6>  = if lz48[5:0] == 6'd48 ? 6'd47 : lz48[5:0];
+        let prod_norm : logic<48> = s1_prod_sel << lead_shift;
+        // exp = ea+eb-127+1 - lead_shift; width-11 signed (see legacy comment).
+        n_e = s1_esum_sel - 11'd126 - {5'd0, lead_shift};
+        // Mantissa + GRS: bits [47:21] + sticky [20:0].
+        n_m   = prod_norm[47:21];
+        n_stk = prod_norm[20:0] != 21'd0;
+    }
+    var n_done_q: logic    ;
+    var n_res_q : logic<32>;
+    var n_ffl_q : logic<5> ;
+    var n_sign_q: logic    ;
+    var n_rm_q  : logic<3> ;
+    var n_m_q   : logic<27>;
+    var n_stk_q : logic    ;
+    var n_e_q   : logic<11>;
+    always_ff (clk) {
+        n_done_q = s1_done_sel;
+        n_res_q  = s1_res_sel;
+        n_ffl_q  = s1_ffl_sel;
+        n_sign_q = s1_sign_sel;
+        n_rm_q   = s1_rm_sel;
+        n_m_q    = n_m;
+        n_stk_q  = n_stk;
+        n_e_q    = n_e;
+    }
+    let s2_done: logic     = if NORM ? n_done_q : s1_done_sel;
+    let s2_res : logic<32> = if NORM ? n_res_q : s1_res_sel;
+    let s2_ffl : logic<5>  = if NORM ? n_ffl_q : s1_ffl_sel;
+    let s2_sign: logic     = if NORM ? n_sign_q : s1_sign_sel;
+    let s2_rm  : logic<3>  = if NORM ? n_rm_q : s1_rm_sel;
+    let s2_m   : logic<27> = if NORM ? n_m_q : n_m;
+    let s2_stk : logic     = if NORM ? n_stk_q : n_stk;
+    let s2_e   : logic<11> = if NORM ? n_e_q : n_e;
+
+    // ===== Stage 2b: round =====
     var result: logic<32>;
     var fflags: logic<5> ;
     always_comb {
         result = 32'd0;
         fflags = 5'd0;
 
-        if s1_done_sel {
-            result = s1_res_sel;
-            fflags = s1_ffl_sel;
+        if s2_done {
+            result = s2_res;
+            fflags = s2_ffl;
         } else {
-            // Normalize full 48-bit product so leading 1 lands at bit 47.
-            let lz48: logic<9> = clz::<48>(s1_prod_sel);
-            var lead_shift: logic<6>;
-            lead_shift = lz48[5:0];
-            if lead_shift == 6'd48 {
-                lead_shift = 6'd47;
-            }
-            var prod_norm: logic<48>;
-            prod_norm = s1_prod_sel << lead_shift;
-            // exp = ea+eb-127+1 - lead_shift; width-11 signed (see legacy comment).
-            var r_exp: logic<11>;
-            r_exp = s1_esum_sel - 11'd126 - {5'd0, lead_shift};
-
-            // Extract 27 bits for mantissa + GRS: bits [47:21] + sticky [20:0].
-            var norm_m     : logic<27>;
-            norm_m      = prod_norm[47:21];
-            var prod_sticky: logic;
-            prod_sticky = prod_norm[20:0] != 21'd0;
-            var norm_e     : logic<11>;
-            norm_e      = r_exp;
+            let norm_m     : logic<27> = s2_m;
+            var prod_sticky: logic    ;
+            prod_sticky = s2_stk;
+            let norm_e: logic<11> = s2_e;
 
             var final_m: logic<27>;
             var final_e: logic<10>;
@@ -240,11 +269,11 @@ pub module fp_multiplier_s #(
             s       = final_m[0];
             bit_lsb = final_m[3];
             var round_up: logic;
-            case s1_rm_sel {
+            case s2_rm {
                 3'b000 : round_up = g && (r || s || bit_lsb);
                 3'b001 : round_up = 1'b0;
-                3'b010 : round_up = s1_sign_sel && (g || r || s);
-                3'b011 : round_up = !s1_sign_sel && (g || r || s);
+                3'b010 : round_up = s2_sign && (g || r || s);
+                3'b011 : round_up = !s2_sign && (g || r || s);
                 3'b100 : round_up = g;
                 default: round_up = g && (r || s || bit_lsb);
             }
@@ -256,10 +285,10 @@ pub module fp_multiplier_s #(
             var nx: logic;
             nx = g || r || s;
             if final_e >= 10'd255 {
-                result = ovf_s(s1_rm_sel, s1_sign_sel);
+                result = ovf_s(s2_rm, s2_sign);
                 fflags = 5'b00101;
             } else {
-                result = {s1_sign_sel, final_e[7:0], rounded[22:0]};
+                result = {s2_sign, final_e[7:0], rounded[22:0]};
                 if nx {
                     fflags = 5'b00001;
                 }

@@ -1878,7 +1878,7 @@ wake lane: WB サイクル W の値は W - WAKE_LEAD に、その WB ポート�
 | `ISS_TO_ACC` | 1 + RR_DIST = 1 | select から FU 受理 (A) までの距離。間に `stage_reg` が 1 つある。 |
 | `WAKE_LEAD` | ISS_TO_ACC + 1 = 2 | wake event から WB までの距離 |
 | `PRF_WR` | 1 | WB バスに出たサイクル W の値を PRF から読めるのは W+1 から |
-| `LAT_<FU>`, `is_blocking(k)` | §X.2 (ALU/BRU/SYS 1、MUL 2、DIV 36、FMA 2、FMISC 2 (Phase 16 までは 1)、FDIV 6) | §5.6 の LATENCY と、PIPELINED でない種別 (DIV、FDIV)。`lat(k)`、`claim_off(k) = ISS_TO_ACC + lat(k)` も `fu_pkg` の関数 |
+| `LAT_<FU>`, `is_blocking(k)` | §X.2 (ALU/BRU/SYS 1、MUL 2、DIV 36、FMA 3、FMISC 2、FDIV 4 (Phase 16 までは FMA 2、FMISC 1、FDIV 6)) | §5.6 の LATENCY と、PIPELINED でない種別 (DIV、FDIV)。`lat(k)`、`claim_off(k) = ISS_TO_ACC + lat(k)` も `fu_pkg` の関数 |
 | `RESP_LAT`、`SNAP_OFS`、`LD_LAT`、`FWD_SKEW`、`SHADOW_LEN` | 2、0、2 + RESP_LAT = 4 (Phase 16 P5 までは 3 + RESP_LAT = 5)、0、FWD_SKEW = 0 | memory 側 (§5.9、§L.2、§L.5、§L.8)。LOAD/STORE/ATOMIC の `lat` は `LD_LAT` |
 | `IC_RESP_LAT`、`ITLB_LAT` | 1、1 | front end (§F.2) |
 
@@ -1901,11 +1901,12 @@ cfg_w2 (2-2-2-1-2)。§5.7 で決定済みの表を、FU 単位に展開した�
 | p0 | MUL | 2 / 1 | wb0 (RESERVED) | int |
 | p0 | DIV | 36 (最小) / 0 | wb0 (HOLE_FILL) | int |
 | p1 | ALU | 1 / 1 | wb1 (RESERVED) | int |
-| p1 | FMA, FMISC | 2 / 1 | wb1 (RESERVED) | int, fp |
-| p1 | FDIV (div, sqrt, fround) | 6 (最小) / 0 | wb1 (HOLE_FILL) | fp |
+| p1 | FMISC | 2 / 1 | wb1 (RESERVED) | int, fp |
+| p1 | FMA | 3 / 1 | wb1 (RESERVED) | fp |
+| p1 | FDIV (div, sqrt, fround) | 4 (最小) / 0 | wb1 (HOLE_FILL) | fp |
 | m0 | LOAD, STORE (cbo.* を含む、§5.5), ATOMIC | §L | wbm0 (load は pipe の固定レイテンシで予約、io_unit/atomic_unit は HOLE_FILL) | int, fp |
 
-【決定】(Phase 16) FMISC は 2 段にした。変換 (`fp_cvt`) は bypass の後に展開と丸めを 1 サイクルで行っていて、周期の床の 1 つだった。1 段目で展開し、2 段目で丸める。他の FMISC の op も 2 サイクルになる。
+【決定】(Phase 16) FMISC は 2 段にした。変換 (`fp_cvt`) は bypass の後に展開と丸めを 1 サイクルで行っていて、周期の床の 1 つだった。1 段目で展開し、2 段目で丸める。他の FMISC の op も 2 サイクルになる。FMA (`fu_fma`) は 3 段にした。2 段目の正規化 (clz とシフト) の後で切り、3 段目で丸める (`fp_fma` の `NORM`)。加算と乗算は 2 段目で終わり、結果を 1 段待たせる。
 
 cfg_w4 (4-4-6-2-4)。【決定】(M3、U18) BRU は p0/p1 の 2 本 (§3.2)。【決定】(M3、U20) FU の配置はこの表のまま確定する (ALU 4 本、FMA 2 本、FDIV と FMISC は各 1 本)。PRF のポート数はこの表からの導出 (下の「PRF のポート数」) なので、それも確定する。測定は表の下:
 
@@ -1914,11 +1915,11 @@ cfg_w4 (4-4-6-2-4)。【決定】(M3、U18) BRU は p0/p1 の 2 本 (§3.2)。�
 | p0, p1 | ALU, BRU | 1 / 1 | wb0, wb1 (RESERVED) | int |
 | p2 | ALU / MUL | 1 / 1、2 / 1 | wb2 (RESERVED) | int |
 | p3 | ALU, SYS / DIV | 1 / 1、36 / 0 | wb3 (RESERVED / HOLE_FILL) | int |
-| p4 | FMA / FMISC | 2 / 1、2 / 1 | wb4 (RESERVED) | int, fp |
-| p5 | FMA / FDIV | 2 / 1、6 / 0 | wb5 (RESERVED / HOLE_FILL) | fp |
+| p4 | FMA / FMISC | 3 / 1、2 / 1 | wb4 (RESERVED) | int, fp |
+| p5 | FMA / FDIV | 3 / 1、6 / 0 | wb5 (RESERVED / HOLE_FILL) | fp |
 | m0, m1 | §L (§5.9 の能力表: ATOMIC は m0 だけ) | §L | wbm0, wbm1 | int, fp |
 
-blocking FU の LATENCY は最小値 (= leaf の固定サイクル + WAKE_LEAD) で、スケジューラは使わない (§5.6 F2)。FDIV の最小は fround の 4+2、FP の単精度 div/sqrt は 17、倍精度 div は 31、倍精度 sqrt は 32。
+blocking FU の LATENCY は最小値 (= leaf の固定サイクル + WAKE_LEAD) で、スケジューラは使わない (§5.6 F2)。FDIV の最小は fround の 2+2、FP の単精度 div/sqrt は 17、倍精度 div は 31、倍精度 sqrt は 32。
 
 cfg_w4 の使用率 (M3 の手順 6、`CorePerf.iss[p]` = exec ポート p が op を受理したサイクル): W4 の N=1 boot 4 本の合計 (約 59M サイクル) で p0-p5 が 14.70M / 12.85M / 9.97M / 7.97M / 0 / 0 (25 / 22 / 17 / 13 %)、memory pipe の issue が m0 12.19M / m1 9.77M。ポートは最小占有で割り当てるので若い番号ほど忙しい。整数の 4 本は飽和しておらず、FP の 2 本は boot では使われない (カーネルに FP が無い)。FP の比率は FP の負荷で測る (U20 の sweep)。
 
@@ -2060,7 +2061,7 @@ WB ポートごとに 1 つ (ISSUE_W + MEM_W 個)。状態は未来の WB 枠の
 - grant の下限を WAKE_LEAD にするのは、HOLE_FILL の結果についても wake を WB の WAKE_LEAD 前に出せるようにするためである。これで、どの WB ポートでも wake lane の event は 1 サイクルに高々 1 つになる。DIV の結果が使えるのは最大 1 サイクル遅れるが、34 サイクルの演算に対しては無視できる。
 - 組合せ経路の向きは、`resv_q` → hf grant → select のマスク → `resv_d` だけである。select から grant へ戻る経路は無い (§5.7)。
 - kill の消費者ではない。kill された op の枠は、空のまま使われずに終わる (§5.4)。
-- 1 つのポートに LATENCY の異なる FU が載る場合 (cfg_w2 の p0 の ALU 1 と MUL 2、p1 の ALU 1 と FMA 2) の衝突は、予約で解消する。M2 から整数側 (rv64um) でも FP 側でも動く (M1b で `fu_mul` を入れればその時点から)。
+- 1 つのポートに LATENCY の異なる FU が載る場合 (cfg_w2 の p0 の ALU 1 と MUL 2、p1 の ALU 1 と FMA 3) の衝突は、予約で解消する。M2 から整数側 (rv64um) でも FP 側でも動く (M1b で `fu_mul` を入れればその時点から)。
 
 例 (cfg_w2 の p0。D=3):
 
@@ -2111,14 +2112,14 @@ issue ポート 1 本分。for-generate で ISSUE_W 個並べ、中身は `PORT_
 | `fu_div` | `int_divider` (共有、そのまま) + `fu_blocking_shell` | 36 / 0 | leaf は 34 サイクル固定 (`int_divider.veryl:10`)。 |
 | `fu_fma` | `fp_adder`/`_s`、`fp_multiplier`/`_s`、`fp_fma`/`_s` (PIPE=1、STAGE3=0) | 2 / 1 | leaf の中点レジスタは毎サイクル捕捉するので、valid/ExTag/op/rm は並走する `stage_reg` で運ぶ (§5.6 F1)。source は 3 本。 |
 | `fu_fmisc` | 新 leaf `fp_misc` (`fpu_wrap.veryl` の結果 case `:1480-2767` と fflags case `:1069-1476` から cheap-op の arm を抽出)。FCVT は `fp_misc` の中の `fp_cvt`、丸めは `fp_round_pack` | 1 / 1 | sgnj、min/max(m)、比較 (quiet 含む)、class、cvt (Zfhmin、fcvtmod を含む)、mv、FLI。source は 2 本。 |
-| `fu_fdiv` | `fp_divider`/`_s`、`fp_sqrt`/`_s` (共有) + fround 経路 + `fu_blocking_shell` | 6 / 0 (最小) | 一度に 1 op。source は 2 本。fround は `fp_adder`/`_s` を 2 回続けて使う経路 (間に和のレジスタ) で、shell が入力を保持し、A+4 に結果が揃う。ポートは `fu_div` と同じで、`o_perf` (kill による abort、1 bit) と `o_chk` (2 bit) を持つ。 |
+| `fu_fdiv` | `fp_divider`/`_s`、`fp_sqrt`/`_s` (共有) + fround 経路 + `fu_blocking_shell` | 4 / 0 (最小) | 一度に 1 op。source は 2 本。fround は専用の経路 (小数部をマスクし、丸めモードに従って整数部を増やす) で、オペランドを A でレジスタに取り、A+2 に結果が揃う。ポートは `fu_div` と同じで、`o_perf` (kill による abort、1 bit) と `o_chk` (2 bit) を持つ。 |
 | `fu_sys` | 旧 `alu_wrap.veryl:376-393` の CSR 新値計算を移植 | 1 / 1 | §X.8.3 |
 
 - 【決定】(M1b 統合) BRU のすべての op が resolve record を書く。AUIPC も not-taken の record を書く。理由: commit は `fu == BRU` の op の次 PC を resolve record から取る (§C.2.3) ので、AUIPC を例外扱いする条件を commit に書かずに済む。
 - 【決定】AUIPC と JAL も `fu_bru` で実行する。理由: PC を読めるのは ftq の読出ポートを持つ BRU ポートだけで (§F.3)、IQ に 64 bit の PC や decode で畳んだ 64 bit の定数を持たせずに済む。JAL は通常 front end で target が確定しており mispredict しない (straddle する JAL だけは BRU が直す、§F.8) が、リンクの計算に PC が要る。
 - 【決定】`fu_mul` の LATENCY は 2 とする。理由: MUL を ALU から外して乗算器の数をトポロジ表で決められるようにし、さらに整数側でも、1 つの WB ポートに異なる LATENCY が混在する予約と、wake 遅延線を rv64um で動かす。【M3 で決定】最終値: coremark/dhrystone の LATENCY sweep で決める。
 - 【決定】fround と froundnx は `fu_fdiv` の shell で実行し、FuKind は FDIV とする。理由: 1 FU = 1 LATENCY (§5.6) を崩さず、RESERVED ポートに 4 サイクルの経路を足さずに済む。Zfa の fround は稀で、旧コアも 4 サイクル占有の blocking 扱いだった。
-- 【決定】(M2 準備) fround のタイミングは、結果が揃って HOLE_FILL を要求するのが A+4、最も早い WB が A+6 で、これが `LAT_FDIV` (FDIV の最小 LATENCY) になる。fround は `copysign(2^p, x)` を足してから引き、加算器自身の丸めで小数部を落とす。2 回の加算は間に和のレジスタを置いて続けて行い、1 サイクルに加算器の半分より多くを置かない。理由: fround が FDIV の中で最短の経路なので、公表する最小値はこの経路で決まる。
+- 【決定】(M2 準備、Phase 16 で改訂) fround のタイミングは、結果が揃って HOLE_FILL を要求するのが A+2、最も早い WB が A+4 で、これが `LAT_FDIV` (FDIV の最小 LATENCY) になる。fround は指数から小数部のビット数を求めてマスクし、捨てたビットと丸めモードから整数部を 1 増やすかを決める専用の経路で行う。理由: fround が FDIV の中で最短の経路なので、公表する最小値はこの経路で決まる。M2 では `copysign(2^p, x)` を足して引く加算器 2 回の経路だったが、加算器を 3 段にすると 9 サイクルになり、専用の経路より不自然に長い。
 - 【決定】(M2 準備) `fp_misc` を 3 つのモジュールに分ける: 1 サイクル演算と FLI の `fp_misc`、全 FCVT の `fp_cvt` (`fp_misc` が instantiate する)、形式ごとの丸めと詰め直しの `fp_round_pack` (`#(EW, MW)`)。`fp_cvt` は入力をすべて `(-1)^sign × sig × 2^(exp-63)` (`sig[63]=1`) の 1 つの形に展開し、出力の形式ごとに `fp_round_pack` を 1 つ使う。理由: 1 モジュール 600 行の目安 (§2.2 M4) に収めるためと、変換の組ごとに丸めのコードを持たないためである。移植の途中で、旧 `fpu_wrap` の変換経路に検証計画付録 B の B49-B54 の誤りが見つかった。`fp_round_pack` は tininess を丸めの後で判定する (B54 を直す)。
 - 【決定】`fu_fmisc` の中身は新しい leaf `fp_misc` (純組合せ) に抽出し、`fpu_wrap` には手を入れない (§5.6 の凍結)。M5 までは cheap-op の論理が `fpu_wrap` と `fp_misc` に 2 重にある。【M5 で決定】VU の `u_vfpu` も新しい FP FU に移して 2 重を解消するか、`fpu_wrap` を VU 専用のまま残すか: VU の vector テスト群がビット一致で通るかと、移したときの VU の LATENCY 変化で決める。【決定】(M5) `fpu_wrap` を VU 専用のまま残し、2 重は §V.10 の上限として宣言する。理由: VU の FP FSM は `fpu_wrap` の PIPE=1 の present/capture 2 相、`o_fpu_busy` による保持、owner による div/sqrt の再起動に合わせて書かれており、新しい FP FU (exec_port の受理と WB の契約) に移すには VU の FSM を書き直すことになる。これは §V.2 の「VU の契約の変更は VM1-VM4 だけ」を超える。20 本の V テストは `fpu_wrap` のままで W2 と W4 で通っている。移したときの LATENCY の測定はしていない。残る代償: vector の変換 (vfcvt 系) は B49-B54 の誤りを持ち続ける (§V.9 の G14)。【MI 手順 4a で改訂】vector の変換は VU の中の `fp_cvt` (scalar と同じ変換器) に移し、`u_vfpu` には発行しない (§V.9 の G14)。`fpu_wrap` は変換以外の vector FP のために VU 専用のまま残る。
 - 旧コアの `alu`、`alu_wrap`、`lsu` は `v14_` に改名される private モジュールである (§4.4) ので、instantiate せずに論理を移植する。`int_divider` と fp_* の leaf は共有モジュールで、そのまま instantiate する。
@@ -2139,7 +2140,7 @@ issue ポート 1 本分。for-generate で ISSUE_W 個並べ、中身は `PORT_
 - grant を受けたら `wb_off_q` を数え、WB 枠の 1 サイクル前の edge で `o_wb` を登録し、同じ edge で occ を落とす。したがって `o_ready` は WB のサイクルに戻る。
 - kill: `killed(kill, tag_q)` で leaf の `i_flush` を駆動し、occ、hold、`hf_req` を落とす。予約済みの WB 枠は空のまま終わる。
 - leaf の `o_busy` は使わない。受理のサイクルと `o_valid` のサイクルに low になるため、そのまま使うと再 start を許してしまう。
-- fround は leaf が valid を持たないので、shell の中の 4 サイクルのカウンタを `o_valid` の代わりにする。
+- fround は leaf が valid を持たないので、shell の中の 2 サイクルのカウンタを `o_valid` の代わりにする。
 
 #### §X.8.2 FP の共通規則
 

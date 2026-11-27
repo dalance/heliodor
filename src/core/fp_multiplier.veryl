@@ -5,6 +5,9 @@
 /// (stage 2); PIPE=0 bypasses the midpoint register → identical combinational result.
 pub module fp_multiplier #(
     param PIPE: u32 = 0,
+    // Registers the normalized significand before the rounding: one more
+    // cycle, the result answers inputs of PIPE + 1 cycles before.
+    param NORM: bit = 0,
 ) (
     clk     : input  clock     ,
     rst     : input  reset     ,
@@ -236,34 +239,59 @@ pub module fp_multiplier #(
     let s1_sign_sel: logic     = if PIPE == 1 ? s1_sign_q : s1_sign;
     let s1_rm_sel  : logic<3>  = if PIPE == 1 ? s1_rm_q : i_rm;
 
-    // ===== Stage 2: normalize + round =====
+    // ===== Stage 2a: leading-one normalize (+ NORM register) =====
+    var n_nm    : logic<56>;
+    var n_biased: logic<13>;
+    always_comb {
+        let lz106     : logic<9>   = clz::<106>(s1_prod_sel);
+        let lead_shift: logic<7>   = if lz106[6:0] == 7'd106 ? 7'd105 : lz106[6:0];
+        let prod_norm : logic<106> = s1_prod_sel << lead_shift;
+        // 1.0*1.0 -> prod106=2^104, lead_shift=1 -> biased 1023.
+        n_biased = s1_esum_sel - 13'd1022 - {6'd0, lead_shift};
+        // 56-bit significand: [55:3]=53-bit (implicit+frac), [2:0]=G,R,S
+        n_nm = {prod_norm[105:51], prod_norm[50] | (prod_norm[49:0] != 50'd0)};
+    }
+    var n_done_q  : logic    ;
+    var n_res_q   : logic<64>;
+    var n_ffl_q   : logic<5> ;
+    var n_sign_q  : logic    ;
+    var n_rm_q    : logic<3> ;
+    var n_nm_q    : logic<56>;
+    var n_biased_q: logic<13>;
+    always_ff (clk) {
+        n_done_q   = s1_done_sel;
+        n_res_q    = s1_res_sel;
+        n_ffl_q    = s1_ffl_sel;
+        n_sign_q   = s1_sign_sel;
+        n_rm_q     = s1_rm_sel;
+        n_nm_q     = n_nm;
+        n_biased_q = n_biased;
+    }
+    let s2_done  : logic     = if NORM ? n_done_q : s1_done_sel;
+    let s2_res   : logic<64> = if NORM ? n_res_q : s1_res_sel;
+    let s2_ffl   : logic<5>  = if NORM ? n_ffl_q : s1_ffl_sel;
+    let s2_sign  : logic     = if NORM ? n_sign_q : s1_sign_sel;
+    let s2_rm    : logic<3>  = if NORM ? n_rm_q : s1_rm_sel;
+    let s2_nm    : logic<56> = if NORM ? n_nm_q : n_nm;
+    let s2_biased: logic<13> = if NORM ? n_biased_q : n_biased;
+
+    // ===== Stage 2b: round =====
     var result: logic<64>;
     var fflags: logic<5> ;
     always_comb {
         result = 64'd0;
         fflags = 5'd0;
 
-        if s1_done_sel {
-            result = s1_res_sel;
-            fflags = s1_ffl_sel;
+        if s2_done {
+            result = s2_res;
+            fflags = s2_ffl;
         } else {
             // === Normal/subnormal multiplication ===
-            // Leading-one normalize so the leading 1 lands at bit 105.
-            let lz106: logic<9> = clz::<106>(s1_prod_sel);
-            var lead_shift: logic<7>;
-            lead_shift = lz106[6:0];
-            if lead_shift == 7'd106 {
-                lead_shift = 7'd105;
-            }
-            let prod_norm: logic<106> = s1_prod_sel << lead_shift;
-            // 1.0*1.0 -> prod106=2^104, lead_shift=1 -> biased 1023.
-            let biased: logic<13> = s1_esum_sel - 13'd1022 - {6'd0, lead_shift};
-
-            // 56-bit significand: [55:3]=53-bit (implicit+frac), [2:0]=G,R,S
-            let nm: logic<56> = {prod_norm[105:51], prod_norm[50] | (prod_norm[49:0] != 50'd0)};
+            let biased: logic<13> = s2_biased;
+            let nm    : logic<56> = s2_nm;
 
             // Unbounded rounding -> tininess (after rounding) for the UF flag.
-            let ru0  : logic     = round_up_fn(s1_rm_sel, s1_sign_sel, nm[2], nm[1], nm[0], nm[3]);
+            let ru0  : logic     = round_up_fn(s2_rm, s2_sign, nm[2], nm[1], nm[0], nm[3]);
             let sig0 : logic<54> = {1'b0, nm[55:3]} + {53'd0, ru0};
             let exp_u: logic<13> = biased + {12'd0, sig0[53]};
             let tiny : logic     = $signed(exp_u) <= 13'sd0;
@@ -281,10 +309,10 @@ pub module fp_multiplier #(
                     frac   = sig0[51:0];
                 }
                 if $signed(efield) >= 13'sd2047 {
-                    result = ovf_d(s1_rm_sel, s1_sign_sel);
+                    result = ovf_d(s2_rm, s2_sign);
                     fflags = 5'b00101; // OF | NX
                 } else {
-                    result = {s1_sign_sel, efield[10:0], frac};
+                    result = {s2_sign, efield[10:0], frac};
                     if nx {
                         fflags = 5'b00001;
                     }
@@ -297,11 +325,11 @@ pub module fp_multiplier #(
                 let stk   : logic     = (nm & ((56'd1 << scl) - 56'd1)) != 56'd0;
                 let nms   : logic<56> = {sm[55:1], sm[0] | stk};
                 let nx_sub: logic     = nms[2] || nms[1] || nms[0];
-                let ru1   : logic     = round_up_fn(s1_rm_sel, s1_sign_sel, nms[2], nms[1], nms[0], nms[3]);
+                let ru1   : logic     = round_up_fn(s2_rm, s2_sign, nms[2], nms[1], nms[0], nms[3]);
                 let sig1  : logic<54> = {1'b0, nms[55:3]} + {53'd0, ru1};
                 let efield: logic<13> = {12'd0, sig1[52]};
                 let frac  : logic<52> = sig1[51:0];
-                result = {s1_sign_sel, efield[10:0], frac};
+                result = {s2_sign, efield[10:0], frac};
                 if nx_sub {
                     fflags = 5'b00001;
                 }

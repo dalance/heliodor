@@ -60,12 +60,12 @@ pub module vector_unit::<CFG: core_cfg> #(
     // CP: VU same-width integer ALU/mul datapath pipeline.
     // The register-serial VALU compute reads the full VRF group (vs2/vs1/vdold) and
     // runs the multiply/ALU (valu_res) or compare (cmp_res) in one cycle -> the vrf
-    // 13.88 ns front. VALU_PIPE=1 inserts a FETCH cycle per plain-valu/compare group
-    // that latches the operands into va_vs*_q; compute then runs next cycle off the
-    // registers, splitting VRF-read (~3 ns) | multiply+ALU+write (~10 ns). Cost:
-    // +1 cycle per plain-valu/compare group. Widen/narrow/viota/divide keep live
-    // operands (below the front; divide is int_divider-bound). Built DEAD (=0):
-    // va_fetched_q is never set, all operands fold to the live inputs = cycle-exact.
+    // 13.88 ns front. VALU_PIPE=1 inserts a FETCH cycle per VALU group or
+    // widen/narrow step that latches the operands (vs2, vs1, old vd) into va_*_q;
+    // compute then runs next cycle off the registers, splitting VRF-read |
+    // multiply+ALU+write. Viota and divide keep live operands (divide is
+    // int_divider-bound). Built DEAD (=0): va_fetched_q is never set, all operands
+    // fold to the live inputs = cycle-exact.
     param VALU_PIPE: bit = 1  ,
 ) (
     clk: input clock,
@@ -1060,11 +1060,12 @@ pub module vector_unit::<CFG: core_cfg> #(
     // full dest register as {high-half, vn_lo}.
     var vn_lo: logic<64>;
     // CP (VALU_PIPE): the FETCH-phase registered VRF operands for the register-serial
-    // plain-valu / compare compute. Each such group first spends a FETCH cycle that
-    // latches vs2/vs1/vdold here; valu_res/cmp_res then run next cycle off these
+    // VALU compute. Each group (or widen/narrow step) first spends a FETCH cycle that
+    // latches vs2/vs1/vdold here; the compute then runs next cycle off these
     // registers. va_fetched_q flags the fetch done. Dead when VALU_PIPE=0 (never set).
     var va_vs1_q    : logic<VLEN>;
     var va_vs2_q    : logic<VLEN>;
+    var va_vd_q     : logic<VLEN>; // old vd, the multiply-add operand
     var va_fetched_q: logic      ;
 
     // ---- V3 vector FP element-serial state ----------------------------------
@@ -1089,7 +1090,11 @@ pub module vector_unit::<CFG: core_cfg> #(
     // are not one cycle.
     var fp_hq      : logic               ;
     var vres_q     : logic<64>           ;
-    var vffl_q     : logic<5>            ;
+    // The element's write value, activity and flags, registered with vres_q:
+    // the capture only splices them.
+    var wv_q       : logic<64>           ;
+    var act_q      : logic               ;
+    var fsel_q     : logic<5>            ;
     var fp_elem    : logic<8>            ;
     // CP (VFP_PIPE): registered u_vfpu operands + the FETCH-done flag. When
     // VFP_PIPE, each COMPUTE element first spends a FETCH cycle (fp_fetched_q 0->1)
@@ -1151,20 +1156,41 @@ pub module vector_unit::<CFG: core_cfg> #(
     let kill_part: logic = i_kill.valid && !i_kill.full;
 
     // ---- Head fields --------------------------------------------------------
-    let h_op    : vector_pkg::VecOp = fifo_op[head];
-    let h_instr : logic        <32> = fifo_instr[head];
-    let h_vd    : logic     <VRF_W> = fifo_vd[head];
-    let h_vs1   : logic     <VRF_W> = fifo_vs1[head];
-    let h_vs2   : logic     <VRF_W> = fifo_vs2[head];
-    let h_uses_s: logic             = fifo_uses_s[head];
-    let h_s_pdst: logic     <PRF_W> = fifo_s_pdst[head];
+    // The head entry is registered one cycle ahead (FIFO entries do not change
+    // after the push), so its decode is not behind the FIFO read mux. The
+    // scalar readiness changes after the push and is read live.
+    var hq_op     : vector_pkg::VecOp;
+    var hq_instr  : logic<32>;
+    var hq_vd     : logic<VRF_W>;
+    var hq_vs1    : logic<VRF_W>;
+    var hq_vs2    : logic<VRF_W>;
+    var hq_uses_s : logic;
+    var hq_s_pdst : logic<PRF_W>;
+    var hq_fs_pd  : logic<PRF_W>;
+    var hq_s2_pd  : logic<PRF_W>;
+    var hq_has_rd : logic;
+    var hq_rd_fp  : logic;
+    var hq_rd_pd  : logic<PRF_W>;
+    var hq_tag    : core_types::<CFG>::RobTag;
+    // The x[rs1] operand, read off o_scalar_pdst (a head field) and registered:
+    // it holds the head's value when the head was already the head, with the
+    // operand ready, a cycle before.
+    var s_data_q  : logic<64>;
+    var s_ok_q    : logic;
+    let h_op    : vector_pkg::VecOp = hq_op;
+    let h_instr : logic        <32> = hq_instr;
+    let h_vd    : logic     <VRF_W> = hq_vd;
+    let h_vs1   : logic     <VRF_W> = hq_vs1;
+    let h_vs2   : logic     <VRF_W> = hq_vs2;
+    let h_uses_s: logic             = hq_uses_s;
+    let h_s_pdst: logic     <PRF_W> = hq_s_pdst;
     let h_s_rdy : logic             = fifo_s_rdy[head];
-    let h_fs_pd : logic     <PRF_W> = fifo_fs_pd[head]; // V3b FP scalar pdst
-    let h_s2_pd : logic     <PRF_W> = fifo_s2_pd[head]; // V5h 2nd int scalar pdst (stride)
-    let h_has_rd: logic             = fifo_has_rd[head];
-    let h_rd_fp : logic             = fifo_rd_fp[head]; // V3f scalar rd is FP
-    let h_rd_pd : logic     <PRF_W> = fifo_rd_pd[head];
-    let h_tag   : core_types::<CFG>::RobTag = fifo_tag[head];
+    let h_fs_pd : logic     <PRF_W> = hq_fs_pd; // V3b FP scalar pdst
+    let h_s2_pd : logic     <PRF_W> = hq_s2_pd; // V5h 2nd int scalar pdst (stride)
+    let h_has_rd: logic             = hq_has_rd;
+    let h_rd_fp : logic             = hq_rd_fp; // V3f scalar rd is FP
+    let h_rd_pd : logic     <PRF_W> = hq_rd_pd;
+    let h_tag   : core_types::<CFG>::RobTag = hq_tag;
 
     let h_is_vset: logic = (h_op == VecOp::VSETVLI) || (h_op == VecOp::VSETIVLI);
     let h_is_valu: logic = h_op == VecOp::VALU;
@@ -1456,7 +1482,7 @@ pub module vector_unit::<CFG: core_cfg> #(
         } else if h_vs1 == 5'd0 {
             avl = vlmax64; // rs1==x0: request VLMAX (keep-vl handled in vl_new)
         } else {
-            avl = i_scalar_data; // x[rs1]
+            avl = s_data_q; // x[rs1]
         }
     }
     var vl_new: logic<64>;
@@ -1486,22 +1512,22 @@ pub module vector_unit::<CFG: core_cfg> #(
     // as funct6 010100 (vror).
     let vi_uimm: logic     = h_instr[31:26] == 6'b100101 || h_instr[31:29] == 3'b101;
     let vi_ror : logic     = h_funct3 == 3'b011 && h_funct6[5:1] == 5'b01010;
-    let bbcast : logic<64> = if h_is_vx ? i_scalar_data : if vi_ror ? {58'd0, h_instr[26], h_instr[19:15]} : if vi_uimm ? {59'd0,
+    let bbcast : logic<64> = if h_is_vx ? s_data_q : if vi_ror ? {58'd0, h_instr[26], h_instr[19:15]} : if vi_uimm ? {59'd0,
         h_instr[19:15]} : {h_instr[19] repeat 59, h_instr[19:15]};
     let va_f6  : logic<6>  = if vi_ror ? 6'b010100 : h_funct6;
     // CP (VALU_PIPE): the multiply/compare operands read these aliases. They are
     // PARAM-gated (folds to va_vs*_q at VALU_PIPE=1, i_vs*_data at =0) so no runtime
     // mux is left on the datapath — a runtime `va_use_reg ? reg : live` mux leaves a
     // FALSE PATH (STA times the live input feeding the multiply, defeating the cut).
-    // Only plain-valu/compare groups fetch (va_use_reg, control-only below); those are
-    // the only ops whose SELECTED result reads a/b (widen->vw_res, narrow->vn_step,
-    // viota->viota_res, divide->dv_acc read live; valu_res's a*b is dead for them).
-    // vdold stays LIVE (the valu_res default / cmp_seed) so divide's inactive/tail
-    // lanes are correct without fetching. va_reg is stable across a group's
+    // Every VALU op but divide fetches (va_use_reg, control-only below); viota and
+    // divide read live (viota->viota_res, divide->dv_acc). The undisturbed vdold
+    // (the valu_res/vw_res default, cmp_seed) stays live so divide's inactive/tail
+    // lanes are correct without fetching; only the multiply-add operand uses va_vd. va_reg is stable across a group's
     // fetch->compute, so the registered value equals the live read (latency-only cut).
-    let va_use_reg: logic       = VALU_PIPE && h_is_valu && !h_is_vdiv && !h_is_widen && !h_is_narr;
+    let va_use_reg: logic       = VALU_PIPE && h_is_valu && !h_is_vdiv;
     let va_vs2    : logic<VLEN> = if VALU_PIPE ? va_vs2_q : i_vs2_data;
     let va_vs1    : logic<VLEN> = if VALU_PIPE ? va_vs1_q : i_vs1_data;
+    let va_vd     : logic<VLEN> = if VALU_PIPE ? va_vd_q : i_vdold_data;
     var valu_res: logic<VLEN>;
     var vsat_grp: logic; // V5a: any active satadd element saturated in this group
     always_comb {
@@ -1539,7 +1565,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*8+:8] = vmac::<8>(a, b, i_vdold_data[i*8+:8], h_funct6);
+                                valu_res[i*8+:8] = vmac::<8>(a, b, va_vd[i*8+:8], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*8+:8] = vbbu::<8>(a, h_instr[17:15]);
                             } else {
@@ -1580,7 +1606,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*16+:16] = vmac::<16>(a, b, i_vdold_data[i*16+:16], h_funct6);
+                                valu_res[i*16+:16] = vmac::<16>(a, b, va_vd[i*16+:16], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*16+:16] = vbbu::<16>(a, h_instr[17:15]);
                             } else {
@@ -1621,7 +1647,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*32+:32] = vmac::<32>(a, b, i_vdold_data[i*32+:32], h_funct6);
+                                valu_res[i*32+:32] = vmac::<32>(a, b, va_vd[i*32+:32], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*32+:32] = vbbu::<32>(a, h_instr[17:15]);
                             } else {
@@ -1662,7 +1688,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*64+:64] = vmac::<64>(a, b, i_vdold_data[i*64+:64], h_funct6);
+                                valu_res[i*64+:64] = vmac::<64>(a, b, va_vd[i*64+:64], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*64+:64] = vbbu::<64>(a, h_instr[17:15]);
                             } else {
@@ -1761,8 +1787,8 @@ pub module vector_unit::<CFG: core_cfg> #(
         6'b111111: 6'b111010,
         default  : h_funct6,
     };
-    let vw_vs2_half: logic<64> = if va_reg[0] ? i_vs2_data[127:64] : i_vs2_data[63:0];
-    let vw_vs1_half: logic<64> = if va_reg[0] ? i_vs1_data[127:64] : i_vs1_data[63:0];
+    let vw_vs2_half: logic<64> = if va_reg[0] ? va_vs2[127:64] : va_vs2[63:0];
+    let vw_vs1_half: logic<64> = if va_reg[0] ? va_vs1[127:64] : va_vs1[63:0];
     var vw_res: logic<VLEN>;
     always_comb {
         vw_res = i_vdold_data; // inactive / tail = undisturbed
@@ -1773,10 +1799,10 @@ pub module vector_unit::<CFG: core_cfg> #(
                 for j in 0..8 {
                     if ((gbase + (j as 8)) <: vl8) && (h_alu_vm || msk[j]) {
                         let a : logic<8>  = vw_vs2_half[j*8+:8];     // SEW src (.vv/.vx)
-                        let aw: logic<16> = i_vs2_data[j*16+:16];    // 2*SEW src (.w)
-                        let b : logic<8>  = if h_is_vv ? vw_vs1_half[j*8+:8] : (if h_is_vx ? i_scalar_data[7:0] : {3'd0, h_instr[19:15]});
+                        let aw: logic<16> = va_vs2[j*16+:16];    // 2*SEW src (.w)
+                        let b : logic<8>  = if h_is_vv ? vw_vs1_half[j*8+:8] : (if h_is_vx ? s_data_q[7:0] : {3'd0, h_instr[19:15]});
                         let wp: logic<16> = if h_is_vwsll ? vwsll::<8>(a, b) : vwiden::<8>(if vw_swap ? b : a, if vw_swap ? a : b, vw_op);
-                        vw_res[j*16+:16] = if h_is_widen_w ? vwidenw::<8>(aw, b, h_funct6) : (if h_is_wmacc ? i_vdold_data[j*16+:16] + wp : wp);
+                        vw_res[j*16+:16] = if h_is_widen_w ? vwidenw::<8>(aw, b, h_funct6) : (if h_is_wmacc ? va_vd[j*16+:16] + wp : wp);
                     }
                 }
             }
@@ -1786,10 +1812,10 @@ pub module vector_unit::<CFG: core_cfg> #(
                 for j in 0..4 {
                     if ((gbase + (j as 8)) <: vl8) && (h_alu_vm || msk[j]) {
                         let a : logic<16> = vw_vs2_half[j*16+:16];
-                        let aw: logic<32> = i_vs2_data[j*32+:32];
-                        let b : logic<16> = if h_is_vv ? vw_vs1_half[j*16+:16] : (if h_is_vx ? i_scalar_data[15:0] : {11'd0, h_instr[19:15]});
+                        let aw: logic<32> = va_vs2[j*32+:32];
+                        let b : logic<16> = if h_is_vv ? vw_vs1_half[j*16+:16] : (if h_is_vx ? s_data_q[15:0] : {11'd0, h_instr[19:15]});
                         let wp: logic<32> = if h_is_vwsll ? vwsll::<16>(a, b) : vwiden::<16>(if vw_swap ? b : a, if vw_swap ? a : b, vw_op);
-                        vw_res[j*32+:32] = if h_is_widen_w ? vwidenw::<16>(aw, b, h_funct6) : (if h_is_wmacc ? i_vdold_data[j*32+:32] + wp : wp);
+                        vw_res[j*32+:32] = if h_is_widen_w ? vwidenw::<16>(aw, b, h_funct6) : (if h_is_wmacc ? va_vd[j*32+:32] + wp : wp);
                     }
                 }
             }
@@ -1799,10 +1825,10 @@ pub module vector_unit::<CFG: core_cfg> #(
                 for j in 0..2 {
                     if ((gbase + (j as 8)) <: vl8) && (h_alu_vm || msk[j]) {
                         let a : logic<32> = vw_vs2_half[j*32+:32];
-                        let aw: logic<64> = i_vs2_data[j*64+:64];
-                        let b : logic<32> = if h_is_vv ? vw_vs1_half[j*32+:32] : (if h_is_vx ? i_scalar_data[31:0] : {27'd0, h_instr[19:15]});
+                        let aw: logic<64> = va_vs2[j*64+:64];
+                        let b : logic<32> = if h_is_vv ? vw_vs1_half[j*32+:32] : (if h_is_vx ? s_data_q[31:0] : {27'd0, h_instr[19:15]});
                         let wp: logic<64> = if h_is_vwsll ? vwsll::<32>(a, b) : vwiden::<32>(if vw_swap ? b : a, if vw_swap ? a : b, vw_op);
-                        vw_res[j*64+:64] = if h_is_widen_w ? vwidenw::<32>(aw, b, h_funct6) : (if h_is_wmacc ? i_vdold_data[j*64+:64] + wp : wp);
+                        vw_res[j*64+:64] = if h_is_widen_w ? vwidenw::<32>(aw, b, h_funct6) : (if h_is_wmacc ? va_vd[j*64+:64] + wp : wp);
                     }
                 }
             }
@@ -1814,7 +1840,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // amount comes from vs1 (.wv, the matching half), x[rs1] (.wx) or uimm5
     // (.wi). Even steps fill the low half (held in vn_lo), odd steps the high
     // half; the dest register h_vd+(va_reg>>1) is written on the odd step.
-    let vn_vs1_half: logic<64> = if va_reg[0] ? i_vs1_data[127:64] : i_vs1_data[63:0];
+    let vn_vs1_half: logic<64> = if va_reg[0] ? va_vs1[127:64] : va_vs1[63:0];
     let vn_old_half: logic<64> = if va_reg[0] ? i_vdold_data[127:64] : i_vdold_data[63:0];
     var vn_step: logic<64>;
     var vnc_grp: logic; // V5d: any active vnclip element saturated in this step
@@ -1827,8 +1853,8 @@ pub module vector_unit::<CFG: core_cfg> #(
                 let msk  : logic<VLEN> = i_mask_data >> gbase;
                 for j in 0..8 {
                     if ((gbase + (j as 8)) <: vl8) && (h_alu_vm || msk[j]) {
-                        let a : logic<16> = i_vs2_data[j*16+:16];
-                        let sh: logic<8>  = if h_is_vv ? vn_vs1_half[j*8+:8] : (if h_is_vx ? i_scalar_data[7:0] : {3'd0, h_instr[19:15]});
+                        let a : logic<16> = va_vs2[j*16+:16];
+                        let sh: logic<8>  = if h_is_vv ? vn_vs1_half[j*8+:8] : (if h_is_vx ? s_data_q[7:0] : {3'd0, h_instr[19:15]});
                         if h_is_vnclip {
                             let cr: logic<9> = vnclip::<8>(a, sh, h_funct6[0], i_vxrm);
                             vn_step[j*8+:8] = cr[7:0];
@@ -1846,8 +1872,8 @@ pub module vector_unit::<CFG: core_cfg> #(
                 let msk  : logic<VLEN> = i_mask_data >> gbase;
                 for j in 0..4 {
                     if ((gbase + (j as 8)) <: vl8) && (h_alu_vm || msk[j]) {
-                        let a : logic<32> = i_vs2_data[j*32+:32];
-                        let sh: logic<16> = if h_is_vv ? vn_vs1_half[j*16+:16] : (if h_is_vx ? i_scalar_data[15:0] : {11'd0, h_instr[19:15]});
+                        let a : logic<32> = va_vs2[j*32+:32];
+                        let sh: logic<16> = if h_is_vv ? vn_vs1_half[j*16+:16] : (if h_is_vx ? s_data_q[15:0] : {11'd0, h_instr[19:15]});
                         if h_is_vnclip {
                             let cr: logic<17> = vnclip::<16>(a, sh, h_funct6[0], i_vxrm);
                             vn_step[j*16+:16] = cr[15:0];
@@ -1865,8 +1891,8 @@ pub module vector_unit::<CFG: core_cfg> #(
                 let msk  : logic<VLEN> = i_mask_data >> gbase;
                 for j in 0..2 {
                     if ((gbase + (j as 8)) <: vl8) && (h_alu_vm || msk[j]) {
-                        let a : logic<64> = i_vs2_data[j*64+:64];
-                        let sh: logic<32> = if h_is_vv ? vn_vs1_half[j*32+:32] : (if h_is_vx ? i_scalar_data[31:0] : {27'd0, h_instr[19:15]});
+                        let a : logic<64> = va_vs2[j*64+:64];
+                        let sh: logic<32> = if h_is_vv ? vn_vs1_half[j*32+:32] : (if h_is_vx ? s_data_q[31:0] : {27'd0, h_instr[19:15]});
                         if h_is_vnclip {
                             let cr: logic<33> = vnclip::<32>(a, sh, h_funct6[0], i_vxrm);
                             vn_step[j*32+:32] = cr[31:0];
@@ -1960,7 +1986,7 @@ pub module vector_unit::<CFG: core_cfg> #(
         default: 64'hffff_ffff_ffff_ffff,
     };
     let sf_mask: logic<VLEN> = {64'd0, sf_m64};
-    let sf_val : logic<VLEN> = {64'd0, (if sf_int ? i_scalar_data : fs_val) & sf_m64};
+    let sf_val : logic<VLEN> = {64'd0, (if sf_int ? s_data_q : fs_val) & sf_m64};
     let sf_res : logic<VLEN> = (i_vdold_data & ~sf_mask) | sf_val;
 
     // ---- V4c mask-register logical (single-cycle, whole register) -----------
@@ -2153,7 +2179,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // writes every active element. The fill is the int scalar (.vx) or FP (.vf).
     let h_is_slide1: logic = h_is_slide && (h_funct3 == 3'b110 || h_funct3 == 3'b101);
     let h_slide1_fp: logic = h_is_slide && (h_funct3 == 3'b101); // vfslide1.vf
-    let pm_off_raw : logic<64> = if h_is_slide1 ? 64'd1 : (if h_is_vx ? i_scalar_data : {59'd0, h_instr[19:15]});
+    let pm_off_raw : logic<64> = if h_is_slide1 ? 64'd1 : (if h_is_vx ? s_data_q : {59'd0, h_instr[19:15]});
     let pm_off     : logic<8>  = if pm_off_raw >= {56'd0, pm_vlmax8} ? pm_vlmax8 : pm_off_raw[7:0];
     let pm_up_ok   : logic     = pelem >= pm_off;                 // slideup element written?
     let pm_dn_sum  : logic<9>  = {1'b0, pelem} + {1'b0, pm_off};
@@ -2164,7 +2190,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     let pm_sbitoff : logic<8>  = pm_slocal << pm_eshamt;
     let pm_vl_last : logic<8>  = vl8 - 8'd1;
     let pm_fill_at : logic     = h_is_slide1 && (if h_slide_dn ? (pelem == pm_vl_last) : (pelem == 8'd0));
-    let pm_fill_val: logic<64> = if h_slide1_fp ? fs_val : i_scalar_data;
+    let pm_fill_val: logic<64> = if h_slide1_fp ? fs_val : s_data_q;
     let pm_slide_raw: logic<VLEN> = i_vs2_data >> (if VINT_PIPE ? pm_src_bitoff_q : pm_sbitoff); // vs2[src] at bit 0 (registered offset under VINT_PIPE)
     let pm_slide_el : logic<64>   = if pm_fill_at ? pm_fill_val : (if h_slide_dn ? (if pm_dn_ok ? pm_slide_raw[63:0] : 64'd0) : pm_slide_raw[63:0]);
     let pm_slide_wr : logic       = pm_active && (h_is_slide1 || h_slide_dn || pm_up_ok);
@@ -2182,7 +2208,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     let pm_ei16_reg  : logic<8>    = pelem >> 3;                 // 8 ei16 indices per register
     let pm_ei16_off  : logic<8>    = (pelem & 8'd7) << 4;        // (pelem%8)*16 bit offset
     let pm_ei16_raw  : logic<VLEN> = i_vs1_data >> pm_ei16_off;  // ei16 index at bit 0
-    let pm_vrg_idx   : logic<64>   = if h_is_rg16 ? {48'd0, pm_ei16_raw[15:0]} : (if h_is_vv ? (pm_vrg_idx_vv[63:0] & pm_sew_msk) : (if (h_funct3 == 3'b011) ? {59'd0, h_instr[19:15]} : i_scalar_data));
+    let pm_vrg_idx   : logic<64>   = if h_is_rg16 ? {48'd0, pm_ei16_raw[15:0]} : (if h_is_vv ? (pm_vrg_idx_vv[63:0] & pm_sew_msk) : (if (h_funct3 == 3'b011) ? {59'd0, h_instr[19:15]} : s_data_q));
     let pm_idx_oob   : logic       = (|pm_vrg_idx[63:8]) || (pm_vrg_idx[7:0] >= pm_vlmax8);
     let pm_g_sreg    : logic<8>    = pm_vrg_idx[7:0] >> pm_eshift;
     let pm_g_slocal  : logic<8>    = pm_vrg_idx[7:0] & (pm_epr8 - 8'd1);
@@ -2233,7 +2259,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // Operands are stable for the whole op (the head is not popped until DONE):
     // base = x[rs1] (scalar), mask = v0 (read on the vs1 port with addr 0),
     // store data = vs3 = vd field (read on the vs2 port).
-    let m_base : logic<64>   = i_scalar_data;
+    let m_base : logic<64>   = s_data_q;
     let m_mask : logic<VLEN> = i_mask_data;
     let m_vs3  : logic<VLEN> = i_vs2_data;
     // Data element width. For indexed gather/scatter the element width is SEW
@@ -2361,6 +2387,9 @@ pub module vector_unit::<CFG: core_cfg> #(
     let fp_b_sh   : logic<VLEN> = i_vs1_data >> fp_bitoff;
     let fp_velem_a: logic<64>   = if fp_double ? fp_a_sh[63:0] : {32'hffffffff, fp_a_sh[31:0]};
     let fp_velem_b: logic<64>   = if fp_double ? fp_b_sh[63:0] : {32'hffffffff, fp_b_sh[31:0]};
+    // The vs2 element as registered in the FETCH phase, for the ops that do
+    // not go through u_vfpu (live when VFP_PIPE=0).
+    let fp_ae     : logic<64>   = if VFP_PIPE ? fp_int_rs1_q : fp_a_sh[63:0];
     let fp_scalar : logic<64>   = fs_val;
     let fp_s2_op  : logic<64>   = if h_is_vf ? fp_scalar : fp_velem_b;
     // V4a reduction operands: fold red_acc with vs2[elem]. The accumulator is
@@ -2373,7 +2402,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // bits) is seeded from vs1[0] on element 0, then folded with the raw vs2
     // element via vredop, per SEW. Inactive elements keep the accumulator.
     let red_iacc  : logic<64>   = if fp_elem == 8'd0 ? i_vs1_data[63:0] : red_acc;
-    let red_ielem : logic<64>   = fp_a_sh[63:0];
+    let red_ielem : logic<64>   = fp_ae;
     let red_ifold : logic<64>   = case vsew {
         3'd0   : {56'd0, vredop::<8>(red_iacc[7:0], red_ielem[7:0], h_funct6)},
         3'd1   : {48'd0, vredop::<16>(red_iacc[15:0], red_ielem[15:0], h_funct6)},
@@ -2396,7 +2425,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     });
     let red_wfold : logic<64>   = red_iacc + red_welem;
     let red_fold_sel : logic<64> = if h_is_iwred ? red_wfold : red_ifold;
-    let red_int_final: logic<64> = if fp_active ? red_fold_sel : red_iacc;
+    let red_int_final: logic<64> = if act_q ? red_fold_sel : red_iacc;
     // V3h FMA operands: multiplicand a = vs1 (.vv) / f[rs1] (.vf); macc multiplies
     // by vs2 and accumulates the old vd, madd multiplies by vd and accumulates vs2.
     let fp_vd_sh  : logic<VLEN> = i_vdold_data >> fp_bitoff;
@@ -2599,6 +2628,8 @@ pub module vector_unit::<CFG: core_cfg> #(
         PIPE       : 1          , // 2-stage FP arith; VU streams via fp_ph (present/capture)
         FROUND_PIPE: VFP_EX_PIPE, // register the double fround-add off the vector FP CP (held via o_fpu_busy)
         FMA_PIPE3  : VFP_EX_PIPE, // register the FMA 53x53 mantissa-mul (held via o_fpu_busy)
+        FMA_NORM   : VFP_EX_PIPE,
+        HAS_FROUND : 1'b0       ,
     ) (
         clk                                  ,
         rst                                  ,
@@ -2639,8 +2670,8 @@ pub module vector_unit::<CFG: core_cfg> #(
     // V3j-4 vfrsqrt7/vfrec7: the element estimate + its fflags come from the table
     // ROMs (no FPU). vfrec7 rounds overflow per fcsr.frm (i_frm). Single results
     // occupy the low 32 bits; double the full 64. {fflags[4:0], result} is packed.
-    let est_s_in : logic<32> = fp_a_sh[31:0];
-    let est_d_in : logic<64> = fp_a_sh[63:0];
+    let est_s_in : logic<32> = fp_ae[31:0];
+    let est_d_in : logic<64> = fp_ae;
     let rsq_s    : logic<37> = rsqrt7_s(est_s_in);
     let rsq_d    : logic<69> = rsqrt7_d(est_d_in);
     let rec_s    : logic<37> = recip7_s(est_s_in, i_frm);
@@ -2681,8 +2712,10 @@ pub module vector_unit::<CFG: core_cfg> #(
     // (vfrsqrt7/vfrec7) uses the ROM result. A merge writes EVERY body element
     // (fp_wr_elem=1), while arithmetic / estimates leave inactive / tail elements
     // undisturbed (fp_wr_elem = active). The value is spliced in at fp_bitoff.
-    let fp_wval    : logic<64>   = if h_is_fmerge ? (if fp_active ? fp_scalar : fp_velem_a) : (if h_is_vfest ? vfest_res : (if h_is_fcvt ? cv_val : vres_q));
-    let fp_wr_elem : logic       = h_is_fmerge || fp_active;
+    let fp_wval_d  : logic<64>   = if h_is_fmerge ? (if fp_active ? fp_scalar : (if fp_double ? fp_ae : {32'hffffffff, fp_ae[31:0]})) : (if h_is_vfest ? vfest_res : (if h_is_fcvt ? cv_val : vfpu_cdb.data));
+    let fp_fsel_d  : logic<5>    = if h_is_vfest ? vfest_ffl : (if h_is_fcvt ? cv_vffl : vfpu_fflags);
+    let fp_wval    : logic<64>   = wv_q;
+    let fp_wr_elem : logic       = h_is_fmerge || act_q;
     // Destination element geometry. Widening (arith/FMA/cvt) writes 2*SEW elements,
     // two per register (one source register -> two dest registers); everything else
     // writes SEW elements at the source geometry (fp_reg / fp_bitoff). For a
@@ -2705,7 +2738,9 @@ pub module vector_unit::<CFG: core_cfg> #(
     let fp_dreg_last: logic       = ((fp_dlocal + 8'd1) >= fp_depr8) || ((fp_elem + 8'd1) >= vl8);
     let fp_dreg_vrf: logic<VRF_W> = h_vd + fp_dreg[VRF_W - 1:0];
     let fp_dreg_vs2: logic<VRF_W> = h_vs2 + fp_dreg[VRF_W - 1:0]; // .w: vs2 at dest (double) geometry
-    let fp_acc_base: logic<VLEN>  = if fp_dlocal0 ? i_vdold_data : fp_acc;
+    // The old vd is loaded into fp_acc in the present phase (it cannot
+    // change before capture), so the capture does not wait for the read.
+    let fp_acc_base: logic<VLEN>  = fp_acc;
     let fp_acc_next: logic<VLEN>  = if fp_wr_elem ? ((fp_acc_base & ~(fp_dmask << fp_dbitoff)) | (fp_res_vlen << fp_dbitoff)) : fp_acc_base;
     // FP compare (funct6 011xxx): the FPU returns the boolean in bit 0 (FEQ/FLT/
     // FLE); vmfne (011100) inverts it. The result packs 1 bit per element at bit
@@ -2715,10 +2750,10 @@ pub module vector_unit::<CFG: core_cfg> #(
     // element (no per-register write, unlike the SEW-wide arithmetic accumulator).
     let fp_cmp_raw  : logic       = vres_q[0];
     let fp_cmp_res  : logic       = if h_funct6 == 6'b011100 ? !fp_cmp_raw : fp_cmp_raw; // vmfne inverts
-    let fp_mask_base: logic<VLEN> = if fp_elem == 8'd0 ? i_vdold_data : fp_acc;
+    let fp_mask_base: logic<VLEN> = fp_acc;
     let fp_mask_bit : logic<VLEN> = {127'd0, fp_cmp_res} << fp_elem;
     let fp_mask_clr : logic<VLEN> = {127'd0, 1'b1} << fp_elem;
-    let fp_mask_next: logic<VLEN> = if fp_active ? ((fp_mask_base & ~fp_mask_clr) | fp_mask_bit) : fp_mask_base;
+    let fp_mask_next: logic<VLEN> = if act_q ? ((fp_mask_base & ~fp_mask_clr) | fp_mask_bit) : fp_mask_base;
     let fp_last_elem: logic       = (fp_elem + 8'd1) >= vl8;
     // V4a/V4b reduction: the running fold this cycle. FP folds the (NaN-boxed)
     // FPU result; integer folds combinationally via red_int_final. Inactive ->
@@ -2729,7 +2764,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // the 2*SEW vs1[0] (not the SEW-NaN-boxed red_seed).
     let red_fold   : logic<64>    = if (fp_double || h_is_fwred) ? vres_q : {32'hffffffff, vres_q[31:0]};
     let red_seed_e : logic<64>    = if h_is_fwred ? i_vs1_data[63:0] : red_seed;
-    let red_final  : logic<64>    = if h_is_anyired ? red_int_final : (if fp_active ? red_fold : (if fp_elem == 8'd0 ? red_seed_e : red_acc));
+    let red_final  : logic<64>    = if h_is_anyired ? red_int_final : (if act_q ? red_fold : (if fp_elem == 8'd0 ? red_seed_e : red_acc));
     let red_sew_mask: logic<64>   = case vsew {
         3'd0   : 64'h0000_0000_0000_00ff,
         3'd1   : 64'h0000_0000_0000_ffff,
@@ -2755,7 +2790,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     let fp_cdb_fire: logic = fp_wb_req && i_cdb_free;
 
     // ---- Execute the head (combinational) -----------------------------------
-    let scalar_ok: logic = !h_uses_s || h_s_rdy;
+    let scalar_ok: logic = !h_uses_s || s_ok_q;
     let at_head   : logic = i_exec.valid && h_tag == i_exec.tag; // non-speculative
     // vset / vmv.x.s fire in one combinational cycle (LMUL-independent, int rd).
     let h_is_1cyc: logic = h_is_vset || h_is_vmv || h_is_vfmv_sf || h_is_vfmv_fs || h_is_vmask || h_is_vcpop || h_is_vmspre;
@@ -2849,10 +2884,10 @@ pub module vector_unit::<CFG: core_cfg> #(
 
     let va_run  : logic = (count != 0) && at_head && scalar_ok && !kill_full && (h_is_valu || h_is_viota) && (!dv_op || dv_group_done);
     let va_last : logic = ({1'b0, va_reg} + 4'd1) >= va_nregs;
-    // CP (VALU_PIPE): a plain-valu/compare group first spends a FETCH cycle (latch the
-    // VRF operands into va_vs*_q); compute/retire waits on va_ops_rdy. Widen/narrow/
-    // viota/divide don't fetch (va_use_reg=0 for them) -> va_ops_rdy is immediately
-    // true (as today). Dead when VALU_PIPE=0 (va_use_reg=0 -> va_ops_rdy=1).
+    // CP (VALU_PIPE): a VALU group or widen/narrow step first spends a FETCH cycle
+    // (latch the VRF operands into va_*_q); compute/retire waits on va_ops_rdy. Viota
+    // and divide don't fetch (va_use_reg=0 for them) -> va_ops_rdy is immediately
+    // true. Dead when VALU_PIPE=0 (va_use_reg=0 -> va_ops_rdy=1).
     let va_ops_rdy   : logic = !va_use_reg || va_fetched_q;
     let va_fetch_need: logic = va_use_reg && va_run && !va_fetched_q; // the FETCH cycle
     let va_wb_req: logic = va_run && va_last && va_ops_rdy;
@@ -3003,6 +3038,50 @@ pub module vector_unit::<CFG: core_cfg> #(
     let do_alloc: logic = i_alloc_en && has_free;
     let tail    : logic<FIFO_W> = head + count[FIFO_W-1:0];
 
+    // The next head entry, registered (see the head fields).
+    let head_d  : logic<FIFO_W> = if kill_full ? '0 : if vu_pop ? head + 1 : head;
+    let hq_alloc: logic         = do_alloc && tail == head_d;
+    always_ff {
+        if_reset {
+            hq_op      = vector_pkg::VecOp::NONE;
+            hq_instr   = '0;
+            hq_vd      = '0;
+            hq_vs1     = '0;
+            hq_vs2     = '0;
+            hq_uses_s  = '0;
+            hq_s_pdst  = '0;
+            hq_fs_pd   = '0;
+            hq_s2_pd   = '0;
+            hq_has_rd  = '0;
+            hq_rd_fp   = '0;
+            hq_rd_pd   = '0;
+            hq_tag     = '0;
+        } else {
+            hq_op      = if hq_alloc ? i_alloc_vec_op : fifo_op[head_d];
+            hq_instr   = if hq_alloc ? i_alloc_instr : fifo_instr[head_d];
+            hq_vd      = if hq_alloc ? i_alloc_vd : fifo_vd[head_d];
+            hq_vs1     = if hq_alloc ? i_alloc_vs1 : fifo_vs1[head_d];
+            hq_vs2     = if hq_alloc ? i_alloc_vs2 : fifo_vs2[head_d];
+            hq_uses_s  = if hq_alloc ? i_alloc_uses_scalar : fifo_uses_s[head_d];
+            hq_s_pdst  = if hq_alloc ? i_alloc_scalar_pdst : fifo_s_pdst[head_d];
+            hq_fs_pd   = if hq_alloc ? i_alloc_fscalar_pdst : fifo_fs_pd[head_d];
+            hq_s2_pd   = if hq_alloc ? i_alloc_scalar2_pdst : fifo_s2_pd[head_d];
+            hq_has_rd  = if hq_alloc ? i_alloc_has_rd : fifo_has_rd[head_d];
+            hq_rd_fp   = if hq_alloc ? i_alloc_rd_is_fp : fifo_rd_fp[head_d];
+            hq_rd_pd   = if hq_alloc ? i_alloc_rd_pdst : fifo_rd_pd[head_d];
+            hq_tag     = if hq_alloc ? i_alloc_tag : fifo_tag[head_d];
+        }
+    }
+    always_ff {
+        if_reset {
+            s_data_q = '0;
+            s_ok_q   = 1'b0;
+        } else {
+            s_data_q = i_scalar_data;
+            s_ok_q   = count != 0 && h_s_rdy && !vu_pop && !kill_full;
+        }
+    }
+
     // Partial-kill keep mask: the occupied slots the kill does not select.
     var sq_keep: logic<FIFO_N>;
     always_comb {
@@ -3055,13 +3134,16 @@ pub module vector_unit::<CFG: core_cfg> #(
             va_fetched_q = 1'b0;
             va_vs1_q    = {1'b0 repeat VLEN};
             va_vs2_q    = {1'b0 repeat VLEN};
+            va_vd_q     = {1'b0 repeat VLEN};
             dv_lane     = 5'd0;
             dv_acc      = {1'b0 repeat VLEN};
             fp_state    = 2'd0;
             fp_ph       = 1'b0;
             fp_hq       = 1'b0;
             vres_q      = 64'd0;
-            vffl_q      = 5'd0;
+            wv_q        = 64'd0;
+            act_q       = 1'b0;
+            fsel_q      = 5'd0;
             fp_elem     = 8'd0;
             fp_fetched_q = 1'b0;
             fp_s1_q     = 64'd0;
@@ -3096,7 +3178,7 @@ pub module vector_unit::<CFG: core_cfg> #(
             va_reg     = 3'd0;
             va_acc     = {1'b0 repeat VLEN};
             vn_lo      = 64'd0;
-            // Abandon any in-flight plain-valu/compare fetch (idempotent: re-reads
+            // Abandon any in-flight VALU fetch (idempotent: re-reads
             // the same unrenamed VRF sources and re-fetches from group 0).
             va_fetched_q = 1'b0;
             // Abandon any in-flight integer divide; idempotent, re-reads the
@@ -3258,16 +3340,21 @@ pub module vector_unit::<CFG: core_cfg> #(
                         } else if fp_ph == 1'b0 {
                             // present phase: operands driven this cycle; capture next.
                             fp_ph = 1'b1;
+                            if (h_is_fcmp && fp_elem == 8'd0) || (!h_is_fcmp && !h_is_red && fp_dlocal0) {
+                                fp_acc = i_vdold_data;
+                            }
                         } else if !fp_hq {
                             vres_q = vfpu_cdb.data;
-                            vffl_q = vfpu_fflags;
+                            wv_q   = fp_wval_d;
+                            act_q  = fp_active;
+                            fsel_q = fp_fsel_d;
                             fp_hq  = 1'b1;
                         } else {
                             // capture phase: the result for fp_elem is now valid.
-                            if fp_active && !h_is_fmerge && !h_is_anyired {
+                            if act_q && !h_is_fmerge && !h_is_anyired {
                                 // vfrsqrt7/vfrec7 supply their own flags (ROM, no FPU);
                                 // integer reductions (h_is_anyired) accrue no FP flags.
-                                fp_fflags_q = fp_fflags_q | (if h_is_vfest ? vfest_ffl : (if h_is_fcvt ? cv_vffl : vffl_q));
+                                fp_fflags_q = fp_fflags_q | fsel_q;
                             }
                             // A compare accumulates the running mask in fp_acc (no
                             // reset — one mask register spans the whole op); a reduction
@@ -3358,9 +3445,9 @@ pub module vector_unit::<CFG: core_cfg> #(
                     }
                 }
             }
-            // CP (VALU_PIPE): FETCH phase for the register-serial plain-valu/compare
+            // CP (VALU_PIPE): FETCH phase for the register-serial VALU
             // datapath. va_fetch_need holds on a group's first cycle: latch the VRF
-            // operands into va_vs*_q and set va_fetched_q, so the compute (va_step/
+            // operands into va_*_q and set va_fetched_q, so the compute (va_step/
             // va_fire, gated on va_ops_rdy) runs next cycle off the registers. The
             // compute cycle clears va_fetched_q so the next group re-fetches. The
             // whole block folds away when VALU_PIPE=0 (registers reset-only -> DCE).
@@ -3368,6 +3455,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                 if va_fetch_need {
                     va_vs1_q     = i_vs1_data;
                     va_vs2_q     = i_vs2_data;
+                    va_vd_q      = i_vdold_data;
                     va_fetched_q = 1'b1;
                 } else if va_step || va_fire {
                     va_fetched_q = 1'b0;

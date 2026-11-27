@@ -31,6 +31,9 @@ pub module fp_fma #(
     // N+2. DEAD at STAGE3=0: the 1a register's D taps the already-computed live 1a
     // nets (like fp_adder's s1_sum_q), so no new cone and the _sel muxes pick live.
     param STAGE3: bit = 0,
+    // Registers the normalized significand before the rounding: one more
+    // cycle, the result answers inputs of PIPE + 1 cycles before.
+    param NORM  : bit = 0,
 ) (
     clk     : input  clock     ,
     rst     : input  reset     ,
@@ -332,31 +335,62 @@ pub module fp_fma #(
     let s1_lsb_w_sel   : logic<14>  = if PIPE == 1 ? s1_lsb_w_q : s1_lsb_w;
     let s1_rm_sel      : logic<3>   = if PIPE == 1 ? s1_rm_q : i_rm;
 
-    // ===== Stage 2: leading-one normalize + round =====
+    // ===== Stage 2a: leading-one normalize (+ NORM register) =====
+    var n_nm    : logic<56>;
+    var n_biased: logic<14>;
+    always_comb {
+        let lz : logic<9>   = clz::<172>(s1_sum_mag_sel);
+        let lzc: logic<8>   = lz[7:0];
+        let nrm: logic<172> = s1_sum_mag_sel << lzc;
+        n_biased = s1_lsb_w_sel + 14'd1193 - {6'd0, lzc};
+        n_nm     = {nrm[171:119], nrm[118], nrm[117], nrm[116:0] != 117'd0};
+    }
+    var n_done_q  : logic     ;
+    var n_res_q   : logic<64> ;
+    var n_ffl_q   : logic<5>  ;
+    var n_zero_q  : logic     ;
+    var n_sign_q  : logic     ;
+    var n_rm_q    : logic<3>  ;
+    var n_nm_q    : logic<56> ;
+    var n_biased_q: logic<14> ;
+    always_ff (clk) {
+        n_done_q   = s1_done_sel;
+        n_res_q    = s1_res_sel;
+        n_ffl_q    = s1_ffl_sel;
+        n_zero_q   = s1_sum_mag_sel == 172'd0;
+        n_sign_q   = s1_res_sign_sel;
+        n_rm_q     = s1_rm_sel;
+        n_nm_q     = n_nm;
+        n_biased_q = n_biased;
+    }
+    let s2_done  : logic     = if NORM ? n_done_q : s1_done_sel;
+    let s2_res   : logic<64> = if NORM ? n_res_q : s1_res_sel;
+    let s2_ffl   : logic<5>  = if NORM ? n_ffl_q : s1_ffl_sel;
+    let s2_zero  : logic     = if NORM ? n_zero_q : s1_sum_mag_sel == 172'd0;
+    let s2_sign  : logic     = if NORM ? n_sign_q : s1_res_sign_sel;
+    let s2_rm    : logic<3>  = if NORM ? n_rm_q : s1_rm_sel;
+    let s2_nm    : logic<56> = if NORM ? n_nm_q : n_nm;
+    let s2_biased: logic<14> = if NORM ? n_biased_q : n_biased;
+
+    // ===== Stage 2b: round =====
     var result: logic<64>;
     var fflags: logic<5> ;
     always_comb {
         result = 64'd0;
         fflags = 5'd0;
 
-        if s1_done_sel {
-            result = s1_res_sel;
-            fflags = s1_ffl_sel;
-        } else if s1_sum_mag_sel == 172'd0 {
-            let zsign: logic = if s1_rm_sel == 3'b010 ? 1'b1 : 1'b0;
+        if s2_done {
+            result = s2_res;
+            fflags = s2_ffl;
+        } else if s2_zero {
+            let zsign: logic = if s2_rm == 3'b010 ? 1'b1 : 1'b0;
             result = {zsign, 63'd0};
         } else {
-            let lz172: logic<9> = clz::<172>(s1_sum_mag_sel);
-            let lzc  : logic<8> = lz172[7:0];
-            let norm : logic<172> = s1_sum_mag_sel << lzc;
-            // biased exp = lsb_w + 1193 - lzc
-            let biased: logic<14> = s1_lsb_w_sel + 14'd1193 - {6'd0, lzc};
-
-            // 56-bit normalized significand: [55:3] = 53-bit, [2:0] = G,R,S
-            let nm: logic<56> = {norm[171:119], norm[118], norm[117], norm[116:0] != 117'd0};
+            let biased: logic<14> = s2_biased;
+            let nm    : logic<56> = s2_nm;
 
             // unbounded rounding determines tininess (after rounding)
-            let ru0  : logic     = round_up_fn(s1_rm_sel, s1_res_sign_sel, nm[2], nm[1], nm[0], nm[3]);
+            let ru0  : logic     = round_up_fn(s2_rm, s2_sign, nm[2], nm[1], nm[0], nm[3]);
             let sig0 : logic<54> = {1'b0, nm[55:3]} + {53'd0, ru0};
             let exp_u: logic<14> = biased + {13'd0, sig0[53]};
             let tiny : logic     = $signed(exp_u) <= 14'sd0;
@@ -374,19 +408,19 @@ pub module fp_fma #(
                     frac   = sig0[51:0];
                 }
                 if $signed(efield) >= 14'sd2047 {
-                    let inf_r : logic<64> = {s1_res_sign_sel, 11'h7FF, 52'd0};
-                    let maxn  : logic<64> = {s1_res_sign_sel, 11'h7FE, 52'hFFFFFFFFFFFFF};
+                    let inf_r : logic<64> = {s2_sign, 11'h7FF, 52'd0};
+                    let maxn  : logic<64> = {s2_sign, 11'h7FE, 52'hFFFFFFFFFFFFF};
                     var ov_res: logic<64>;
-                    case s1_rm_sel {
+                    case s2_rm {
                         3'b001 : ov_res = maxn;
-                        3'b010 : ov_res = if s1_res_sign_sel ? inf_r : maxn;
-                        3'b011 : ov_res = if s1_res_sign_sel ? maxn : inf_r;
+                        3'b010 : ov_res = if s2_sign ? inf_r : maxn;
+                        3'b011 : ov_res = if s2_sign ? maxn : inf_r;
                         default: ov_res = inf_r;
                     }
                     result = ov_res;
                     fflags  = 5'b00101; // OF | NX
                 } else {
-                    result = {s1_res_sign_sel, efield[10:0], frac};
+                    result = {s2_sign, efield[10:0], frac};
                     if nx {
                         fflags = 5'b00001;
                     }
@@ -399,11 +433,11 @@ pub module fp_fma #(
                 let stk   : logic     = (nm & ((56'd1 << scl) - 56'd1)) != 56'd0;
                 let nms   : logic<56> = {sm[55:1], sm[0] | stk};
                 let nx_sub: logic     = nms[2] || nms[1] || nms[0];
-                let ru1   : logic     = round_up_fn(s1_rm_sel, s1_res_sign_sel, nms[2], nms[1], nms[0], nms[3]);
+                let ru1   : logic     = round_up_fn(s2_rm, s2_sign, nms[2], nms[1], nms[0], nms[3]);
                 let sig1  : logic<54> = {1'b0, nms[55:3]} + {53'd0, ru1};
                 let efield: logic<14> = {13'd0, sig1[52]};
                 let frac  : logic<52> = sig1[51:0];
-                result = {s1_res_sign_sel, efield[10:0], frac};
+                result = {s2_sign, efield[10:0], frac};
                 if nx_sub {
                     fflags = 5'b00001;
                 }

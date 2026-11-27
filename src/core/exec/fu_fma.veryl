@@ -1,5 +1,5 @@
 /// Scalar FP add, subtract, multiply and fused multiply-add (S, D),
-/// two stages.
+/// three stages.
 ///
 /// # Owns
 ///
@@ -12,6 +12,8 @@
 ///   and kind travel beside it in a stage_reg; fp_fma runs without its
 ///   third stage because that stage reads the rounding mode again a cycle
 ///   later
+/// - every leaf also registers its normalized significand (NORM), so all
+///   of them round in the third stage
 pub module fu_fma::<CFG: core_cfg> (
     clk    : input  clock                              ,
     rst    : input  reset                              ,
@@ -27,7 +29,7 @@ pub module fu_fma::<CFG: core_cfg> (
     i_rm   : input  logic                      <3>     ,
     /// See i_rm.
     i_frm  : input  logic                      <3>     ,
-    /// Applied at the capture edge of both stages
+    /// Applied at the capture edge of every stage
     i_kill : input  core_types::<CFG>::Kill            ,
     /// Constant 1 (pipelined)
     o_ready: output logic                              ,
@@ -50,12 +52,13 @@ pub module fu_fma::<CFG: core_cfg> (
     let sub_s: logic = i_op == FpuOp::FSUB_S;
     let sub_d: logic = i_op == FpuOp::FSUB_D;
 
-    // ---- Leaves: stage 1 in A, result in A + 1 ----
+    // ---- Leaves: stage 1 in A, result in A + 1 (the FMAs in A + 2) ----
 
     var add_s_r: logic<32>;
     var add_s_f: logic<5> ;
     inst u_add_s: fp_adder_s #(
-        PIPE: 1,
+        PIPE: 1   ,
+        NORM: 1'b1,
     ) (
         clk              ,
         rst              ,
@@ -70,7 +73,8 @@ pub module fu_fma::<CFG: core_cfg> (
     var mul_s_r: logic<32>;
     var mul_s_f: logic<5> ;
     inst u_mul_s: fp_multiplier_s #(
-        PIPE: 1,
+        PIPE: 1   ,
+        NORM: 1'b1,
     ) (
         clk              ,
         rst              ,
@@ -84,7 +88,8 @@ pub module fu_fma::<CFG: core_cfg> (
     var fma_s_r: logic<32>;
     var fma_s_f: logic<5> ;
     inst u_fma_s: fp_fma_s #(
-        PIPE: 1,
+        PIPE: 1   ,
+        NORM: 1'b1,
     ) (
         clk              ,
         rst              ,
@@ -101,7 +106,8 @@ pub module fu_fma::<CFG: core_cfg> (
     var add_d_r: logic<64>;
     var add_d_f: logic<5> ;
     inst u_add_d: fp_adder #(
-        PIPE: 1,
+        PIPE: 1   ,
+        NORM: 1'b1,
     ) (
         clk               ,
         rst               ,
@@ -116,7 +122,8 @@ pub module fu_fma::<CFG: core_cfg> (
     var mul_d_r: logic<64>;
     var mul_d_f: logic<5> ;
     inst u_mul_d: fp_multiplier #(
-        PIPE: 1,
+        PIPE: 1   ,
+        NORM: 1'b1,
     ) (
         clk               ,
         rst               ,
@@ -132,6 +139,7 @@ pub module fu_fma::<CFG: core_cfg> (
     inst u_fma_d: fp_fma #(
         PIPE  : 1   ,
         STAGE3: 1'b0,
+        NORM  : 1'b1,
     ) (
         clk               ,
         rst               ,
@@ -173,38 +181,74 @@ pub module fu_fma::<CFG: core_cfg> (
         o_data : m        ,
     );
 
-    // ---- Stage 2: select the leaf ----
+    // ---- Stage 2: the leaves normalize ----
+
+    struct Mid {
+        tag: ExTag,
+        add: logic, // adder, else multiplier or FMA
+        fma: logic,
+        dbl: logic,
+    }
+
+    var mid_in: Mid;
+    always_comb {
+        mid_in.tag = m.tag;
+        mid_in.add = 1'b0;
+        mid_in.fma = 1'b0;
+        mid_in.dbl = 1'b0;
+        case m.op {
+            FpuOp::FADD_S, FpuOp::FSUB_S: {
+                mid_in.add = 1'b1;
+            }
+            FpuOp::FMUL_S: {}
+            FpuOp::FMADD_S, FpuOp::FMSUB_S, FpuOp::FNMADD_S, FpuOp::FNMSUB_S: {
+                mid_in.fma = 1'b1;
+            }
+            FpuOp::FADD_D, FpuOp::FSUB_D: {
+                mid_in.add = 1'b1;
+                mid_in.dbl = 1'b1;
+            }
+            FpuOp::FMUL_D: {
+                mid_in.dbl = 1'b1;
+            }
+            default: {
+                mid_in.fma = 1'b1;
+                mid_in.dbl = 1'b1;
+            }
+        }
+    }
+
+    var s2_v: logic;
+    var mid : Mid  ;
+    inst u_s2: stage_reg::<CFG> #(
+        T: Mid,
+    ) (
+        clk               ,
+        rst               ,
+        i_valid: s1_v     ,
+        i_data : mid_in   ,
+        i_tag  : m.tag.rob,
+        i_kill            ,
+        o_valid: s2_v     ,
+        o_data : mid      ,
+    );
+
+    // ---- Stage 3: the leaves round ----
 
     var pkt: WbPacket;
     always_comb {
-        pkt       = 0 as WbPacket;
-        pkt.valid = 1'b1;
-        pkt.tag   = m.tag;
-        case m.op {
-            FpuOp::FADD_S, FpuOp::FSUB_S: {
-                pkt.data   = box_s(add_s_r);
-                pkt.fflags = add_s_f;
-            }
-            FpuOp::FMUL_S: {
-                pkt.data   = box_s(mul_s_r);
-                pkt.fflags = mul_s_f;
-            }
-            FpuOp::FMADD_S, FpuOp::FMSUB_S, FpuOp::FNMADD_S, FpuOp::FNMSUB_S: {
-                pkt.data   = box_s(fma_s_r);
-                pkt.fflags = fma_s_f;
-            }
-            FpuOp::FADD_D, FpuOp::FSUB_D: {
-                pkt.data   = add_d_r;
-                pkt.fflags = add_d_f;
-            }
-            FpuOp::FMUL_D: {
-                pkt.data   = mul_d_r;
-                pkt.fflags = mul_d_f;
-            }
-            default: {
-                pkt.data   = fma_d_r;
-                pkt.fflags = fma_d_f;
-            }
+        pkt        = 0 as WbPacket;
+        pkt.valid  = 1'b1;
+        pkt.tag    = mid.tag;
+        if mid.add {
+            pkt.data   = if mid.dbl ? add_d_r : box_s(add_s_r);
+            pkt.fflags = if mid.dbl ? add_d_f : add_s_f;
+        } else if mid.fma {
+            pkt.data   = if mid.dbl ? fma_d_r : box_s(fma_s_r);
+            pkt.fflags = if mid.dbl ? fma_d_f : fma_s_f;
+        } else {
+            pkt.data   = if mid.dbl ? mul_d_r : box_s(mul_s_r);
+            pkt.fflags = if mid.dbl ? mul_d_f : mul_s_f;
         }
     }
 
@@ -215,9 +259,9 @@ pub module fu_fma::<CFG: core_cfg> (
     ) (
         clk               ,
         rst               ,
-        i_valid: s1_v     ,
-        i_data : pkt      ,
-        i_tag  : m.tag.rob,
+        i_valid: s2_v       ,
+        i_data : pkt        ,
+        i_tag  : mid.tag.rob,
         i_kill            ,
         o_valid: wb_v     ,
         o_data : wb_d     ,
