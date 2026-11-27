@@ -296,7 +296,7 @@ memory pipe の m1 (TLB、PMP/PMA) のレジスタを素通しにし、`LD_LAT` 
 
 - ld_other はほぼすべて「発行済みで結果を待つ先頭の load」で、発行口の競合、再実行、park は効いていない。先頭の load の発行が遅いのは、そのアドレスが先行する load の値に依存するためと読む。
 - 効くのは load のレイテンシだけで、1 サイクルあたり W2 約 +5 %、W4 約 +8 %。W2 の第 2 目標 1.6 には約 2 サイクルが要る。
-- dcache は 1 way 4 KB (INDEX_W 6 + line 64 B) で index がページ内 offset に収まるので、VA で dcache を引き始めて TLB と並べる VIPT 化に alias の問題が無い。10.1 の oracle はこの形に当たる。
+- dcache は 16 KiB 4-way で 1 way が 4 KiB (INDEX_W 6 + line 64 B) なので、index がページ内 offset に収まり、VA で dcache を引き始めて TLB と並べる VIPT 化に alias の問題が無い。10.1 の oracle はこの形に当たる。
 
 ### 10.3 P5 の順序 (提案)
 
@@ -371,3 +371,33 @@ CoreMark の定常状態 (IPC):
   - O2 をそのまま実装する: 実装は小さく、gate は bench 14 本と spmv の lockstep を通った。
 - O2 の Vivado (`core_w2`、VIPT との比): LUT 308,416 → 309,130 (+714)、FF 97,897 → 97,418 (−479)、BRAM は同じ。最悪経路は VU → VRF (−12.497 ns) のままで変わらない。LSU では、BRU の kill から dcache data の write enable までの経路が 9.10 → 11.51 ns に、LQ への経路が 8.23 → 10.56 ns に伸び、10 ns を超える。
 - W2 の第 2 目標 1.6 には O2 でも届かない (1.583)。残りは別のレバーが要る。
+
+## 13. P5b (m0 を畳む) を保留し、周波数へ切り替える (2026-11-27)
+
+### 13.1 P5b の実装と結果
+
+§12 の O2 をそのまま実装した (`/tmp/p16_p5b_m0fold.patch`、commit しない)。`u_m1` を外して m0、m1、m2 を 1 サイクルにし、NP の token を 1 段にした。`test_lsu` の probe の位相は grant のサイクルを 0 にし、読みと書きの間の probe を 1/4 に上げた。
+
+- G0 874 pass、GL-B pass (mismatch 0、hash `60e504ab77211f61`)、N=1 boot、hvlinux、N=2 SMP boot は pass。W4 N=2 と bench は、保留を決めた時点で止めた。
+- boot のサイクル (VIPT との比): GL-B 11,065,191 → 10,652,390 (−3.7 %)、N=1 11,057,220 → 10,651,387 (−3.7 %)、hvlinux 14,999,441 → 14,708,909 (−1.9 %)、N=2 14,900,664 → 14,255,564 (−4.3 %)。
+- CoreMark は §12 の O2 と同じ (W2 1.583、W4 2.152)。
+
+### 13.2 周波数で見た比較
+
+Vivado (`core_w2`、10 ns の制約、合成後) で、終点のユニットごとの最悪の経路を比べた (終点ごとに 1 本、30,000 本)。
+
+| 終点 | P5b (ns) | VIPT (ns) | 始点 |
+|---|---|---|---|
+| VRF | 22.50 | 22.50 | VU |
+| VU の中 (FP の累算) | 18.91 | 18.91 | VU |
+| 実行ポートの FMISC | 16.23 | 16.23 | io の WB から bypass |
+| sb | 13.44 | 11.03 | P5b は BRU の WB の bypass、VIPT は `debug_mode` |
+| atomic | 12.52 | 10.14 | 同上 |
+| dcache | 11.73 | 9.32 | 同上 |
+| walker 2 本 | 11.39 | 8.95 以下 | 同上 |
+| mem pipe、RS、IQ、VU adapter | 11.6 〜 12.1 | 11.0 〜 12.1 | VU の命令 FIFO |
+| 上以外 | 11.35 以下 | 8.95 以下 | |
+
+- VIPT では、VU、FMISC、sb、atomic を切れば残りは 9 ns 以下で、10 ns (100 MHz) が届く距離にある。
+- P5b は LSU の 1 段を 11.7 〜 13.4 ns にし、周期の床を約 11 ns から 13.4 ns に上げる。W2 で時間あたりの性能を比べると、VU と FMISC を切った後で P5b は 1.583 / 13.4 ns、VIPT は 1.516 / 11.0 ns で、VIPT が約 17 % 上回る。
+- 決定 (ユーザ承認): P5b は採らずに VIPT で止め、先に周期を詰める。順序は VU と VRF、FMISC、sb と atomic (`debug_mode` からの経路)、その後に 10 ns を確かめ、load-use の 1 サイクルは投機 wakeup で取り戻す。
