@@ -63,7 +63,8 @@ pub module vector_unit::<CFG: core_cfg> #(
     // 13.88 ns front. VALU_PIPE=1 inserts a FETCH cycle per VALU group or
     // widen/narrow step that latches the operands (vs2, vs1, old vd) into va_*_q;
     // compute then runs next cycle off the registers, splitting VRF-read |
-    // multiply+ALU+write. Viota and divide keep live operands (divide is
+    // multiply+ALU+write; the multiplies spend one more MUL cycle forming the
+    // lane products (va_mu_q). Viota and divide keep live operands (divide is
     // int_divider-bound). Built DEAD (=0): va_fetched_q is never set, all operands
     // fold to the live inputs = cycle-exact.
     param VALU_PIPE: bit = 1  ,
@@ -433,19 +434,33 @@ pub module vector_unit::<CFG: core_cfg> #(
         return vsh + {1'b0 repeat (W - 1), r};
     }
 
+    // ---- Lane products (V2c/V5e) ------------------------------------------
+    // Every multiply forms u = a * b of the zero-extended operands in the MUL
+    // phase; the signed high halves follow from the operand signs:
+    // (signed)high = (unsigned)high - [a<0]*b - [b<0]*a.
+    function vmul_hi::<W: u32> (
+        a : input logic<W>    ,
+        b : input logic<W>    ,
+        u : input logic<W * 2>,
+        sa: input logic       , // a is signed
+        sb: input logic       , // b is signed
+    ) -> logic<W> {
+        let adj_a: logic<W> = {(sa && a[W - 1]) repeat W} & b;
+        let adj_b: logic<W> = {(sb && b[W - 1]) repeat W} & a;
+        return u[W * 2 - 1:W] - adj_a - adj_b;
+    }
+
     // ---- Per-element fractional saturating multiply (V5e) -------------------
     // vsmul: signed fixed-point multiply of two Q(W-1) fractions. The full signed
     // 2*W product is rounded off by W-1 bits (per vxrm) and saturated to W signed
     // bits. Only MIN*MIN overflows (-1.0 * -1.0 = +1.0 → MAX). Returns {sat, result}.
     function vsmul::<W: u32> (
-        a   : input logic<W>,
-        b   : input logic<W>,
-        vxrm: input logic<2>,
+        a   : input logic<W>    ,
+        b   : input logic<W>    ,
+        u   : input logic<W * 2>,
+        vxrm: input logic<2>    ,
     ) -> logic<W + 1> {
-        // Sign-extend to 2*W and multiply; the low 2*W bits are the full product.
-        let a_s : logic<W * 2> = {a[W - 1] repeat W, a};
-        let b_s : logic<W * 2> = {b[W - 1] repeat W, b};
-        let prod: logic<W * 2> = a_s * b_s;
+        let prod: logic<W * 2> = {vmul_hi::<W>(a, b, u, 1'b1, 1'b1), u[W - 1:0]};
         // roundoff_signed(prod, W-1): shift amount d = W-1, so the result LSB is
         // prod[W-1], the round bit prod[W-2], sticky = |prod[W-3:0].
         let r_lsb: logic = prod[W - 1];
@@ -511,57 +526,20 @@ pub module vector_unit::<CFG: core_cfg> #(
         };
     }
 
-    // ---- Per-element integer multiply / divide (V2c, OPMVV/OPMVX) -----------
-    // a = vs2[i]; b = vs1[i] (VV) / x[rs1] (VX); op = funct6 (100xxx). The
-    // high-half multiplies need the full 2*W-bit product, so the operands are
-    // sign- / zero-extended to 2*W before the (unsigned) multiply: the low 2*W
-    // bits of an extended-operand product hold the correctly-signed result.
-    // div/rem follow the scalar ALU (alu.veryl): divide-by-zero gives an
-    // all-ones quotient and a dividend remainder; signed overflow (most-negative
-    // / -1) wraps to the dividend with remainder 0 (matches the RISC-V spec).
+    // ---- Per-element integer multiply (V2c, OPMVV/OPMVX funct6 1001xx) ------
+    // a = vs2[i]; b = vs1[i] (VV) / x[rs1] (VX); u = the lane product. The
+    // divides (1000xx) run on the element-serial int_divider instead.
     function vmuldiv::<W: u32> (
-        a : input logic<W>,
-        b : input logic<W>,
-        op: input logic<6>,
+        a : input logic<W>    ,
+        b : input logic<W>    ,
+        u : input logic<W * 2>,
+        op: input logic<6>    ,
     ) -> logic<W> {
-        // The vdivu/vdiv/vremu/vrem cases (funct6 1000xx) are handled by the
-        // multi-cycle int_divider FU (element-serial), not here. This function
-        // serves the multiply cases (1001xx).
-        //
-        // Fmax: build ONE unsigned W×W→2W product from half-width partials and
-        // derive the signed high halves by correction, instead of three
-        // sign-/zero-extended (2W)×(2W) array multiplies (the old p_ss/p_su were
-        // the deepest combinational path in the core — a 128×128 signed array for
-        // SEW=64). Mirrors the scalar RV64M MULH path in alu.veryl exactly, so it
-        // is bit-identical; no IPC cost (still combinational). Partials:
-        //   a = aH·2^(W/2) + aL,  b = bH·2^(W/2) + bL  (halves zero-extended to W)
-        //   prod = pp_hh·2^W + (pp_lh+pp_hl)·2^(W/2) + pp_ll
-        let aL: logic<W> = {1'b0 repeat (W / 2), a[W / 2 - 1:0]};
-        let aH: logic<W> = {1'b0 repeat (W / 2), a[W - 1:W / 2]};
-        let bL: logic<W> = {1'b0 repeat (W / 2), b[W / 2 - 1:0]};
-        let bH: logic<W> = {1'b0 repeat (W / 2), b[W - 1:W / 2]};
-        let pp_ll: logic<W> = aL * bL;
-        let pp_lh: logic<W> = aL * bH;
-        let pp_hl: logic<W> = aH * bL;
-        let pp_hh: logic<W> = aH * bH;
-        let mid_v : logic<W> = pp_lh + pp_hl;
-        let mid_of: logic<W> = if mid_v <: pp_lh ? (1 as W) << (W / 2) : '0; // carry out of mid sum
-        let mid_hi: logic<W> = mid_v >> (W / 2);
-        let lo_v  : logic<W> = pp_ll + (mid_v << (W / 2)); // = low W bits of the product (vmul)
-        let lo_of : logic<W> = if lo_v <: pp_ll ? (1 as W) : '0;
-        let hi_u  : logic<W> = pp_hh + mid_hi + mid_of + lo_of; // high W of UNSIGNED product (vmulhu)
-        // Signed-from-unsigned high-half corrections (standard identity):
-        // (signed)high = (unsigned)high − [a<0]·b − [b<0]·a.
-        let adj_a: logic<W> = {a[W - 1] repeat W} & b;
-        let adj_b: logic<W> = {b[W - 1] repeat W} & a;
-        let hi_ss: logic<W> = hi_u - adj_a - adj_b; // vmulh   (signed   × signed)
-        let hi_su: logic<W> = hi_u - adj_a;         // vmulhsu (signed   × unsigned)
         return case op {
-            6'b100101: lo_v,  // vmul    (low W bits; sign-agnostic)
-            6'b100111: hi_ss, // vmulh   (signed   × signed,   high)
-            6'b100100: hi_u,  // vmulhu  (unsigned × unsigned, high)
-            6'b100110: hi_su, // vmulhsu (signed   × unsigned, high)
-            default  : lo_v,
+            6'b100111: vmul_hi::<W>(a, b, u, 1'b1, 1'b1), // vmulh   (signed   × signed,   high)
+            6'b100100: u[W * 2 - 1:W],                    // vmulhu  (unsigned × unsigned, high)
+            6'b100110: vmul_hi::<W>(a, b, u, 1'b1, 1'b0), // vmulhsu (signed   × unsigned, high)
+            default  : u[W - 1:0],                        // vmul    (low W bits; sign-agnostic)
         };
     }
 
@@ -612,6 +590,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     }
 
     // ---- Per-element widening add/sub/mul (V2d-4, OPMVV/OPMVX funct6 11xxxx) -
+    // The multiplies take the lane product u (vwmul below).
     // a, b are SEW-wide source elements; the result is 2*W (= 2*SEW). Operands
     // are sign-/zero-extended to 2*W per signedness before the op (the low 2*W
     // bits of the extended product hold the correctly-signed widening product).
@@ -627,16 +606,26 @@ pub module vector_unit::<CFG: core_cfg> #(
     }
 
     // vmacc/vnmsac (op[2] = 1): +-(b * a) + d; vmadd/vnmsub: +-(b * d) + a.
-    // op[1] negates the product. a = vs2, b = vs1 or x[rs1], d = the old vd.
+    // op[1] negates the product. a = vs2, b = vs1 or x[rs1], d = the old vd;
+    // u = the lane product (of a or d by b).
     function vmac::<W: u32> (
-        a : input logic<W>,
-        b : input logic<W>,
-        d : input logic<W>,
-        op: input logic<6>,
+        a : input logic<W>    ,
+        d : input logic<W>    ,
+        u : input logic<W * 2>,
+        op: input logic<6>    ,
     ) -> logic<W> {
-        let p: logic<W> = vmuldiv::<W>(if op[2] ? a : d, b, 6'b100101);
+        let p: logic<W> = u[W - 1:0];
         let s: logic<W> = if op[2] ? d : a;
         return if op[1] ? s - p : s + p;
+    }
+
+    function vwmul::<W: u32> (
+        a : input logic<W>    ,
+        b : input logic<W>    ,
+        u : input logic<W * 2>,
+        op: input logic<6>    ,
+    ) -> logic<W * 2> {
+        return {vmul_hi::<W>(a, b, u, op != 6'b111000, op == 6'b111011), u[W - 1:0]};
     }
 
     function vwiden::<W: u32> (
@@ -653,9 +642,6 @@ pub module vector_unit::<CFG: core_cfg> #(
             6'b110001: a_s + b_s, // vwadd
             6'b110010: a_u - b_u, // vwsubu
             6'b110011: a_s - b_s, // vwsub
-            6'b111000: a_u * b_u, // vwmulu
-            6'b111010: a_s * b_u, // vwmulsu
-            6'b111011: a_s * b_s, // vwmul
             default  : a_u + b_u,
         };
     }
@@ -1067,6 +1053,8 @@ pub module vector_unit::<CFG: core_cfg> #(
     var va_vs2_q    : logic<VLEN>;
     var va_vd_q     : logic<VLEN>; // old vd, the multiply-add operand
     var va_fetched_q: logic      ;
+    var va_mu_q     : logic<VLEN * 2>; // the lane products, MUL phase
+    var va_mul_q    : logic          ; // the MUL phase is done
 
     // ---- V3 vector FP element-serial state ----------------------------------
     // FP arithmetic shares ONE fpu_wrap instance (an FPU per element would be
@@ -1528,6 +1516,49 @@ pub module vector_unit::<CFG: core_cfg> #(
     let va_vs2    : logic<VLEN> = if VALU_PIPE ? va_vs2_q : i_vs2_data;
     let va_vs1    : logic<VLEN> = if VALU_PIPE ? va_vs1_q : i_vs1_data;
     let va_vd     : logic<VLEN> = if VALU_PIPE ? va_vd_q : i_vdold_data;
+
+    let vw_mul     : logic    = h_is_opm && h_funct6[5:3] == 3'b111;
+    let vw_vs2_half: logic<64> = if va_reg[0] ? va_vs2[127:64] : va_vs2[63:0];
+    let vw_vs1_half: logic<64> = if va_reg[0] ? va_vs1[127:64] : va_vs1[63:0];
+
+    // ---- Integer multiply stage (VALU_PIPE): the lane products u = a * b of the
+    // zero-extended operands are formed in their own MUL cycle after the FETCH and
+    // registered in va_mu_q; the ops above finish from them (signed corrections,
+    // rounding, the multiply-add) the next cycle. Widening multiplies use the
+    // SEW-wide lanes of the selected source halves.
+    let va_is_mul: logic = VALU_PIPE && ((h_is_valu && h_is_opm && h_funct6[5:2] == 4'b1001) || h_is_vmac || h_is_vsmul || (h_is_widen && vw_mul));
+    let mu_a     : logic<VLEN> = if h_is_widen ? {64'd0, vw_vs2_half} : (if h_is_vmac && !h_funct6[2] ? va_vd : va_vs2);
+    let mu_b     : logic<VLEN> = if h_is_widen ? {64'd0, vw_vs1_half} : va_vs1;
+    var va_mu    : logic<VLEN * 2>;
+    always_comb {
+        case vsew {
+            3'd0: {
+                for i in 0..16 {
+                    let b: logic<8> = if h_is_vv ? mu_b[i*8+:8] : s_data_q[7:0];
+                    va_mu[i*16+:16] = {8'd0, mu_a[i*8+:8]} * {8'd0, b};
+                }
+            }
+            3'd1: {
+                for i in 0..8 {
+                    let b: logic<16> = if h_is_vv ? mu_b[i*16+:16] : s_data_q[15:0];
+                    va_mu[i*32+:32] = {16'd0, mu_a[i*16+:16]} * {16'd0, b};
+                }
+            }
+            3'd2: {
+                for i in 0..4 {
+                    let b: logic<32> = if h_is_vv ? mu_b[i*32+:32] : s_data_q[31:0];
+                    va_mu[i*64+:64] = {32'd0, mu_a[i*32+:32]} * {32'd0, b};
+                }
+            }
+            default: {
+                for i in 0..2 {
+                    let b: logic<64> = if h_is_vv ? mu_b[i*64+:64] : s_data_q;
+                    va_mu[i*128+:128] = {64'd0, mu_a[i*64+:64]} * {64'd0, b};
+                }
+            }
+        }
+    }
+    let va_mu_s: logic<VLEN * 2> = if VALU_PIPE ? va_mu_q : va_mu;
     var valu_res: logic<VLEN>;
     var vsat_grp: logic; // V5a: any active satadd element saturated in this group
     always_comb {
@@ -1559,17 +1590,17 @@ pub module vector_unit::<CFG: core_cfg> #(
                             } else if h_is_vssh {
                                 valu_res[i*8+:8] = vssh::<8>(a, b, h_funct6[0], i_vxrm);
                             } else if h_is_vsmul {
-                                let sr: logic<9> = vsmul::<8>(a, b, i_vxrm);
+                                let sr: logic<9> = vsmul::<8>(a, b, va_mu_s[i*16+:16], i_vxrm);
                                 valu_res[i*8+:8] = sr[7:0];
                                 if sr[8] {
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*8+:8] = vmac::<8>(a, b, va_vd[i*8+:8], h_funct6);
+                                valu_res[i*8+:8] = vmac::<8>(a, va_vd[i*8+:8], va_mu_s[i*16+:16], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*8+:8] = vbbu::<8>(a, h_instr[17:15]);
                             } else {
-                                valu_res[i*8+:8] = if h_is_vdiv ? dv_acc[i*8+:8] : (if h_is_opm ? vmuldiv::<8>(a, b, h_funct6) : valu::<8>(a, b, va_f6));
+                                valu_res[i*8+:8] = if h_is_vdiv ? dv_acc[i*8+:8] : (if h_is_opm ? vmuldiv::<8>(a, b, va_mu_s[i*16+:16], h_funct6) : valu::<8>(a, b, va_f6));
                             }
                         }
                     }
@@ -1600,17 +1631,17 @@ pub module vector_unit::<CFG: core_cfg> #(
                             } else if h_is_vssh {
                                 valu_res[i*16+:16] = vssh::<16>(a, b, h_funct6[0], i_vxrm);
                             } else if h_is_vsmul {
-                                let sr: logic<17> = vsmul::<16>(a, b, i_vxrm);
+                                let sr: logic<17> = vsmul::<16>(a, b, va_mu_s[i*32+:32], i_vxrm);
                                 valu_res[i*16+:16] = sr[15:0];
                                 if sr[16] {
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*16+:16] = vmac::<16>(a, b, va_vd[i*16+:16], h_funct6);
+                                valu_res[i*16+:16] = vmac::<16>(a, va_vd[i*16+:16], va_mu_s[i*32+:32], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*16+:16] = vbbu::<16>(a, h_instr[17:15]);
                             } else {
-                                valu_res[i*16+:16] = if h_is_vdiv ? dv_acc[i*16+:16] : (if h_is_opm ? vmuldiv::<16>(a, b, h_funct6) : valu::<16>(a, b, va_f6));
+                                valu_res[i*16+:16] = if h_is_vdiv ? dv_acc[i*16+:16] : (if h_is_opm ? vmuldiv::<16>(a, b, va_mu_s[i*32+:32], h_funct6) : valu::<16>(a, b, va_f6));
                             }
                         }
                     }
@@ -1641,17 +1672,17 @@ pub module vector_unit::<CFG: core_cfg> #(
                             } else if h_is_vssh {
                                 valu_res[i*32+:32] = vssh::<32>(a, b, h_funct6[0], i_vxrm);
                             } else if h_is_vsmul {
-                                let sr: logic<33> = vsmul::<32>(a, b, i_vxrm);
+                                let sr: logic<33> = vsmul::<32>(a, b, va_mu_s[i*64+:64], i_vxrm);
                                 valu_res[i*32+:32] = sr[31:0];
                                 if sr[32] {
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*32+:32] = vmac::<32>(a, b, va_vd[i*32+:32], h_funct6);
+                                valu_res[i*32+:32] = vmac::<32>(a, va_vd[i*32+:32], va_mu_s[i*64+:64], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*32+:32] = vbbu::<32>(a, h_instr[17:15]);
                             } else {
-                                valu_res[i*32+:32] = if h_is_vdiv ? dv_acc[i*32+:32] : (if h_is_opm ? vmuldiv::<32>(a, b, h_funct6) : valu::<32>(a, b, va_f6));
+                                valu_res[i*32+:32] = if h_is_vdiv ? dv_acc[i*32+:32] : (if h_is_opm ? vmuldiv::<32>(a, b, va_mu_s[i*64+:64], h_funct6) : valu::<32>(a, b, va_f6));
                             }
                         }
                     }
@@ -1682,17 +1713,17 @@ pub module vector_unit::<CFG: core_cfg> #(
                             } else if h_is_vssh {
                                 valu_res[i*64+:64] = vssh::<64>(a, b, h_funct6[0], i_vxrm);
                             } else if h_is_vsmul {
-                                let sr: logic<65> = vsmul::<64>(a, b, i_vxrm);
+                                let sr: logic<65> = vsmul::<64>(a, b, va_mu_s[i*128+:128], i_vxrm);
                                 valu_res[i*64+:64] = sr[63:0];
                                 if sr[64] {
                                     vsat_grp = 1'b1;
                                 }
                             } else if h_is_vmac {
-                                valu_res[i*64+:64] = vmac::<64>(a, b, va_vd[i*64+:64], h_funct6);
+                                valu_res[i*64+:64] = vmac::<64>(a, va_vd[i*64+:64], va_mu_s[i*128+:128], h_funct6);
                             } else if h_is_vbbu {
                                 valu_res[i*64+:64] = vbbu::<64>(a, h_instr[17:15]);
                             } else {
-                                valu_res[i*64+:64] = if h_is_vdiv ? dv_acc[i*64+:64] : (if h_is_opm ? vmuldiv::<64>(a, b, h_funct6) : valu::<64>(a, b, va_f6));
+                                valu_res[i*64+:64] = if h_is_vdiv ? dv_acc[i*64+:64] : (if h_is_opm ? vmuldiv::<64>(a, b, va_mu_s[i*128+:128], h_funct6) : valu::<64>(a, b, va_f6));
                             }
                         }
                     }
@@ -1787,8 +1818,6 @@ pub module vector_unit::<CFG: core_cfg> #(
         6'b111111: 6'b111010,
         default  : h_funct6,
     };
-    let vw_vs2_half: logic<64> = if va_reg[0] ? va_vs2[127:64] : va_vs2[63:0];
-    let vw_vs1_half: logic<64> = if va_reg[0] ? va_vs1[127:64] : va_vs1[63:0];
     var vw_res: logic<VLEN>;
     always_comb {
         vw_res = i_vdold_data; // inactive / tail = undisturbed
@@ -1801,7 +1830,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                         let a : logic<8>  = vw_vs2_half[j*8+:8];     // SEW src (.vv/.vx)
                         let aw: logic<16> = va_vs2[j*16+:16];    // 2*SEW src (.w)
                         let b : logic<8>  = if h_is_vv ? vw_vs1_half[j*8+:8] : (if h_is_vx ? s_data_q[7:0] : {3'd0, h_instr[19:15]});
-                        let wp: logic<16> = if h_is_vwsll ? vwsll::<8>(a, b) : vwiden::<8>(if vw_swap ? b : a, if vw_swap ? a : b, vw_op);
+                        let wp: logic<16> = if h_is_vwsll ? vwsll::<8>(a, b) : if vw_mul ? vwmul::<8>(if vw_swap ? b : a, if vw_swap ? a : b, va_mu_s[j*16+:16], vw_op) : vwiden::<8>(a, b, vw_op);
                         vw_res[j*16+:16] = if h_is_widen_w ? vwidenw::<8>(aw, b, h_funct6) : (if h_is_wmacc ? va_vd[j*16+:16] + wp : wp);
                     }
                 }
@@ -1814,7 +1843,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                         let a : logic<16> = vw_vs2_half[j*16+:16];
                         let aw: logic<32> = va_vs2[j*32+:32];
                         let b : logic<16> = if h_is_vv ? vw_vs1_half[j*16+:16] : (if h_is_vx ? s_data_q[15:0] : {11'd0, h_instr[19:15]});
-                        let wp: logic<32> = if h_is_vwsll ? vwsll::<16>(a, b) : vwiden::<16>(if vw_swap ? b : a, if vw_swap ? a : b, vw_op);
+                        let wp: logic<32> = if h_is_vwsll ? vwsll::<16>(a, b) : if vw_mul ? vwmul::<16>(if vw_swap ? b : a, if vw_swap ? a : b, va_mu_s[j*32+:32], vw_op) : vwiden::<16>(a, b, vw_op);
                         vw_res[j*32+:32] = if h_is_widen_w ? vwidenw::<16>(aw, b, h_funct6) : (if h_is_wmacc ? va_vd[j*32+:32] + wp : wp);
                     }
                 }
@@ -1827,7 +1856,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                         let a : logic<32> = vw_vs2_half[j*32+:32];
                         let aw: logic<64> = va_vs2[j*64+:64];
                         let b : logic<32> = if h_is_vv ? vw_vs1_half[j*32+:32] : (if h_is_vx ? s_data_q[31:0] : {27'd0, h_instr[19:15]});
-                        let wp: logic<64> = if h_is_vwsll ? vwsll::<32>(a, b) : vwiden::<32>(if vw_swap ? b : a, if vw_swap ? a : b, vw_op);
+                        let wp: logic<64> = if h_is_vwsll ? vwsll::<32>(a, b) : if vw_mul ? vwmul::<32>(if vw_swap ? b : a, if vw_swap ? a : b, va_mu_s[j*64+:64], vw_op) : vwiden::<32>(a, b, vw_op);
                         vw_res[j*64+:64] = if h_is_widen_w ? vwidenw::<32>(aw, b, h_funct6) : (if h_is_wmacc ? va_vd[j*64+:64] + wp : wp);
                     }
                 }
@@ -2888,8 +2917,9 @@ pub module vector_unit::<CFG: core_cfg> #(
     // (latch the VRF operands into va_*_q); compute/retire waits on va_ops_rdy. Viota
     // and divide don't fetch (va_use_reg=0 for them) -> va_ops_rdy is immediately
     // true. Dead when VALU_PIPE=0 (va_use_reg=0 -> va_ops_rdy=1).
-    let va_ops_rdy   : logic = !va_use_reg || va_fetched_q;
+    let va_ops_rdy   : logic = !va_use_reg || (va_fetched_q && (!va_is_mul || va_mul_q));
     let va_fetch_need: logic = va_use_reg && va_run && !va_fetched_q; // the FETCH cycle
+    let va_mul_need  : logic = va_is_mul && va_run && va_fetched_q && !va_mul_q; // the MUL cycle
     let va_wb_req: logic = va_run && va_last && va_ops_rdy;
     let va_fire : logic = va_wb_req && i_cdb_free; // final group + writeback
     let va_step : logic = va_run && !va_last && va_ops_rdy;             // intermediate group (no CDB)
@@ -3135,6 +3165,8 @@ pub module vector_unit::<CFG: core_cfg> #(
             va_vs1_q    = {1'b0 repeat VLEN};
             va_vs2_q    = {1'b0 repeat VLEN};
             va_vd_q     = {1'b0 repeat VLEN};
+            va_mu_q     = {1'b0 repeat (VLEN * 2)};
+            va_mul_q    = 1'b0;
             dv_lane     = 5'd0;
             dv_acc      = {1'b0 repeat VLEN};
             fp_state    = 2'd0;
@@ -3181,6 +3213,7 @@ pub module vector_unit::<CFG: core_cfg> #(
             // Abandon any in-flight VALU fetch (idempotent: re-reads
             // the same unrenamed VRF sources and re-fetches from group 0).
             va_fetched_q = 1'b0;
+            va_mul_q     = 1'b0;
             // Abandon any in-flight integer divide; idempotent, re-reads the
             // unrenamed VRF sources and re-iterates from lane 0.
             dv_lane     = 5'd0;
@@ -3457,8 +3490,12 @@ pub module vector_unit::<CFG: core_cfg> #(
                     va_vs2_q     = i_vs2_data;
                     va_vd_q      = i_vdold_data;
                     va_fetched_q = 1'b1;
+                } else if va_mul_need {
+                    va_mu_q  = va_mu;
+                    va_mul_q = 1'b1;
                 } else if va_step || va_fire {
                     va_fetched_q = 1'b0;
+                    va_mul_q     = 1'b0;
                 }
             }
             // Arith register-group advance (V2d LMUL>1): step intermediate
