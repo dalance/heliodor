@@ -1878,7 +1878,7 @@ wake lane: WB サイクル W の値は W - WAKE_LEAD に、その WB ポート�
 | `ISS_TO_ACC` | 1 + RR_DIST = 1 | select から FU 受理 (A) までの距離。間に `stage_reg` が 1 つある。 |
 | `WAKE_LEAD` | ISS_TO_ACC + 1 = 2 | wake event から WB までの距離 |
 | `PRF_WR` | 1 | WB バスに出たサイクル W の値を PRF から読めるのは W+1 から |
-| `LAT_<FU>`, `is_blocking(k)` | §X.2 (ALU/BRU/SYS 1、MUL 2、DIV 36、FMA 2、FMISC 1、FDIV 6) | §5.6 の LATENCY と、PIPELINED でない種別 (DIV、FDIV)。`lat(k)`、`claim_off(k) = ISS_TO_ACC + lat(k)` も `fu_pkg` の関数 |
+| `LAT_<FU>`, `is_blocking(k)` | §X.2 (ALU/BRU/SYS 1、MUL 2、DIV 36、FMA 2、FMISC 2 (Phase 16 までは 1)、FDIV 6) | §5.6 の LATENCY と、PIPELINED でない種別 (DIV、FDIV)。`lat(k)`、`claim_off(k) = ISS_TO_ACC + lat(k)` も `fu_pkg` の関数 |
 | `RESP_LAT`、`SNAP_OFS`、`LD_LAT`、`FWD_SKEW`、`SHADOW_LEN` | 2、0、2 + RESP_LAT = 4 (Phase 16 P5 までは 3 + RESP_LAT = 5)、0、FWD_SKEW = 0 | memory 側 (§5.9、§L.2、§L.5、§L.8)。LOAD/STORE/ATOMIC の `lat` は `LD_LAT` |
 | `IC_RESP_LAT`、`ITLB_LAT` | 1、1 | front end (§F.2) |
 
@@ -1900,10 +1900,12 @@ cfg_w2 (2-2-2-1-2)。§5.7 で決定済みの表を、FU 単位に展開した�
 | p0 | ALU, BRU, SYS | 1 / 1 | wb0 (RESERVED) | int |
 | p0 | MUL | 2 / 1 | wb0 (RESERVED) | int |
 | p0 | DIV | 36 (最小) / 0 | wb0 (HOLE_FILL) | int |
-| p1 | ALU, FMISC | 1 / 1 | wb1 (RESERVED) | int, fp |
-| p1 | FMA | 2 / 1 | wb1 (RESERVED) | fp |
+| p1 | ALU | 1 / 1 | wb1 (RESERVED) | int |
+| p1 | FMA, FMISC | 2 / 1 | wb1 (RESERVED) | int, fp |
 | p1 | FDIV (div, sqrt, fround) | 6 (最小) / 0 | wb1 (HOLE_FILL) | fp |
 | m0 | LOAD, STORE (cbo.* を含む、§5.5), ATOMIC | §L | wbm0 (load は pipe の固定レイテンシで予約、io_unit/atomic_unit は HOLE_FILL) | int, fp |
+
+【決定】(Phase 16) FMISC は 2 段にした。変換 (`fp_cvt`) は bypass の後に展開と丸めを 1 サイクルで行っていて、周期の床の 1 つだった。1 段目で展開し、2 段目で丸める。他の FMISC の op も 2 サイクルになる。
 
 cfg_w4 (4-4-6-2-4)。【決定】(M3、U18) BRU は p0/p1 の 2 本 (§3.2)。【決定】(M3、U20) FU の配置はこの表のまま確定する (ALU 4 本、FMA 2 本、FDIV と FMISC は各 1 本)。PRF のポート数はこの表からの導出 (下の「PRF のポート数」) なので、それも確定する。測定は表の下:
 
@@ -1912,7 +1914,7 @@ cfg_w4 (4-4-6-2-4)。【決定】(M3、U18) BRU は p0/p1 の 2 本 (§3.2)。�
 | p0, p1 | ALU, BRU | 1 / 1 | wb0, wb1 (RESERVED) | int |
 | p2 | ALU / MUL | 1 / 1、2 / 1 | wb2 (RESERVED) | int |
 | p3 | ALU, SYS / DIV | 1 / 1、36 / 0 | wb3 (RESERVED / HOLE_FILL) | int |
-| p4 | FMA / FMISC | 2 / 1、1 / 1 | wb4 (RESERVED) | int, fp |
+| p4 | FMA / FMISC | 2 / 1、2 / 1 | wb4 (RESERVED) | int, fp |
 | p5 | FMA / FDIV | 2 / 1、6 / 0 | wb5 (RESERVED / HOLE_FILL) | fp |
 | m0, m1 | §L (§5.9 の能力表: ATOMIC は m0 だけ) | §L | wbm0, wbm1 | int, fp |
 
@@ -2058,7 +2060,7 @@ WB ポートごとに 1 つ (ISSUE_W + MEM_W 個)。状態は未来の WB 枠の
 - grant の下限を WAKE_LEAD にするのは、HOLE_FILL の結果についても wake を WB の WAKE_LEAD 前に出せるようにするためである。これで、どの WB ポートでも wake lane の event は 1 サイクルに高々 1 つになる。DIV の結果が使えるのは最大 1 サイクル遅れるが、34 サイクルの演算に対しては無視できる。
 - 組合せ経路の向きは、`resv_q` → hf grant → select のマスク → `resv_d` だけである。select から grant へ戻る経路は無い (§5.7)。
 - kill の消費者ではない。kill された op の枠は、空のまま使われずに終わる (§5.4)。
-- 1 つのポートに LATENCY の異なる FU が載る場合 (cfg_w2 の p0 の ALU 1 と MUL 2、p1 の FMISC 1 と FMA 2) の衝突は、予約で解消する。M2 から整数側 (rv64um) でも FP 側でも動く (M1b で `fu_mul` を入れればその時点から)。
+- 1 つのポートに LATENCY の異なる FU が載る場合 (cfg_w2 の p0 の ALU 1 と MUL 2、p1 の ALU 1 と FMA 2) の衝突は、予約で解消する。M2 から整数側 (rv64um) でも FP 側でも動く (M1b で `fu_mul` を入れればその時点から)。
 
 例 (cfg_w2 の p0。D=3):
 

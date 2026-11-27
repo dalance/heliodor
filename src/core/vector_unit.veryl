@@ -1084,6 +1084,12 @@ pub module vector_unit::<CFG: core_cfg> #(
     // vdold addressing correct with no extra pipelining (throughput halves for
     // now; a later streaming step recovers it). div/sqrt still wait on vfpu_busy.
     var fp_ph      : logic               ;
+    // The capture phase is split: fp_hq = 0 registers the u_vfpu result,
+    // fp_hq = 1 accumulates it, so the rounding and the register splice
+    // are not one cycle.
+    var fp_hq      : logic               ;
+    var vres_q     : logic<64>           ;
+    var vffl_q     : logic<5>            ;
     var fp_elem    : logic<8>            ;
     // CP (VFP_PIPE): registered u_vfpu operands + the FETCH-done flag. When
     // VFP_PIPE, each COMPUTE element first spends a FETCH cycle (fp_fetched_q 0->1)
@@ -2052,54 +2058,56 @@ pub module vector_unit::<CFG: core_cfg> #(
     // predicate in parallel and reduce it with a tree popcount (fpu_pkg's
     // popcount64 on each 64-bit half), bit-identical to the serial count.
     let iota_active   : logic<VLEN> = if h_alu_vm ? {1'b1 repeat VLEN} : i_mask_data;
-    let iota_base_mask: logic<VLEN> = if iota_base >= 8'd128 ? {1'b1 repeat VLEN} : (({127'd0, 1'b1} << iota_base[6:0]) - {127'd0, 1'b1});
+    // A per-bit compare: (1 << base) - 1 was a VLEN-wide carry chain.
+    var iota_base_mask: logic<VLEN>;
+    always_comb {
+        for i in 0..VLEN {
+            iota_base_mask[i] = (i as 9) <: {1'b0, iota_base};
+        }
+    }
     let iota_seed_pred: logic<VLEN> = i_vs2_data & iota_base_mask & vl_mask & iota_active;
     let iota_seed     : logic<8>    = {1'b0, popcount64(iota_seed_pred[63:0])} + {1'b0, popcount64(iota_seed_pred[127:64])};
+    // Each element's value is the seed plus a tree popcount of the counted
+    // elements below it in the group, not a running increment.
+    var iota_e   : logic<16>    ;
+    var iota_pre : logic<8> [16];
+    always_comb {
+        for k in 0..16 {
+            iota_e[k] = ((iota_base + (k as 8)) <: vl8) && (h_alu_vm || iota_msk[k]) && iota_vs2[k];
+        }
+        for k in 0..16 {
+            iota_pre[k] = iota_seed + {1'b0, popcount64({48'd0, iota_e & ((16'd1 << k) - 16'd1)})};
+        }
+    }
     var viota_res: logic<VLEN>;
-    var iota_run : logic<8>;
     always_comb {
         viota_res = i_vdold_data; // inactive / tail = undisturbed
-        // seed = count of active source bits with global index < base (parallel
-        // tree popcount; replaces the old VLEN-deep serial increment loop).
-        iota_run = iota_seed;
         case vsew {
             3'd0: { // SEW=8 → 16 elements per register
                 for k in 0..16 {
                     if ((iota_base + (k as 8)) <: vl8) && (h_alu_vm || iota_msk[k]) {
-                        viota_res[k*8+:8] = if h_is_vid ? (iota_base + (k as 8)) : iota_run;
-                        if !h_is_vid && iota_vs2[k] {
-                            iota_run = iota_run + 8'd1;
-                        }
+                        viota_res[k*8+:8] = if h_is_vid ? (iota_base + (k as 8)) : iota_pre[k];
                     }
                 }
             }
             3'd1: { // SEW=16 → 8 elements per register
                 for k in 0..8 {
                     if ((iota_base + (k as 8)) <: vl8) && (h_alu_vm || iota_msk[k]) {
-                        viota_res[k*16+:16] = if h_is_vid ? {8'd0, iota_base + (k as 8)} : {8'd0, iota_run};
-                        if !h_is_vid && iota_vs2[k] {
-                            iota_run = iota_run + 8'd1;
-                        }
+                        viota_res[k*16+:16] = if h_is_vid ? {8'd0, iota_base + (k as 8)} : {8'd0, iota_pre[k]};
                     }
                 }
             }
             3'd2: { // SEW=32 → 4 elements per register
                 for k in 0..4 {
                     if ((iota_base + (k as 8)) <: vl8) && (h_alu_vm || iota_msk[k]) {
-                        viota_res[k*32+:32] = if h_is_vid ? {24'd0, iota_base + (k as 8)} : {24'd0, iota_run};
-                        if !h_is_vid && iota_vs2[k] {
-                            iota_run = iota_run + 8'd1;
-                        }
+                        viota_res[k*32+:32] = if h_is_vid ? {24'd0, iota_base + (k as 8)} : {24'd0, iota_pre[k]};
                     }
                 }
             }
             default: { // SEW=64 → 2 elements per register
                 for k in 0..2 {
                     if ((iota_base + (k as 8)) <: vl8) && (h_alu_vm || iota_msk[k]) {
-                        viota_res[k*64+:64] = if h_is_vid ? {56'd0, iota_base + (k as 8)} : {56'd0, iota_run};
-                        if !h_is_vid && iota_vs2[k] {
-                            iota_run = iota_run + 8'd1;
-                        }
+                        viota_res[k*64+:64] = if h_is_vid ? {56'd0, iota_base + (k as 8)} : {56'd0, iota_pre[k]};
                     }
                 }
             }
@@ -2645,7 +2653,12 @@ pub module vector_unit::<CFG: core_cfg> #(
     let vfest_ffl: logic<5>  = if fp_double ? est_ffl_d : est_ffl_s;
     var cv_res   : logic<64>;
     var cv_ffl   : logic<5> ;
-    inst u_vcvt: fp_cvt (
+    // An fcvt element holds its operands from present to capture, so the
+    // registered unpack still answers this element at capture.
+    inst u_vcvt: fp_cvt #(
+        PIPE: 1,
+    ) (
+        clk             ,
         i_op    : cv_op ,
         i_a     : fpu_s1,
         i_rm    : cv_rm ,
@@ -2668,7 +2681,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // (vfrsqrt7/vfrec7) uses the ROM result. A merge writes EVERY body element
     // (fp_wr_elem=1), while arithmetic / estimates leave inactive / tail elements
     // undisturbed (fp_wr_elem = active). The value is spliced in at fp_bitoff.
-    let fp_wval    : logic<64>   = if h_is_fmerge ? (if fp_active ? fp_scalar : fp_velem_a) : (if h_is_vfest ? vfest_res : (if h_is_fcvt ? cv_val : vfpu_cdb.data));
+    let fp_wval    : logic<64>   = if h_is_fmerge ? (if fp_active ? fp_scalar : fp_velem_a) : (if h_is_vfest ? vfest_res : (if h_is_fcvt ? cv_val : vres_q));
     let fp_wr_elem : logic       = h_is_fmerge || fp_active;
     // Destination element geometry. Widening (arith/FMA/cvt) writes 2*SEW elements,
     // two per register (one source register -> two dest registers); everything else
@@ -2700,7 +2713,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // bits stay undisturbed from the old mask. The mask accumulator reuses fp_acc,
     // seeded from the old mask on element 0, and is written once at the last
     // element (no per-register write, unlike the SEW-wide arithmetic accumulator).
-    let fp_cmp_raw  : logic       = vfpu_cdb.data[0];
+    let fp_cmp_raw  : logic       = vres_q[0];
     let fp_cmp_res  : logic       = if h_funct6 == 6'b011100 ? !fp_cmp_raw : fp_cmp_raw; // vmfne inverts
     let fp_mask_base: logic<VLEN> = if fp_elem == 8'd0 ? i_vdold_data : fp_acc;
     let fp_mask_bit : logic<VLEN> = {127'd0, fp_cmp_res} << fp_elem;
@@ -2714,7 +2727,7 @@ pub module vector_unit::<CFG: core_cfg> #(
     // the rest staying tail-undisturbed.
     // FP widening reduction produces a double result (no NaN-box); its seed is
     // the 2*SEW vs1[0] (not the SEW-NaN-boxed red_seed).
-    let red_fold   : logic<64>    = if (fp_double || h_is_fwred) ? vfpu_cdb.data : {32'hffffffff, vfpu_cdb.data[31:0]};
+    let red_fold   : logic<64>    = if (fp_double || h_is_fwred) ? vres_q : {32'hffffffff, vres_q[31:0]};
     let red_seed_e : logic<64>    = if h_is_fwred ? i_vs1_data[63:0] : red_seed;
     let red_final  : logic<64>    = if h_is_anyired ? red_int_final : (if fp_active ? red_fold : (if fp_elem == 8'd0 ? red_seed_e : red_acc));
     let red_sew_mask: logic<64>   = case vsew {
@@ -2735,9 +2748,9 @@ pub module vector_unit::<CFG: core_cfg> #(
     // boundary; a compare / reduction writes its single dest element at the last.
     // fp-pipeline: writes fire on the CAPTURE phase (fp_ph=1), when the streamed
     // element's result is valid — not when its operands are presented (fp_ph=0).
-    let fp_reg_wr  : logic = (fp_state == 2'd1) && !vfpu_busy && fp_ph && !h_is_fcmp && !h_is_red && fp_dreg_last;
-    let fp_cmp_wr  : logic = (fp_state == 2'd1) && !vfpu_busy && fp_ph && h_is_fcmp && fp_last_elem;
-    let fp_red_wr  : logic = (fp_state == 2'd1) && !vfpu_busy && fp_ph && h_is_red && fp_last_elem;
+    let fp_reg_wr  : logic = (fp_state == 2'd1) && !vfpu_busy && fp_ph && fp_hq && !h_is_fcmp && !h_is_red && fp_dreg_last;
+    let fp_cmp_wr  : logic = (fp_state == 2'd1) && !vfpu_busy && fp_ph && fp_hq && h_is_fcmp && fp_last_elem;
+    let fp_red_wr  : logic = (fp_state == 2'd1) && !vfpu_busy && fp_ph && fp_hq && h_is_red && fp_last_elem;
     let fp_wb_req  : logic = h_is_fp && (fp_state == 2'd2) && !kill_full;
     let fp_cdb_fire: logic = fp_wb_req && i_cdb_free;
 
@@ -3046,6 +3059,9 @@ pub module vector_unit::<CFG: core_cfg> #(
             dv_acc      = {1'b0 repeat VLEN};
             fp_state    = 2'd0;
             fp_ph       = 1'b0;
+            fp_hq       = 1'b0;
+            vres_q      = 64'd0;
+            vffl_q      = 5'd0;
             fp_elem     = 8'd0;
             fp_fetched_q = 1'b0;
             fp_s1_q     = 64'd0;
@@ -3209,6 +3225,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                     if (count != 0) && at_head && h_is_fp && scalar_ok {
                         fp_elem     = 8'd0;
                         fp_ph       = 1'b0;
+                        fp_hq       = 1'b0;
                         fp_fetched_q = 1'b0; // CP (VFP_PIPE): first element starts with a FETCH
                         fp_acc      = {1'b0 repeat VLEN};
                         fp_fflags_q = 5'd0;
@@ -3241,12 +3258,16 @@ pub module vector_unit::<CFG: core_cfg> #(
                         } else if fp_ph == 1'b0 {
                             // present phase: operands driven this cycle; capture next.
                             fp_ph = 1'b1;
+                        } else if !fp_hq {
+                            vres_q = vfpu_cdb.data;
+                            vffl_q = vfpu_fflags;
+                            fp_hq  = 1'b1;
                         } else {
                             // capture phase: the result for fp_elem is now valid.
                             if fp_active && !h_is_fmerge && !h_is_anyired {
                                 // vfrsqrt7/vfrec7 supply their own flags (ROM, no FPU);
                                 // integer reductions (h_is_anyired) accrue no FP flags.
-                                fp_fflags_q = fp_fflags_q | (if h_is_vfest ? vfest_ffl : (if h_is_fcvt ? cv_vffl : vfpu_fflags));
+                                fp_fflags_q = fp_fflags_q | (if h_is_vfest ? vfest_ffl : (if h_is_fcvt ? cv_vffl : vffl_q));
                             }
                             // A compare accumulates the running mask in fp_acc (no
                             // reset — one mask register spans the whole op); a reduction
@@ -3261,6 +3282,7 @@ pub module vector_unit::<CFG: core_cfg> #(
                                 fp_acc = if fp_dreg_last ? {1'b0 repeat VLEN} : fp_acc_next;
                             }
                             fp_ph = 1'b0;
+                            fp_hq = 1'b0;
                             fp_fetched_q = 1'b0; // CP (VFP_PIPE): next element re-fetches
                             if fp_elem + 8'd1 >= vl8 {
                                 fp_state = 2'd2;
