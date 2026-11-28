@@ -9,7 +9,7 @@
 /// - at most one FU result per cycle on o_wb, guaranteed by the WB slot
 ///   reservation of the select
 /// - each wake event is followed WAKE_LEAD cycles later by the WB of the
-///   same pdst, unless a kill removed the op
+///   same pdst, unless a kill or a cancelled slot removed the op
 ///
 /// # Rationale
 ///
@@ -29,6 +29,9 @@ pub module exec_port::<CFG: core_cfg> #(
     /// Applied at every capture edge (issue register, FU
     /// stages, wake line, blocking FU)
     i_kill     : input  core_types::<CFG>::Kill                                     ,
+    /// This cycle's slot resolution; an op in A on a cancelled
+    /// slot is dropped (its IQ entry returns to WAIT)
+    i_spec     : input  core_types::<CFG>::SpecRes                                  ,
     /// Cycle A = S + ISS_TO_ACC: the accepted op's IQ entry
     o_release  : output core_types::<CFG>::IqRelease                                ,
     /// Registered state only: blocking FU kinds that may not
@@ -93,8 +96,18 @@ pub module exec_port::<CFG: core_cfg> #(
 
     // ---- Issue register (select -> accept) ----
 
-    var st_v: logic  ;
-    var st  : IqGrant;
+    // The slots the grant's ready sources depend on.
+    var g_spec: SpecMask;
+    always_comb {
+        g_spec = 0;
+        for s in 0..SRC_N {
+            g_spec = g_spec | (if i_grant.src[s].en ? i_grant.src[s].spec : 0);
+        }
+    }
+
+    var st_v0 : logic   ;
+    var st    : IqGrant ;
+    var st_spc: SpecMask;
     inst u_is: stage_reg::<CFG> #(
         T: IqGrant,
     ) (
@@ -104,9 +117,13 @@ pub module exec_port::<CFG: core_cfg> #(
         i_data : i_grant        ,
         i_tag  : i_grant.tag.rob,
         i_kill                  ,
-        o_valid: st_v           ,
+        o_valid: st_v0          ,
         o_data : st             ,
     );
+    always_ff {
+        st_spc = g_spec;
+    }
+    let st_v: logic = st_v0 && !spec_hit(st_spc, i_spec);
 
     always_comb {
         o_release.valid = st_v;
@@ -122,11 +139,13 @@ pub module exec_port::<CFG: core_cfg> #(
     }
 
     var val   : logic<64>    [SRC_N];
+    var val_fp: logic<64>    [SRC_N]; // FMA and FDIV read only FP sources
     var by_hit: logic<SRC_N>        ;
     always_comb {
         for s in 0..SRC_N {
             let rf       : logic<64> = if st.src[s].pr.cls == RegClass::FP ? i_rd_fp[s] : i_rd_int[s];
             val[s]    = bypass(st.src[s].pr, rf, i_wb);
+            val_fp[s] = bypass_fp(st.src[s].pr, i_rd_fp[s], i_wb);
             by_hit[s] = st_v && st.src[s].en && val[s] != rf;
         }
     }
@@ -137,11 +156,14 @@ pub module exec_port::<CFG: core_cfg> #(
     // ALU operands: rs1 or 0 (LUI), rs2 or the immediate.
     var opnd: logic<64> [2];
     var rs  : logic<64> [2];
+    var rsf : logic<64> [2];
     always_comb {
         opnd[0] = if st.src[0].en ? val[0] : 0;
         opnd[1] = if st.src[1].en ? val[1] : imm64;
         rs[0]   = val[0];
         rs[1]   = val[1];
+        rsf[0]  = val_fp[0];
+        rsf[1]  = val_fp[1];
     }
 
     function fu_v (
@@ -285,7 +307,7 @@ pub module exec_port::<CFG: core_cfg> #(
             i_valid: fu_v(st_v, st.fu, FuKind::FMA),
             i_op   : st.cold.uop as fpu_pkg::FpuOp ,
             i_tag  : st.tag                        ,
-            i_src  : val                           ,
+            i_src  : val_fp                        ,
             i_rm   : st.cold.rm                    ,
             i_frm                                  ,
             i_kill                                 ,
@@ -322,7 +344,7 @@ pub module exec_port::<CFG: core_cfg> #(
             i_valid   : fu_v(st_v, st.fu, FuKind::FDIV),
             i_op      : st.cold.uop as fpu_pkg::FpuOp  ,
             i_tag     : st.tag                         ,
-            i_src     : rs                             ,
+            i_src     : rsf                            ,
             i_rm      : st.cold.rm                     ,
             i_frm                                      ,
             i_kill                                     ,
@@ -378,9 +400,10 @@ pub module exec_port::<CFG: core_cfg> #(
     // grant at offset off pushes with delay off - WAKE_LEAD. Delay 0 leaves
     // in the same cycle; delay d sits d cycles in the line.
     struct WakeEnt {
-        valid: logic ,
-        pdst : PReg  ,
-        rob  : RobTag,
+        valid: logic   ,
+        pdst : PReg    ,
+        rob  : RobTag  ,
+        spec : SpecMask,
     }
 
     var push_s: WakeEnt;
@@ -391,10 +414,12 @@ pub module exec_port::<CFG: core_cfg> #(
         push_s.valid = i_grant.valid && !is_blocking(i_grant.fu) && i_grant.tag.has_rd;
         push_s.pdst  = i_grant.tag.pdst;
         push_s.rob   = i_grant.tag.rob;
+        push_s.spec  = g_spec;
         dly_s        = (lat(i_grant.fu) - 1) as WbOff;
         push_h.valid = i_hf_grant.valid && hf_tag.has_rd;
         push_h.pdst  = hf_tag.pdst;
         push_h.rob   = hf_tag.rob;
+        push_h.spec  = 0;
         dly_h        = i_hf_grant.off - WAKE_LEAD;
     }
 
@@ -407,6 +432,18 @@ pub module exec_port::<CFG: core_cfg> #(
         return if v ? e : 0 as WakeEnt;
     }
 
+    // A line entry pushed in S drops in A if its op does.
+    function settle (
+        e: input WakeEnt,
+        r: input SpecRes,
+    ) -> WakeEnt {
+        var o      : WakeEnt;
+        o       = e;
+        o.valid = e.valid && !spec_hit(e.spec, r);
+        o.spec  = e.spec & ~r.res;
+        return o;
+    }
+
     var wl_head: WakeEnt;
     if DEPTH == 0 :g_nowl {
         assign wl_head = 0 as WakeEnt;
@@ -415,7 +452,7 @@ pub module exec_port::<CFG: core_cfg> #(
         var wl_up: WakeEnt [DEPTH]; // wl_q one step closer to leaving
         always_comb {
             for i in 0..DEPTH - 1 {
-                wl_up[i] = wl_q[i + 1];
+                wl_up[i] = settle(wl_q[i + 1], i_spec);
             }
             wl_up[DEPTH - 1] = 0 as WakeEnt;
         }
@@ -432,7 +469,7 @@ pub module exec_port::<CFG: core_cfg> #(
                 }
             }
         }
-        assign wl_head = wl_q[0];
+        assign wl_head = settle(wl_q[0], i_spec);
     }
 
     var wake_now: WakeEnt;
@@ -444,6 +481,8 @@ pub module exec_port::<CFG: core_cfg> #(
     always_comb {
         o_wake.valid = wake_now.valid;
         o_wake.pdst  = wake_now.pdst;
+        o_wake.spec  = wake_now.spec & ~i_spec.res;
+        o_wake.late  = 1'b0;
     }
 
     // ---- Invariant checker ----
@@ -458,8 +497,8 @@ pub module exec_port::<CFG: core_cfg> #(
                 hist_q = '{default: 0 as WakeEnt};
             } else {
                 for i in 0..WAKE_LEAD - 1 {
-                    hist_q[i]       = hist_q[i + 1];
-                    hist_q[i].valid = hist_q[i + 1].valid && !killed(i_kill, hist_q[i + 1].rob);
+                    hist_q[i]       = settle(hist_q[i + 1], i_spec);
+                    hist_q[i].valid = hist_q[i].valid && !killed(i_kill, hist_q[i + 1].rob);
                 }
                 hist_q[WAKE_LEAD - 1]       = wake_now;
                 hist_q[WAKE_LEAD - 1].valid = wake_now.valid && !killed(i_kill, wake_now.rob);

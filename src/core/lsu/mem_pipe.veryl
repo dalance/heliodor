@@ -30,8 +30,12 @@
 ///
 /// - every pass leaves at R: at most one verdict and one packet per pass, so
 ///   a pass uses no WB slot but the one reserved when it entered m0
-/// - a store's completion packet (R + 1) follows its store-resolve scan
+/// - a store's completion packet (R) follows its store-resolve scan
 ///   (m2 + 1), so no younger load retires past an unseen violation
+/// - a load pass with rd wakes its consumers in m2, before its value is
+///   known, unless a hole fill holds the lane; V confirms the wake or R
+///   cancels it (core_types SpecRes). A pass completes only on a confirmed
+///   wake; a pass with its value but no wake re-issues
 /// - a load's value is the dcache line merged with forwarded bytes; a load
 ///   that cannot get every byte this pass parks and re-issues
 /// - a pass that missed the DTLB sends no request and no packet: a load
@@ -77,6 +81,7 @@
 ///   checked against PMP in it, so a locked PMP entry cannot lock the
 ///   debugger out
 pub module mem_pipe::<CFG: core_cfg> #(
+    param M      : u32                         = 0, // pipe index, for its slots
     param PMA_N  : u32                         = 1,
     param PMA_TBL: pma_pkg::PmaRegion [PMA_N] = '{
         default: pma_pkg::PmaRegion'{base: 0, mask: 0, attr: 0 as pma_pkg::PmaAttr}
@@ -85,9 +90,16 @@ pub module mem_pipe::<CFG: core_cfg> #(
     clk: input clock,
     rst: input reset,
 
-    /// Applied on the capture edge of every stage, to the
-    /// verdict and wake of the op at R and to the wake in V
+    /// Applied on the capture edge of every stage and to the
+    /// verdict of the op at R
     i_kill: input core_types::<CFG>::Kill,
+    /// This cycle's slot resolution; a new pass in m0 on a
+    /// cancelled slot is dropped (its IQ entry returns to WAIT)
+    i_spec: input core_types::<CFG>::SpecRes,
+    /// The cycle's phase, naming the slot of a wake sent now
+    i_ph  : input logic,
+    /// Registered, R: the wake sent in m2 had no value
+    o_cancel: output logic,
 
     /// Cycle S, combinational; at most one is valid
     /// (mem_port_arb holds the IQ for this pipe when it grants
@@ -191,16 +203,15 @@ pub module mem_pipe::<CFG: core_cfg> #(
     /// lq's registered lo dword of the crossing load in flight
     /// (at most one: crossing loads run only as the oldest)
     i_split_lo: input  logic<64>                   ,
-    /// R = m2 + RESP_LAT, combinational from the response;
-    /// the wake leads o_wb by one cycle (see core_types Wake)
+    /// R = m2 + RESP_LAT, combinational from the response
     o_verdict : output core_types::<CFG>::LqVerdict,
-    /// Merged likewise with i_np_wake (one cycle before its
-    /// packet, so a hole-fill wake never meets a pass's wake in
-    /// R; it takes the lane from a pass's wake in V)
+    /// m2, WAKE_LEAD cycles before the pass's packet; merged
+    /// with i_np_wake, which takes the lane
     o_wake    : output core_types::<CFG>::Wake     ,
-    /// Registered, R + 1 = m0 + LD_LAT, merged with the
-    /// non-pipe clients' hole-fill packets i_np_wb (the HEAD
-    /// pipe; the slots differ, so at most one is valid)
+    /// R = m0 + LD_LAT, combinational from the response,
+    /// merged with the non-pipe clients' registered hole-fill
+    /// packets i_np_wb (the HEAD pipe; the slots differ, so
+    /// at most one is valid)
     o_wb      : output core_types::<CFG>::WbPacket ,
 
     /// m2, the atomic handed to atomic_unit (HEAD pipe only)
@@ -233,6 +244,7 @@ pub module mem_pipe::<CFG: core_cfg> #(
 
     struct M0Op {
         tag  : ExTag           ,
+        spec : SpecMask        , // a new pass's unresolved slots
         op   : MemOp           ,
         lq   : LqTag           ,
         sq   : SqTag           ,
@@ -323,6 +335,8 @@ pub module mem_pipe::<CFG: core_cfg> #(
         vu     : logic          ,
         vid    : logic <MEMID_W>,
         pa     : pma_pkg::Pa    ,
+        sw     : logic          , // woke its consumers in m2
+        ok     : logic          , // V: the value is there (R only)
     }
 
     // ---- S -> m0 ----
@@ -341,6 +355,12 @@ pub module mem_pipe::<CFG: core_cfg> #(
         s_d.src1   = i_iss.src[0].pr;
         s_d.src2   = i_iss.src[1].pr;
         s_d.entry  = i_iss.entry;
+        s_d.spec   = 0;
+        if !i_re.valid && !i_vu_go {
+            for k in 0..SRC_N {
+                s_d.spec = s_d.spec | (if i_iss.src[k].en ? i_iss.src[k].spec : 0);
+            }
+        }
         s_d.new_   = !i_re.valid;
         s_d.va     = i_re.va;
         s_d.half   = i_re.valid && i_re.half;
@@ -363,8 +383,8 @@ pub module mem_pipe::<CFG: core_cfg> #(
         }
     }
 
-    var m0_v: logic;
-    var m0  : M0Op ;
+    var m0_v0: logic;
+    var m0   : M0Op ;
     inst u_m0: stage_reg::<CFG> #(
         T: M0Op,
     ) (
@@ -374,9 +394,10 @@ pub module mem_pipe::<CFG: core_cfg> #(
         i_data : s_d          ,
         i_tag  : s_d.tag.rob  ,
         i_kill                ,
-        o_valid: m0_v         ,
+        o_valid: m0_v0        ,
         o_data : m0           ,
     );
+    let m0_v: logic = m0_v0 && !(m0.new_ && spec_hit(m0.spec, i_spec));
 
     // ---- m0: operands, address, pass shape ----
 
@@ -680,6 +701,28 @@ pub module mem_pipe::<CFG: core_cfg> #(
         }
     }
 
+    var np_wake: Wake;
+    var np_wb  : WbPacket;
+    always_comb {
+        var hf: logic<HF_N>;
+        np_wake = 0 as Wake;
+        np_wb   = 0 as WbPacket;
+        for k in 0..HF_N {
+            np_wake = (np_wake | (if i_np_wake[k].valid ? i_np_wake[k] : 0 as Wake)) as Wake;
+            np_wb   = (np_wb | (if i_np_wb[k].valid ? i_np_wb[k] : 0 as WbPacket)) as WbPacket;
+            hf[k]   = i_np_hf[k];
+        }
+        o_hf_req = hf != '0;
+    }
+
+    // A load pass with rd wakes in m2 from its registered fields alone.
+    // Whether it has its value is known in V: a pass that sent a request is
+    // a plain load pass (no exception, atomic, non-cacheable load or crossing
+    // first pass), and the dcache's HIT in V is the response it registers
+    // for R.
+    let m2_sw: logic = m2_v && !m2.op.st && !m2.op.amo && !m2.vu && m2.tag.has_rd && !(m2.xline && !m2.half)
+        && !np_wake.valid;
+
     var post_in: PostOp;
     always_comb {
         post_in.tag     = m2.tag;
@@ -706,6 +749,8 @@ pub module mem_pipe::<CFG: core_cfg> #(
         post_in.vu      = m2.vu;
         post_in.vid     = m2.vid;
         post_in.pa      = m2.pa;
+        post_in.sw      = m2_sw;
+        post_in.ok      = 1'b0;
     }
 
     // An atomic without exception leaves for atomic_unit: its first pass
@@ -729,12 +774,20 @@ pub module mem_pipe::<CFG: core_cfg> #(
     var dl_d: PostOp [fu_pkg::RESP_LAT + 1];
     assign dl_v[0] = m2_v;
     assign dl_d[0] = post_in;
+
+    // V: the value is there.
+    let ev   : PostOp = dl_d[fu_pkg::RESP_LAT - 1];
+    let e_val: logic  = ev.req && !ev.fwd_w && (ev.fwd_cov == ev.pmask || i_vhit);
+    let e_ok : logic  = e_val && !(ev.xline && !ev.half);
     for k in 0..fu_pkg::RESP_LAT :g_dl {
         var dl_in: PostOp;
         always_comb {
             dl_in = dl_d[k];
             if k != 0 {
                 dl_in.xseen = dl_d[k].xseen || ev_hit(i_ptw_evt, dl_d[k].vpn);
+            }
+            if k == fu_pkg::RESP_LAT - 1 {
+                dl_in.ok = e_ok;
             }
         }
         inst u_dl: stage_reg::<CFG> #(
@@ -773,7 +826,9 @@ pub module mem_pipe::<CFG: core_cfg> #(
     let r_wait : logic = !r_exc && !r_head && !r_x && r.fwd_w;
     let r_value: logic = !r_exc && !r_amo && !r_head && !r_wait && (r_full || r_hit);
     let r_lo   : logic = r_value && r.xline && !r.half;
-    let r_done : logic = r_exc || (r_amo && !r.xmiss) || (r_value && !r_lo);
+    // A value without a confirmed wake: the pass re-issues (READY).
+    let r_nowk : logic = r_value && !r_lo && r.tag.has_rd && !(r.sw && r.ok);
+    let r_done : logic = r_exc || (r_amo && !r.xmiss) || (r_value && !r_lo && !r_nowk);
 
     let r_ldval: logic<64> = mem_fmt_load(if r.xline ? {r_win[63:0], i_split_lo} : r_win, r.bo, r.op);
 
@@ -797,7 +852,7 @@ pub module mem_pipe::<CFG: core_cfg> #(
         } else if r_wait {
             o_verdict.state = LqState::PARK;
             o_verdict.why   = ParkWhy::SQ;
-        } else if r_lo {
+        } else if r_lo || r_nowk {
             o_verdict.state = LqState::READY;
         } else if r_rsp && i_resp.kind == RespKind::MISS {
             o_verdict.state = LqState::PARK;
@@ -809,41 +864,22 @@ pub module mem_pipe::<CFG: core_cfg> #(
         }
     }
 
-    var np_wake: Wake;
-    var np_wb  : WbPacket;
     always_comb {
-        var hf: logic<HF_N>;
-        np_wake = 0 as Wake;
-        np_wb   = 0 as WbPacket;
-        for k in 0..HF_N {
-            np_wake = (np_wake | (if i_np_wake[k].valid ? i_np_wake[k] : 0 as Wake)) as Wake;
-            np_wb   = (np_wb | (if i_np_wb[k].valid ? i_np_wb[k] : 0 as WbPacket)) as WbPacket;
-            hf[k]   = i_np_hf[k];
-        }
-        o_hf_req = hf != '0;
+        o_wake.valid = m2_sw || np_wake.valid;
+        o_wake.pdst  = if np_wake.valid ? np_wake.pdst : m2.tag.pdst;
+        o_wake.spec  = if np_wake.valid ? 0 : (1 as SpecMask) << (2 * M + i_ph);
+        o_wake.late  = !np_wake.valid && m2.tag.pdst.cls == RegClass::FP;
     }
 
-    // A pass that sent a request is a plain load pass (no exception, atomic,
-    // non-cacheable load or crossing first pass), so whether it has its value
-    // is known in V: the dcache's HIT in V is the response it registers for
-    // R. Such a pass wakes in V, WAKE_LEAD cycles before its packet, unless
-    // the pass in R or a hole-fill holds the lane; then it wakes in R.
-    let own_wake: logic  = r_v && !r_st && !r_amo && r_done && !r_exc && r.tag.has_rd;
-    let ev      : PostOp = dl_d[fu_pkg::RESP_LAT - 1];
-    let e_v     : logic  = dl_v[fu_pkg::RESP_LAT - 1] && !killed(i_kill, ev.tag.rob);
-    let e_val   : logic  = ev.req && !ev.fwd_w && (ev.fwd_cov == ev.pmask || i_vhit);
-    var ew_q    : logic;
-    let r_need  : logic  = own_wake && !ew_q;
-    let e_ok    : logic  = e_v && e_val && !(ev.xline && !ev.half) && ev.tag.has_rd && !r_need && !np_wake.valid;
+    var cn_q : logic ;
     always_ff {
         if_reset {
-            ew_q = 1'b0;
+            cn_q = 1'b0;
         } else {
-            ew_q = e_ok;
+            cn_q = dl_v[fu_pkg::RESP_LAT - 1] && ev.sw && !e_ok;
         }
     }
-    assign o_wake.valid = e_ok || r_need || np_wake.valid;
-    assign o_wake.pdst  = if e_ok ? ev.tag.pdst : if r_need ? r.tag.pdst : np_wake.pdst;
+    assign o_cancel = cn_q;
 
     // A store completes on its last pass; the lo pass of a crossing store
     // leaves the hi pass to the sq. An atomic completes here only with an
@@ -888,22 +924,9 @@ pub module mem_pipe::<CFG: core_cfg> #(
         pkt_in.pair   = 1'b0;
     }
 
-    var pkt_v: logic   ;
-    var pkt  : WbPacket;
-    inst u_wb: stage_reg::<CFG> #(
-        T: WbPacket,
-    ) (
-        clk                          ,
-        rst                          ,
-        i_valid: dl_v[fu_pkg::RESP_LAT] && r_pkt,
-        i_data : pkt_in              ,
-        i_tag  : r.tag.rob           ,
-        i_kill                       ,
-        o_valid: pkt_v               ,
-        o_data : pkt                 ,
-    );
+    let pkt_v: logic = dl_v[fu_pkg::RESP_LAT] && r_pkt;
     always_comb {
-        o_wb       = if pkt_v ? pkt : np_wb;
+        o_wb       = if pkt_v ? pkt_in : np_wb;
         o_wb.valid = pkt_v || np_wb.valid;
     }
 
@@ -921,7 +944,7 @@ pub module mem_pipe::<CFG: core_cfg> #(
         o_perf.hit      = r_v && r_hit;
         o_perf.miss     = r_v && r_rsp && i_resp.kind == RespKind::MISS;
         o_perf.retry    = r_v && r_rsp && i_resp.kind == RespKind::RETRY;
-        o_perf.ewake    = e_ok;
+        o_perf.ewake    = m2_sw;
         o_perf.trig     = m1_v && m1_trig;
         o_perf.hlv      = m1_v && m1.op.hlv;
     }

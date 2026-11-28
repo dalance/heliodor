@@ -16,9 +16,10 @@
 ///   any entry count
 /// - an entry stays ISSUED from its grant until its FU accepts the op
 ///   (i_release), not freed at grant: release is the single definition of
-///   "the op no longer needs its entry", so a later cancel input can return
-///   an ISSUED entry to WAIT with its payload without changing select. It
-///   costs each issued op ISS_TO_ACC more cycles of occupancy
+///   "the op no longer needs its entry", so a cancelled speculative wake
+///   (core_types SpecRes) returns an ISSUED entry to WAIT with its payload
+///   without changing select. It costs each issued op ISS_TO_ACC more cycles
+///   of occupancy
 /// - the issue port is fixed at allocation: the candidate port of least
 ///   occupancy, counting the earlier lanes of the same group; ties go to
 ///   the lower port. Each lane's choice depends on the choices of the
@@ -38,8 +39,13 @@ pub module iq::<CFG: core_cfg> #(
     /// Number of FREE entries, from registered state
     o_free       : output logic                     <core_types::<CFG>::IQ_CNT_W>                ,
     /// Wake lanes, one per WB port; a matching source is
-    /// ready from the next cycle
+    /// ready from the next cycle, or the one after for a
+    /// late wake
     i_wake       : input  core_types::<CFG>::Wake                                 [core_types::<CFG>::WB_N],
+    /// This cycle's slot resolution: a source ready on a
+    /// cancelled slot is not ready, and an ISSUED entry with
+    /// one returns to WAIT (its accept stage drops the op)
+    i_spec       : input  core_types::<CFG>::SpecRes                                                       ,
     /// Oldest token (registered in commit)
     i_tok        : input  core_types::<CFG>::TagTok                                                        ,
     /// Per issue port, the WB slots a select may claim
@@ -100,6 +106,8 @@ pub module iq::<CFG: core_cfg> #(
     var sen_q    : logic <NSRC> [N]      ;
     var spr_q    : PReg         [N, NSRC];
     var srdy_q   : logic <NSRC> [N]      ;
+    var sspec_q  : SpecMask     [N, NSRC];
+    var spend_q  : logic <NSRC> [N]      ; // a late wake: ready from the next cycle
     var fence_q  : logic <N>             ;
     var barw_q   : BarSeq       [N]      ;
     // ---- Cold array ----
@@ -204,9 +212,44 @@ pub module iq::<CFG: core_cfg> #(
     ) -> logic {
         var h: logic<WB_N>;
         for w in 0..WB_N {
-            h[w] = wk[w].valid && wk[w].pdst == pr;
+            h[w] = wk[w].valid && !wk[w].late && wk[w].pdst == pr;
         }
         return |h;
+    }
+
+    function woken_late (
+        pr: input PReg       ,
+        wk: input Wake [WB_N],
+    ) -> logic {
+        var h: logic<WB_N>;
+        for w in 0..WB_N {
+            h[w] = wk[w].valid && wk[w].late && wk[w].pdst == pr;
+        }
+        return |h;
+    }
+
+    function woken_spec (
+        pr: input PReg       ,
+        wk: input Wake [WB_N],
+    ) -> SpecMask {
+        var m: SpecMask;
+        m = 0;
+        for w in 0..WB_N {
+            m = m | (if wk[w].valid && wk[w].pdst == pr ? wk[w].spec : 0);
+        }
+        return m;
+    }
+
+    // A ready source whose slot is cancelled this cycle.
+    var pz  : logic<NSRC> [N];
+    var pz_e: logic<N>       ;
+    always_comb {
+        for e in 0..N {
+            for s in 0..NSRC {
+                pz[e][s] = srdy_q[e][s] && spec_hit(sspec_q[e][s], i_spec);
+            }
+            pz_e[e] = pz[e] != 0;
+        }
     }
 
     // ---- Select ----
@@ -218,7 +261,7 @@ pub module iq::<CFG: core_cfg> #(
         for e in 0..N {
             var r: logic<NSRC>;
             for s in 0..NSRC {
-                r[s] = srdy_q[e][s] || !sen_q[e][s];
+                r[s] = (srdy_q[e][s] && !pz[e][s]) || !sen_q[e][s];
             }
             src_ok[e] = &r;
             age[e]    = tag_q[e].rob;
@@ -261,7 +304,8 @@ pub module iq::<CFG: core_cfg> #(
             o_grant[i].src   = 0;
             for s in 0..NSRC {
                 o_grant[i].src[s].en = sen_q[ent][s];
-                o_grant[i].src[s].pr = spr_q[ent][s];
+                o_grant[i].src[s].pr   = spr_q[ent][s];
+                o_grant[i].src[s].spec = sspec_q[ent][s] & ~i_spec.res;
             }
             o_grant[i].cold = cold_q[ent];
             o_resv[i].valid = o_grant[i].valid && !fu_pkg::is_blocking(fu_q[ent]);
@@ -313,6 +357,8 @@ pub module iq::<CFG: core_cfg> #(
                     st_q[e] = ST_FREE;
                 } else if released[e] {
                     st_q[e] = ST_FREE;
+                } else if st_q[e] == ST_ISSUED && pz_e[e] {
+                    st_q[e] = ST_WAIT;
                 } else if granted[e] {
                     st_q[e] = ST_ISSUED;
                 }
@@ -334,12 +380,24 @@ pub module iq::<CFG: core_cfg> #(
                 for s in 0..NSRC {
                     sen_q[e][s]  = new_e[e].src[s].en;
                     spr_q[e][s]  = new_e[e].src[s].pr;
-                    srdy_q[e][s] = new_e[e].rdy[s] || woken(new_e[e].src[s].pr, i_wake);
+                    srdy_q[e][s]  = new_e[e].rdy[s] || woken(new_e[e].src[s].pr, i_wake);
+                    spend_q[e][s] = woken_late(new_e[e].src[s].pr, i_wake);
+                    sspec_q[e][s] = new_e[e].src[s].spec | woken_spec(new_e[e].src[s].pr, i_wake);
                 }
             } else {
                 for s in 0..NSRC {
-                    if woken(spr_q[e][s], i_wake) {
-                        srdy_q[e][s] = 1'b1;
+                    spend_q[e][s] = woken_late(spr_q[e][s], i_wake);
+                    if woken(spr_q[e][s], i_wake) || woken_late(spr_q[e][s], i_wake) {
+                        srdy_q[e][s]  = !woken_late(spr_q[e][s], i_wake);
+                        sspec_q[e][s] = woken_spec(spr_q[e][s], i_wake);
+                    } else if spend_q[e][s] {
+                        srdy_q[e][s]  = 1'b1;
+                        sspec_q[e][s] = sspec_q[e][s] & ~i_spec.res;
+                    } else {
+                        if pz[e][s] {
+                            srdy_q[e][s] = 1'b0;
+                        }
+                        sspec_q[e][s] = sspec_q[e][s] & ~i_spec.res;
                     }
                 }
             }

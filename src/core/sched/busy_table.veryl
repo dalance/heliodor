@@ -11,6 +11,8 @@
 /// - a wake and a clear of one pdst never fall in one cycle: an allocated
 ///   pdst is free, so no live op wakes it. o_chk flags a violation; the
 ///   table then leaves the pdst clear
+/// - a speculative wake makes its pdst ready with the wake's slots; a
+///   cancel of one of them makes it not ready again (core_types SpecRes)
 ///
 /// # Rationale
 ///
@@ -31,10 +33,15 @@ pub module busy_table::<CFG: core_cfg> (
     i_clr      : input  core_types::<CFG>::PReg [CFG::RENAME_W]          ,
     /// The wake lanes; the pdst becomes ready at this edge
     i_wake     : input  core_types::<CFG>::Wake [core_types::<CFG>::WB_N],
-    /// Combinational read of the registered table
+    /// This cycle's slot resolution
+    i_spec     : input  core_types::<CFG>::SpecRes                       ,
+    /// Combinational read of the registered table, with this
+    /// cycle's resolution applied
     i_rd       : input  core_types::<CFG>::PReg [CFG::RENAME_W * 3]      ,
     /// See i_rd.
     o_rdy      : output logic                   [CFG::RENAME_W * 3]      ,
+    /// See i_rd: the unresolved slots of a ready pdst.
+    o_spec     : output core_types::<CFG>::SpecMask [CFG::RENAME_W * 3]  ,
     /// The WB ports; a packet with rd makes its pdst done at
     /// this edge (the PRF holds it from the next cycle)
     i_wb       : input  core_types::<CFG>::WbPacket [core_types::<CFG>::WB_N],
@@ -54,6 +61,8 @@ pub module busy_table::<CFG: core_cfg> (
 
     var rdy_int_q: logic<INT_N>;
     var rdy_fp_q : logic<FP_N> ;
+    var sp_int_q : SpecMask [INT_N];
+    var sp_fp_q  : SpecMask [FP_N] ;
     var dn_int_q : logic<INT_N>;
     var dn_fp_q  : logic<FP_N> ;
 
@@ -64,12 +73,19 @@ pub module busy_table::<CFG: core_cfg> (
     var clr_fp : logic<FP_N> ;
     var dn_int : logic<INT_N>;
     var dn_fp  : logic<FP_N> ;
+    var sm_int : SpecMask [INT_N];
+    var sm_fp  : SpecMask [FP_N] ;
+    var cn_int : logic<INT_N>;
+    var cn_fp  : logic<FP_N> ;
     always_comb {
         for e in 0..INT_N {
-            var s: logic<WB_N>         ;
-            var c: logic<CFG::RENAME_W>;
+            var s : logic<WB_N>         ;
+            var c : logic<CFG::RENAME_W>;
+            var sm: SpecMask            ;
+            sm = 0;
             for w in 0..WB_N {
                 s[w] = i_wake[w].valid && i_wake[w].pdst.cls == RegClass::INT && i_wake[w].pdst.idx == e;
+                sm   = sm | (if s[w] ? i_wake[w].spec : 0);
             }
             for l in 0..CFG::RENAME_W {
                 c[l] = i_clr_valid[l] && i_clr[l].cls == RegClass::INT && i_clr[l].idx == e;
@@ -81,12 +97,17 @@ pub module busy_table::<CFG: core_cfg> (
             set_int[e] = |s;
             clr_int[e] = |c;
             dn_int[e]  = |d;
+            sm_int[e]  = sm;
+            cn_int[e]  = spec_hit(sp_int_q[e], i_spec);
         }
         for e in 0..FP_N {
-            var s: logic<WB_N>         ;
-            var c: logic<CFG::RENAME_W>;
+            var s : logic<WB_N>         ;
+            var c : logic<CFG::RENAME_W>;
+            var sm: SpecMask            ;
+            sm = 0;
             for w in 0..WB_N {
                 s[w] = i_wake[w].valid && i_wake[w].pdst.cls == RegClass::FP && i_wake[w].pdst.idx == e;
+                sm   = sm | (if s[w] ? i_wake[w].spec : 0);
             }
             for l in 0..CFG::RENAME_W {
                 c[l] = i_clr_valid[l] && i_clr[l].cls == RegClass::FP && i_clr[l].idx == e;
@@ -98,6 +119,8 @@ pub module busy_table::<CFG: core_cfg> (
             set_fp[e] = |s;
             clr_fp[e] = |c;
             dn_fp[e]  = |d;
+            sm_fp[e]  = sm;
+            cn_fp[e]  = spec_hit(sp_fp_q[e], i_spec);
         }
     }
 
@@ -108,16 +131,32 @@ pub module busy_table::<CFG: core_cfg> (
             dn_int_q  = '1;
             dn_fp_q   = '1;
         } else {
-            rdy_int_q = (rdy_int_q | set_int) & ~clr_int;
-            rdy_fp_q  = (rdy_fp_q | set_fp) & ~clr_fp;
+            rdy_int_q = ((rdy_int_q & ~cn_int) | set_int) & ~clr_int;
+            rdy_fp_q  = ((rdy_fp_q & ~cn_fp) | set_fp) & ~clr_fp;
             dn_int_q  = (dn_int_q | dn_int) & ~clr_int;
             dn_fp_q   = (dn_fp_q | dn_fp) & ~clr_fp;
         }
     }
 
+    always_ff {
+        if_reset {
+            sp_int_q = '{default: 0};
+            sp_fp_q  = '{default: 0};
+        } else {
+            for e in 0..INT_N {
+                sp_int_q[e] = if set_int[e] ? sm_int[e] : if clr_int[e] ? 0 : sp_int_q[e] & ~i_spec.res;
+            }
+            for e in 0..FP_N {
+                sp_fp_q[e] = if set_fp[e] ? sm_fp[e] : if clr_fp[e] ? 0 : sp_fp_q[e] & ~i_spec.res;
+            }
+        }
+    }
+
     always_comb {
         for r in 0..RD_N {
-            o_rdy[r] = if i_rd[r].cls == RegClass::FP ? rdy_fp_q[i_rd[r].idx] : rdy_int_q[i_rd[r].idx];
+            let fp: logic = i_rd[r].cls == RegClass::FP;
+            o_rdy[r]  = if fp ? rdy_fp_q[i_rd[r].idx] && !cn_fp[i_rd[r].idx] : rdy_int_q[i_rd[r].idx] && !cn_int[i_rd[r].idx];
+            o_spec[r] = (if fp ? sp_fp_q[i_rd[r].idx] : sp_int_q[i_rd[r].idx]) & ~i_spec.res;
         }
         for r in 0..3 {
             o_done[r] = if i_done_rd[r].cls == RegClass::FP ? dn_fp_q[i_done_rd[r].idx] : dn_int_q[i_done_rd[r].idx];

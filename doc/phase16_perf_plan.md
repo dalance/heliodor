@@ -458,3 +458,34 @@ Vivado (`core_w2`、10 ns の制約、合成後)、終点のユニットごと�
 - 形は論理的に自然な深さと幅にする方針だが、1 行 = 1 エントリでフィールドをビットマスクで書く形は、Vivado がビット単位のマスクを推論できず (8 か 9 ビット単位のバイト書き込みだけ)、4096 行 × 92 ビットで URAM 92 個になった。そこで、別々に書くフィールドの組ごとに 1 つの `sram_1r1w` とした (ユーザ決定)。BTB は valid とタグ、末尾スロットの valid、末尾スロットの残り、スロットごとの 4 組。TAGE はテーブルとスロットごとに valid とタグ、カウンタ、useful。
 - 結果: G0 874 pass、cbench のサイクルは全ベンチで不変、BRAM 29.5 と URAM 1 で不変、LUT +24。
 - VALU の乗算段と合わせたゲート: G0 874 pass、N=1 lockstep (hash `60e504ab77211f61` で不変)、N=1 11,060,000、hvlinux 14,999,441、N=2 14,680,064、W4 N=2 13,631,488 で、どれも前と同じサイクル。
+
+## 16. 投機 wakeup (2026-11-28、branch `phase16/perf`)
+
+### 16.1 仕組み
+
+- load は m2 (VIPT で m1 と m2 を畳んだ段) で、hit が確定する前に consumer を wake する。V で hit とデータの可否 (`e_ok`) を決め、外れたら R で cancel を出す。
+- 投機の出所はビットマスク `SpecMask` で表す。ビットは mem pipe ごとに 2 本 (`2*M + ph`、`ph` はコアのサイクル偶奇)。cancel は `SpecRes {res, cancel}` で全体に配り、`res` は今のサイクルで結果が決まるビット、`cancel` はそのうち外れたもの。
+- マスクは ready ビットと一緒に運ぶ。busy_table、dispatch、IQ のソース、IQ の grant、実行ポートの select 時の wake、mem pipe の m0 がマスクを持ち、`res` で決まったビットは各段で落とす。
+- cancel を受けたら、IQ と busy_table は ready ビットを落とし、ISSUED のエントリは WAIT に戻る。実行ポートと mem pipe の m0 は該当する op を捨てる (解放しない)。
+- hole fill の wake (np) は投機 wake より優先する。値はあるが確定した wake を出していない op (`r_nowk`) は READY に戻して再発行する。
+- WB のパケットは R で組合せで出す (`LD_LAT` を 2+`RESP_LAT` から 1+`RESP_LAT` に)。
+
+### 16.2 FP の load
+
+- FP の load は `late` wake とし、consumer は 1 サイクル後に PRF から読む。FP のソースは mem pipe の WB から bypass しない。
+- 理由: mem pipe の WB から FMA の第 1 段への経路が 11.04 ns になったため。動的なクラス判定ではマルチプレクサが残るので、FMA と FDIV には mem pipe を含まない `bypass_fp` を使う。
+
+### 16.3 結果
+
+CoreMark の定常 IPC (10 回と 1 回の差)。
+
+| | VIPT 後 (f14) | 投機 wakeup | m0 畳み込み oracle (§12) |
+|---|---|---|---|
+| W2 | 1.516 | 1.582 | 1.583 |
+| W4 | 1.999 | 2.145 | 2.152 |
+
+- サイクル: CoreMark -O3+B は W2 −4.9 %、W4 −7.4 %。Dhrystone は W2 −0.6 %、W4 −6.6 %。spmv −0.7 %。fpmm は f14 とほぼ同じ (FP の load は late wake のため)。命令数はすべて一致。
+- Vivado (`core_w2`): LUT 294.8k → 297.4k (+0.9 %)、FF 99.5k → 100.0k、BRAM 29.5 で不変。
+- 終点ごとの最悪は IQ の 10.05 ns (flush の kill → RS → IQ の select → grant → select 時の wake → srdy) で、wakeup と select のループに投機マスクの判定が加わった分。一般的な構成どおりの経路なので対象外とした。実行ポートは 10.14 → 9.72 ns、それ以外は 9.87 ns 以下。
+- G0 874 pass。
+- ゲート (サイクル、前 → 後): N=1 lockstep 11,065,191 → 10,787,976 (hash `60e504ab77211f61` で不変)、N=1 11,060,000 → 10,790,000、hvlinux 14,999,441 → 14,812,929、N=2 14,900,664 → 14,358,303、W4 N=2 13,873,539 → 13,193,709、litmus N=4 4,410,400、N=4 19,545,803。すべて pass。

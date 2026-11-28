@@ -223,17 +223,47 @@ pub package core_types::<CFG: core_cfg> {
         pair  : logic              ,
     }
 
+    // Speculative wakes. A memory pipe wakes a load's consumers in m2, before
+    // the dcache knows whether the load hits, and resolves the wake two cycles
+    // later in R. Slot 2 * m + ph names the wake of pipe m sent in a cycle of
+    // phase ph; it resolves in the next cycle of the same phase, so two slots
+    // per pipe cover the loads in flight. A ready bit carries the slots it
+    // depends on: the load's own, and those of an op selected on such a bit,
+    // whose select-time wake passes them on. Every slot resolves before an op
+    // selected on it is accepted, so the dependence reaches one op deep.
+    const SPEC_N: u32 = 2 * CFG::MEM_W;
+
+    type SpecMask = logic<SPEC_N>;
+
+    // Registered in the resolving cycle: res has the slots that resolve this
+    // cycle, cancel those of them whose load had no value. A ready bit on a
+    // cancelled slot is cleared, and an op accepted on one is dropped and
+    // returns to its IQ entry.
+    struct SpecRes {
+        res   : SpecMask,
+        cancel: SpecMask,
+    }
+
+    function spec_hit (
+        m: input SpecMask,
+        r: input SpecRes ,
+    ) -> logic {
+        return (m & r.cancel) != 0;
+    }
+
     // Scheduling wakeup: a consumer of pdst is selectable from the cycle
-    // after the wake. An exec port wakes WAKE_LEAD cycles before its WB, so
-    // that consumer is accepted in the WB cycle and reads the bypass. A
-    // memory pipe writes back at R + 1 (R = m2 + RESP_LAT, see mem_pipe). It
-    // wakes in V = R - 1 when the dcache's HIT in V (or a full forward)
-    // settles the value, WAKE_LEAD cycles before the WB, and otherwise in R,
-    // one cycle less than WAKE_LEAD: that consumer is accepted at R + 2 and
-    // reads the PRF (PRF_WR = 1).
+    // after the wake. A port wakes WAKE_LEAD cycles before its WB, so that
+    // consumer is accepted in the WB cycle and reads the bypass. A memory
+    // pipe's wake is speculative (spec, see SpecRes); a hole fill on its
+    // port wakes one cycle before its WB, and its consumer reads the PRF
+    // (PRF_WR = 1). An FP load's wake is late: its consumer is selectable a
+    // cycle later and reads the PRF, so no memory pipe value reaches an FP
+    // operand through the bypass.
     struct Wake {
-        valid: logic,
-        pdst : PReg ,
+        valid: logic   ,
+        pdst : PReg    ,
+        spec : SpecMask,
+        late : logic   ,
     }
 
     // fu_sys -> commit: what a SYS op does at retire.
@@ -268,8 +298,9 @@ pub package core_types::<CFG: core_cfg> {
     const SRC_N   : u32 = 3; // source slots of the widest op (FMA)
 
     struct IqSrc {
-        en: logic, // the op reads this source
-        pr: PReg ,
+        en  : logic   , // the op reads this source
+        pr  : PReg    ,
+        spec: SpecMask, // the unresolved slots its ready bit depends on
     }
 
     // Read only for the selected entry.
@@ -469,7 +500,8 @@ pub package core_types::<CFG: core_cfg> {
     }
 
     // Register read with bypass from the WB buses: the value of WB port w if
-    // it writes pr this cycle (at most one does), else the PRF value.
+    // it writes pr this cycle (at most one does), else the PRF value. An FP
+    // source does not bypass from a memory pipe (see Wake late).
     function bypass (
         pr: input PReg               ,
         rf: input logic   <64>       ,
@@ -478,10 +510,28 @@ pub package core_types::<CFG: core_cfg> {
         var hit: logic<WB_N>       ;
         var d  : logic<64>   [WB_N];
         for w in 0..WB_N {
-            hit[w] = wb_writes(w, pr.cls == RegClass::FP) && wb[w].valid && wb[w].tag.has_rd && wb[w].tag.pdst == pr;
+            let fp    : logic = pr.cls == RegClass::FP;
+            let by_ok : logic = wb_writes(w, fp) && !(fp && w >= CFG::ISSUE_W);
+            hit[w] = by_ok && wb[w].valid && wb[w].tag.has_rd && wb[w].tag.pdst == pr;
         }
         for w in 0..WB_N {
             d[w] = wb[w].data;
+        }
+        return if hit == 0 ? rf : tree_onehot_mux::<WB_N, 64>(hit, d);
+    }
+
+    // bypass for a source the FU reads only as FP, with no memory pipe in its
+    // mux at all.
+    function bypass_fp (
+        pr: input PReg               ,
+        rf: input logic   <64>       ,
+        wb: input WbPacket     [WB_N],
+    ) -> logic<64> {
+        var hit: logic<WB_N>       ;
+        var d  : logic<64>   [WB_N];
+        for w in 0..WB_N {
+            hit[w] = wb_writes(w, 1'b1) && w <: CFG::ISSUE_W && wb[w].valid && wb[w].tag.has_rd && wb[w].tag.pdst == pr;
+            d[w]   = wb[w].data;
         }
         return if hit == 0 ? rf : tree_onehot_mux::<WB_N, 64>(hit, d);
     }
@@ -1614,7 +1664,7 @@ pub package core_types::<CFG: core_cfg> {
         hit      : logic,
         miss     : logic,
         retry    : logic,
-        ewake    : logic, // a load pass woke its consumers in V
+        ewake    : logic, // a load pass woke its consumers in m2
         trig     : logic, // a pass matched a trigger
         hlv      : logic, // an HLV, HLVX or HSV pass in m1
     }
