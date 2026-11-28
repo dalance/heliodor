@@ -489,3 +489,11 @@ CoreMark の定常 IPC (10 回と 1 回の差)。
 - 終点ごとの最悪は IQ の 10.05 ns (flush の kill → RS → IQ の select → grant → select 時の wake → srdy) で、wakeup と select のループに投機マスクの判定が加わった分。一般的な構成どおりの経路なので対象外とした。実行ポートは 10.14 → 9.72 ns、それ以外は 9.87 ns 以下。
 - G0 874 pass。
 - ゲート (サイクル、前 → 後): N=1 lockstep 11,065,191 → 10,787,976 (hash `60e504ab77211f61` で不変)、N=1 11,060,000 → 10,790,000、hvlinux 14,999,441 → 14,812,929、N=2 14,900,664 → 14,358,303、W4 N=2 13,873,539 → 13,193,709、litmus N=4 4,410,400、N=4 19,545,803。すべて pass。
+
+## 17. SRAM モジュールの統一 (2026-11-29)
+
+- 書き込みマスク付きの `sram_1r1w_wm` (DEPTH、WIDTH、マスク単位 UNIT、ほかは `sram_1r1w` と同じ) を追加し、SRAM にする配列はすべて `sram_1r1w` か `sram_1r1w_wm` を通るようにした。テクノロジーの流れではこの 2 つだけをマクロのラッパーに差し替える。
+- L2 のタグは `sram_1r1w`、L2 のデータ (UNIT 8)、icache のデータ (UNIT 64)、dcache のデータ (UNIT 8) は `sram_1r1w_wm`。L2 のタグと dcache のデータの同じ行の読み書きの転送は、SRAM の外 (`l2_tag_bank`、`dcache_bank`) に残した。
+- dcache のデータは、転送のマルチプレクサが配列の読みとレジスタの間にあったため、これまで Vivado では LUTRAM になっていた。転送を外に出したので SDP の BRAM になった (`core_w2` で BRAM 29.5 → 61.5、LUT 297.4k → 292.4k、FF +266、タイミングは不変)。64 行と浅いので FPGA では BRAM を余らせるが、SRAM としての形はこれが正しい。
+- `soc_w2_l2` では上の配列と BTB、TAGE がすべて SDP として推論された (LUT 303.0k、FF 108.0k、BRAM 95.5、URAM 1、DSP 124)。book の soc-integration を更新した。
+- G0 全 pass、cbench と全ゲート (N=1 lockstep、N=1、hvlinux、N=2、W4 N=2、litmus N=4、N=4) のサイクルは §16 と完全に一致した。

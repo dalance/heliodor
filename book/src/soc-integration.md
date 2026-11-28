@@ -382,10 +382,14 @@ Three things matter for any synthesis build:
   line address, tag and AXI address in the design. Change that one constant to
   use a different width; the PMA table values and the platform have to agree with
   it.
-- **Memories.** The caches, the L2 and the branch target buffer are written as
-  one-read, one-write arrays with registered-address reads, so that synthesis maps
-  them to block RAM or URAM, and the D-cache tags and a few small arrays to
-  distributed RAM. Payload arrays have no reset.
+- **Memories.** The cache and L2 data arrays, the L2 tags and the branch
+  predictor tables are SRAMs, and each is an instance of `sram_1r1w` or
+  `sram_1r1w_wm`: one read port with a registered read, one write port (with a
+  write mask in `sram_1r1w_wm`), read-old when a row is read and written in the
+  same cycle, and no reset. Synthesis maps them to block RAM or URAM. For a
+  technology with SRAM macros, replace these two modules with macro wrappers of
+  the same names and ports. The L1 tags and a few small arrays map to
+  distributed RAM.
 
 ```bash
 veryl build
@@ -404,7 +408,7 @@ synth/vivado/run.sh soc_w2_l2 8     # the N=1 W2 SoC with the L2; the second arg
 It needs Vivado and its license: set `VIVADO_BIN` and `SYN_PART` (default
 `xcku15p-ffve1517-2-e`) if yours differ from the defaults in the script. It reads `heliodor.f`, so run
 `veryl build` first, and it writes its reports to `synth/vivado/out/<target>/`.
-With Vivado 2021.2 on that part, the N=1 W2 SoC with the L2 comes to about 314,000
-LUTs, 103,000 flip-flops, 60 block RAM tiles, one URAM and 348 DSP blocks, and
-`synth_design` takes about 35 minutes. A 4-wide core alone is about 605,000 LUTs.
+With Vivado 2021.2 on that part, the N=1 W2 SoC with the L2 comes to about 303,000
+LUTs, 108,000 flip-flops, 96 block RAM tiles, one URAM and 124 DSP blocks, and
+`synth_design` takes about 15 minutes. A 4-wide core alone is about 605,000 LUTs.
 These figures change as the design changes; use them as an order of magnitude.
