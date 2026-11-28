@@ -8,6 +8,7 @@
 #   ./fetch.sh debug        # build spike + openocd + gdb from source (MD debug flow)
 #   ./fetch.sh spike        # build one of spike | openocd | gdb
 #   ./fetch.sh glt          # clone litmus-tests-riscv + build herd7 (GLT)
+#   ./fetch.sh qemu         # build QEMU user mode with plugins (SPEC SimPoint flow)
 #   ./fetch.sh elf linux    # fetch several
 #
 # Resolves the release asset via the GitHub API (so the exact dated asset name
@@ -129,6 +130,33 @@ build_gdb() {
     && make -j"$JOBS" all-gdb && make install-gdb )
 }
 
+# Download a pinned URL to a file and check its sha256 (printed when unpinned).
+fetch_pinned() {
+  local tag="$1" url="$2" sha="$3" out="$4"
+  curl -fSL --retry 3 -o "$out" "$url"
+  local got; got="$(sha256sum "$out" | awk '{print $1}')"
+  if [[ -n "$sha" ]]; then
+    [[ "$got" == "$sha" ]] || { echo "[$tag] ERROR sha256 mismatch: got $got want $sha" >&2; return 1; }
+  else
+    echo "[$tag] sha256 (pin this in versions.env): $got"
+  fi
+}
+
+build_qemu() {
+  local src="$here/src/qemu" dest="$here/qemu" tmp; tmp="$(mktemp -d)"
+  fetch_pinned qemu "$QEMU_URL" "$QEMU_SHA256" "$tmp/qemu.tar.xz" || return 1
+  fetch_pinned ninja "$NINJA_URL" "$NINJA_SHA256" "$tmp/ninja.zip" || return 1
+  rm -rf "$src"; mkdir -p "$src/build" "$src/ninja"
+  tar -xf "$tmp/qemu.tar.xz" -C "$src" --strip-components=1
+  ( cd "$src/ninja" && unzip -q "$tmp/ninja.zip" )
+  rm -rf "$tmp"
+  ( export PATH="$src/ninja:$PATH" && cd "$src/build" \
+    && ../configure --prefix="$dest" --target-list=riscv64-linux-user --enable-plugins \
+         --disable-docs --disable-werror \
+    && make -j"$JOBS" && make install \
+    && mkdir -p "$dest/plugins" && cp contrib/plugins/*.so "$dest/plugins/" )
+}
+
 build_herd() {
   local dest="$here/herd" src="$here/src/herdtools7"
   mkdir -p "$dest/bin"
@@ -202,7 +230,7 @@ targets=("$@")
 rc=0
 for t in "${targets[@]}"; do
   case "$t" in
-    spike|openocd|gdb|herd|i18n) build_one "$t" || { echo "[$t] FAILED" >&2; rc=1; } ;;
+    spike|openocd|gdb|herd|i18n|qemu) build_one "$t" || { echo "[$t] FAILED" >&2; rc=1; } ;;
     litmus) fetch_litmus || { echo "[$t] FAILED" >&2; rc=1; } ;;
     *) fetch_one "$t" || { echo "[$t] FAILED" >&2; rc=1; } ;;
   esac
