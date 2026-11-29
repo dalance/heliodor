@@ -4,6 +4,10 @@
  * page table, answer its ecalls from the syscall records, stop it after the
  * window's instruction count with an icount trigger and compare the
  * registers with the end registers. Exits through tohost: 0 when they match.
+ *
+ * Built with NO_TRIG (heliodor, whose icount trigger narrows retirement) it
+ * arms no trigger and prints nothing: the harness counts the user-mode
+ * instructions and ends the run, and tohost is written only on a failure.
  */
 #include <stdint.h>
 
@@ -42,6 +46,9 @@ static u64 left, nsys, ncopy;
 
 static void putch(char c)
 {
+#ifdef NO_TRIG
+    return;
+#endif
     while (tohost) {
     }
     tohost = 1ULL << 56 | 1ULL << 48 | (uint8_t)c;
@@ -86,6 +93,9 @@ static void __attribute__((noreturn)) fail(const char *what, u64 a, u64 b)
 /* Counts user-mode instructions only, so the traps do not disturb it. */
 static void arm(void)
 {
+#ifdef NO_TRIG
+    return;
+#endif
     u64 n = left < ICOUNT_MAX ? left : ICOUNT_MAX;
     left -= n;
     CSRW(tselect, 0);

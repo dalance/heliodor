@@ -1,0 +1,298 @@
+// spec_soc_harness: one hart on heliodor_soc_smp running a SPEC checkpoint
+// (test/spec/ckpt: the replay loader in M-mode, the process in U-mode) out of
+// a DRAM of MEM_DW dwords at 0x8000_0000 behind the SoC's AXI4 port, whose
+// bytes are the dram component's (comp/dram) that the test module connects
+// to o_mreq and i_mrdata, loaded from the loader's ELF.
+//
+// The user-mode records (priv U, V = 0, the ecall trap records included)
+// are counted: the measured interval is the LEN of them that follow the
+// first WARMUP. The harness prints the cycles and records of the interval,
+// and the core's and the memory system's perf counters over it, then is
+// done; o_fail holds from then on, as the process runs on into pages the
+// checkpoint does not have. A tohost write (the loader's failure) or a
+// checker flag before then fails the run.
+module spec_soc_harness #(
+    param MEM_DW   : u32              = 268435456           , // dwords, a power of 2
+    param TOHOST_PA: bit<64>          = 64'h8000_1000       ,
+    param WARMUP   : bit<64>          = 64'd0               ,
+    param LEN      : bit<64>          = 64'd0               ,
+    param CORE     : soc_pkg::CoreSel = soc_pkg::CoreSel::W2,
+) (
+    clk     : input  clock    ,
+    rst     : input  reset    ,
+    o_done  : output logic    ,
+    o_fail  : output logic    ,
+    o_cycles: output logic<64>,
+    o_mreq  : output axi4_tb_pkg::MemReq,
+    i_mrdata: input  logic<64>,
+) {
+    import pma_pkg::*;
+
+    const RL     : u32                    = soc_pkg::RET_LANES;
+    const PMA_N  : u32                    = 6;
+    const DRAM_SZ: Pa                     = (MEM_DW as Pa) << 3;
+    const PMA    : PmaRegion       [PMA_N] = '{
+        PmaRegion'{base: tb_platform_pkg::DM_BASE, mask: ~('hfff as Pa), attr: tb_platform_pkg::DM_CODE_ATTR},
+        PmaRegion'{base: tb_platform_pkg::DM_BASE + 'h1000, mask: ~('hfff as Pa), attr: tb_platform_pkg::DM_DATA_ATTR},
+        PmaRegion'{base: 'h0200_0000, mask: ~('hffff as Pa), attr: tb_platform_pkg::IO_ATTR},
+        PmaRegion'{base: 'h0c00_0000, mask: ~('h3f_ffff as Pa), attr: tb_platform_pkg::IO_ATTR},
+        PmaRegion'{base: 'h1000_0000, mask: ~('hfff as Pa), attr: tb_platform_pkg::IO_ATTR},
+        PmaRegion'{base: 'h8000_0000, mask: ~(DRAM_SZ - 1), attr: tb_platform_pkg::DRAM_ATTR}
+    };
+
+    var axi_arvalid: logic                     ;
+    var axi_arready: logic                     ;
+    var axi_arid   : logic                <2>  ;
+    var axi_araddr : Pa                        ;
+    var axi_arlen  : logic                <8>  ;
+    var axi_arsize : logic                <3>  ;
+    var axi_arburst: logic                <2>  ;
+    var axi_rvalid : logic                     ;
+    var axi_rready : logic                     ;
+    var axi_rid    : logic                <2>  ;
+    var axi_rdata  : logic                <64> ;
+    var axi_rresp  : logic                <2>  ;
+    var axi_rlast  : logic                     ;
+    var axi_awvalid: logic                     ;
+    var axi_awready: logic                     ;
+    var axi_awid   : logic                <2>  ;
+    var axi_awaddr : Pa                        ;
+    var axi_awlen  : logic                <8>  ;
+    var axi_awsize : logic                <3>  ;
+    var axi_awburst: logic                <2>  ;
+    var axi_wvalid : logic                     ;
+    var axi_wready : logic                     ;
+    var axi_wdata  : logic                <64> ;
+    var axi_wstrb  : logic                <8>  ;
+    var axi_wlast  : logic                     ;
+    var axi_bvalid : logic                     ;
+    var axi_bready : logic                     ;
+    var axi_bid    : logic                <2>  ;
+    var axi_bresp  : logic                <2>  ;
+    var axi_chk    : logic                <axi4_tb_pkg::CHK_N>;
+    var axi_err    : logic                <3>  ;
+    var retire     : retire_pkg::RetireRec [RL];
+    var retire_dm  : logic                 [1] ;
+    var irq_evt    : retire_pkg::IrqEvent  [1] ;
+    var core_chk   : logic<soc_pkg::CHK_W> [1] ;
+    var core_perf  : logic<soc_pkg::PERF_W>[1] ;
+    var mc_perf    : soc_pkg::McPerf           ;
+    var uart_tx_v  : logic                     ;
+    var uart_tx_d  : logic                <8>  ;
+    var io_obs     : soc_pkg::IoObs        [2] ;
+    var dm_obs     : soc_pkg::DmObs            ;
+
+    inst dut: heliodor_soc_smp #(
+        N_HARTS    : 1                       ,
+        RESET_PC   : 64'h8000_0000           ,
+        CORE       : CORE                    ,
+        PMA_N      : PMA_N                   ,
+        PMA_REGIONS: PMA                     ,
+        DM_BASE    : tb_platform_pkg::DM_BASE,
+    ) (
+        clk                            ,
+        rst                            ,
+        o_axi_arvalid  : axi_arvalid   ,
+        i_axi_arready  : axi_arready   ,
+        o_axi_arid     : axi_arid      ,
+        o_axi_araddr   : axi_araddr    ,
+        o_axi_arlen    : axi_arlen     ,
+        o_axi_arsize   : axi_arsize    ,
+        o_axi_arburst  : axi_arburst   ,
+        i_axi_rvalid   : axi_rvalid    ,
+        o_axi_rready   : axi_rready    ,
+        i_axi_rid      : axi_rid       ,
+        i_axi_rdata    : axi_rdata     ,
+        i_axi_rresp    : axi_rresp     ,
+        i_axi_rlast    : axi_rlast     ,
+        o_axi_awvalid  : axi_awvalid   ,
+        i_axi_awready  : axi_awready   ,
+        o_axi_awid     : axi_awid      ,
+        o_axi_awaddr   : axi_awaddr    ,
+        o_axi_awlen    : axi_awlen     ,
+        o_axi_awsize   : axi_awsize    ,
+        o_axi_awburst  : axi_awburst   ,
+        o_axi_wvalid   : axi_wvalid    ,
+        i_axi_wready   : axi_wready    ,
+        o_axi_wdata    : axi_wdata     ,
+        o_axi_wstrb    : axi_wstrb     ,
+        o_axi_wlast    : axi_wlast     ,
+        i_axi_bvalid   : axi_bvalid    ,
+        o_axi_bready   : axi_bready    ,
+        i_axi_bid      : axi_bid       ,
+        i_axi_bresp    : axi_bresp     ,
+        o_axi_err      : axi_err       ,
+        o_uart_tx_valid: uart_tx_v     ,
+        o_uart_tx_data : uart_tx_d     ,
+        o_retire       : retire        ,
+        o_retire_dm    : retire_dm     ,
+        o_irq_evt      : irq_evt       ,
+        o_core_chk     : core_chk      ,
+        o_core_perf    : core_perf     ,
+        o_mc_perf      : mc_perf       ,
+        i_ext_irq_src  : 32'd0         ,
+        o_io_obs       : io_obs        ,
+        i_dm_rst       : rst           ,
+        i_dm_psel      : 1'b0          ,
+        i_dm_penable   : 1'b0          ,
+        i_dm_pwrite    : 1'b0          ,
+        i_dm_paddr     : 9'd0          ,
+        i_dm_pwdata    : 32'd0         ,
+        i_dm_pstrb     : 4'd0          ,
+        i_dm_pprot     : 3'd0          ,
+        o_dm_pready    : _             ,
+        o_dm_prdata    : _             ,
+        o_dm_pslverr   : _             ,
+        o_dm_obs       : dm_obs        ,
+    );
+
+    inst u_mem: axi4_mem #(
+        ID_W    : 2     ,
+        MEM_DW  : MEM_DW,
+        MEM_COMP: 1'b1  ,
+        MAX_RD  : 3     ,
+        MAX_WR  : 2     ,
+    ) (
+        clk                    ,
+        rst                    ,
+        i_arvalid: axi_arvalid ,
+        o_arready: axi_arready ,
+        i_arid   : axi_arid    ,
+        i_araddr : axi_araddr  ,
+        i_arlen  : axi_arlen   ,
+        i_arsize : axi_arsize  ,
+        i_arburst: axi_arburst ,
+        o_rvalid : axi_rvalid  ,
+        i_rready : axi_rready  ,
+        o_rid    : axi_rid     ,
+        o_rdata  : axi_rdata   ,
+        o_rresp  : axi_rresp   ,
+        o_rlast  : axi_rlast   ,
+        i_awvalid: axi_awvalid ,
+        o_awready: axi_awready ,
+        i_awid   : axi_awid    ,
+        i_awaddr : axi_awaddr  ,
+        i_awlen  : axi_awlen   ,
+        i_awsize : axi_awsize  ,
+        i_awburst: axi_awburst ,
+        i_wvalid : axi_wvalid  ,
+        o_wready : axi_wready  ,
+        i_wdata  : axi_wdata   ,
+        i_wstrb  : axi_wstrb   ,
+        i_wlast  : axi_wlast   ,
+        o_bvalid : axi_bvalid  ,
+        i_bready : axi_bready  ,
+        o_bid    : axi_bid     ,
+        o_bresp  : axi_bresp   ,
+        o_chk    : axi_chk     ,
+        o_mreq   : o_mreq      ,
+        i_mrdata : i_mrdata    ,
+    );
+    let axi_bad: logic = (axi_chk != '0) || (axi_err != 3'b000);
+
+    var mon_fail  : logic    ;
+    var mon_done  : logic    ;
+    var mon_tohost: logic<32>;
+    var mon_chk   : logic<1 + soc_pkg::CHK_W + retire_pkg::CHK_RET_W>;
+    inst u_mon: retire_mon #(
+        LANES    : RL                 ,
+        TOHOST_PA: TOHOST_PA          ,
+        CHK_W    : 1 + soc_pkg::CHK_W ,
+    ) (
+        clk                          ,
+        rst                          ,
+        i_retire       : retire      ,
+        i_retire_dm    : retire_dm[0],
+        i_irq_evt      : irq_evt[0]  ,
+        i_chk          : {axi_bad, core_chk[0]},
+        i_hash_mismatch: 1'b0        ,
+        i_restart      : 1'b0        ,
+        o_stop         : _           ,
+        o_x3           : _           ,
+        o_tohost       : mon_tohost  ,
+        o_pass         : _           ,
+        o_fail         : mon_fail    ,
+        o_done         : mon_done    ,
+        o_cycles       : _           ,
+        o_instret      : _           ,
+        o_last_pc      : _           ,
+        o_ret_cnt      : _           ,
+        o_trap_cnt     : _           ,
+        o_chk          : mon_chk     ,
+    );
+
+    var urec: logic<4>;
+    always_comb {
+        urec = 4'd0;
+        for l in 0..RL {
+            urec += {3'b0, retire[l].valid && retire[l].priv == 2'd0 && !retire[l].virt && !retire_dm[0]};
+        }
+    }
+
+    var cyc   : logic<64>;
+    var ucnt  : logic<64>;
+    var c0    : logic<64>;
+    var u0    : logic<64>;
+    var in_win: logic    ;
+    var done  : logic    ;
+    var fail_q: logic    ; // mon_fail when done: the process runs on past its pages
+    let ucnt_n: logic<64> = ucnt + (urec as 64);
+    always_ff {
+        if_reset {
+            cyc    = 64'd0;
+            ucnt   = 64'd0;
+            c0     = 64'd0;
+            u0     = 64'd0;
+            in_win = 1'b0;
+            done   = 1'b0;
+            fail_q = 1'b0;
+        } else if !done {
+            cyc  += 64'd1;
+            ucnt = ucnt_n;
+            if !in_win && ucnt_n >= WARMUP {
+                in_win = 1'b1;
+                c0     = cyc;
+                u0     = ucnt_n;
+            }
+            if ucnt_n >= WARMUP + LEN || mon_done {
+                done   = 1'b1;
+                fail_q = mon_fail;
+                $display("spec: cycles=%d urecs=%d warmup_cycles=%d total_urecs=%d tohost=%h chk=%h", cyc - c0, ucnt_n - u0, c0, ucnt_n, mon_tohost, mon_chk);
+            }
+        }
+    }
+
+    inst u_mpa: mc_perf_acc (
+        clk                     ,
+        rst                     ,
+        i_perf: mc_perf         ,
+        i_en  : in_win && !done ,
+        i_dump: done            ,
+    );
+
+    if CORE == soc_pkg::CoreSel::W4 :g_pa4 {
+        inst u_pa: perf_acc::<cfg_w4> #(
+            CORE_ID: 4,
+        ) (
+            clk                          ,
+            rst                          ,
+            i_perf: core_perf[0]         ,
+            i_en  : in_win && !done      ,
+            i_dump: done                 ,
+        );
+    } else {
+        inst u_pa: perf_acc::<cfg_w2> #(
+            CORE_ID: 2,
+        ) (
+            clk                          ,
+            rst                          ,
+            i_perf: core_perf[0]         ,
+            i_en  : in_win && !done      ,
+            i_dump: done                 ,
+        );
+    }
+
+    assign o_done   = done;
+    assign o_fail   = if done ? fail_q : mon_fail;
+    assign o_cycles = cyc;
+}
