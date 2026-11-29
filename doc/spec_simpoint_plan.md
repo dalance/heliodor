@@ -47,6 +47,12 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 4. チェックポイントの plugin。QEMU 上でチェックポイントから区間を再実行し、レジスタとメモリが一致することを確かめる。
 5. heliodor のローダとハーネス。最初は軽いベンチ 1 本で、区間長と warmup を決める。
 6. 全ベンチへ展開し、集計する。
+7. 日常セット (§5.5) を全体で 1 回回し、所要時間と基準値を取る。正式セットとの差を確かめる。
+8. ドキュメントを書く。
+   - `test/spec/README.md`: 前提 (SPEC のインストール元、toolchain、QEMU、spike、SimPoint)、データの再構築手順 (ビルド、BBV、SimPoint、日常セットの選択、チェックポイント、spike での検証、RTL テストの生成と実行、集計)、各段の所要時間と出力の置き場所、`test/spec/out/` の構成、外に出してはいけないもの (§5.4)。QEMU のゲスト条件 (§5.1) を変えると命令数が変わり、BBV から作り直しになることも書く。
+   - book: verification か performance の章に、測り方の要約と日常セットの使い方 (最適化の前後比較、`report.py --base`) を書く。数値を載せる場合は SimPoint 区間による推定値と明記する。
+   - CLAUDE.md: 日常セットの実行コマンドを Microbenchmarks の項に足す。
+9. master へマージする (ユーザ判断)。
 
 ## 5. 決定事項と経過
 
