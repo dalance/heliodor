@@ -47,3 +47,26 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 4. チェックポイントの plugin。QEMU 上でチェックポイントから区間を再実行し、レジスタとメモリが一致することを確かめる。
 5. heliodor のローダとハーネス。最初は軽いベンチ 1 本で、区間長と warmup を決める。
 6. 全ベンチへ展開し、集計する。
+
+## 5. 決定事項と経過
+
+### 5.1 QEMU のゲスト条件 (`test/spec/qemu-run.sh`)
+
+プロファイルとチェックポイント取得で命令列を一致させ、heliodor 上の Linux と同じ経路を通すため、全実行を次の条件で起動する。
+
+| 条件 | 理由 |
+|---|---|
+| `env -i` | 環境変数はスタックの内容と位置を変え、命令数がずれる |
+| `-seed 1` | AT_RANDOM を固定する (スタックカナリアがレジスタに乗る) |
+| `-R 0x4000000000` | ゲストのアドレス空間を Sv39 のユーザ半分 (256 GiB) に収める。無いとホストの ASLR でアドレスが 47 ビットになり、実行ごとに命令数も変わる |
+| `-cpu rv64` | 既定の `max` は拡張を広く報告する |
+| `libnohwprobe.so` | `riscv_hwprobe` を ENOSYS にする (Linux 6.4 より前と同じ)。QEMU は misaligned FAST を返すので、glibc が非整列アクセス前提の `__memcpy_noalignment` を選んでしまう |
+
+この条件で 29 本全部の test 入力が照合を通る。ref の BBV はこの条件で取り直した。
+
+### 5.2 チェックポイントの検証 (spike)
+
+- `test/spec/ckpt/replay.sh <dir>`: `mkimage.py` がページテーブル、ページ、syscall 記録を 1 つのイメージにまとめ、M-mode のローダ (`entry.S`, `replay.c`) が U-mode でプロセスを再開する。ecall は記録の戻り値と書き込みを再生する。
+- spike では icount トリガ (U-mode のみ数える) で窓の命令数だけ走らせ、`end.regs` と全レジスタを比べる。mcf test の 3 窓 (起動直後の syscall 25 個を含む窓を含む) で一致した。
+- heliodor の icount トリガは、張っている間 retire を lane 0 に絞るので性能測定には使わない。heliodor ではハーネスが retire 数で区間を切る。
+- QEMU の block コールバックでは pc レジスタが同期されていないので、窓の pc はブロックの先頭アドレスを使う。
