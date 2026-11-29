@@ -70,3 +70,10 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 - spike では icount トリガ (U-mode のみ数える) で窓の命令数だけ走らせ、`end.regs` と全レジスタを比べる。mcf test の 3 窓 (起動直後の syscall 25 個を含む窓を含む) で一致した。
 - heliodor の icount トリガは、張っている間 retire を lane 0 に絞るので性能測定には使わない。heliodor ではハーネスが retire 数で区間を切る。
 - QEMU の block コールバックでは pc レジスタが同期されていないので、窓の pc はブロックの先頭アドレスを使う。
+
+### 5.3 heliodor での実行
+
+- `test/spec/gen_rtl.py` がチェックポイントごとにローダの ELF (`-DNO_TRIG`) を作り、`tb/test_spec_gen.veryl` (gitignore) に `#[test]` モジュールを書く。`veryl test --ignored --test test_spec_` で走らせる。
+- ハーネス `tb/spec_soc_harness.veryl` は U-mode の retire 記録 (ecall のトラップ記録を含む) を数え、最初の WARMUP 個の後の LEN 個を測定区間とする。区間のサイクル数を出し、perf カウンタは区間だけ有効にする。
+- DRAM は Rust のコンポーネント `comp/dram` (ページ単位の疎な配列、ELF を物理アドレスへ直接ロード) に置く。`axi4_slave_model` の `MEM_COMP` でプロトコルとタイミングはそのまま、バイトだけをコンポーネントへ出す。コンポーネントは test モジュールにしか置けないので、要求 (`axi4_tb_pkg::MemReq`) と読み出しデータをポートで通す。hex 版と同じサイクル数になることを確かめた (mcf test の窓、測定 100 万命令で 727,244 サイクル)。
+- 区間の後もプロセスは走り続け、チェックポイントに無いページで失敗するので、fail は区間の終わりで固定する。
