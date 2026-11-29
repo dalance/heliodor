@@ -15,7 +15,7 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 | ビルド | `runspec` (ホスト)、`riscv64-unknown-linux-gnu` GCC 16、静的リンク、rv64gc | ベンチごとの ELF |
 | 機能の確認 | `runspec` の `submit` から QEMU user mode で test、train、ref を実行し、`specdiff` で照合 | 照合結果、ワークロードごとの命令数 |
 | 区間の頻度 | QEMU の `bbv` plugin (区間長 L 命令) | ワークロードごとの BBV |
-| 区間の選択 | SimPoint の手順 (ランダム射影 15 次元、k-means、BIC で k を選ぶ) | 区間番号と重み |
+| 区間の選択 | SimPoint 3.2 (`toolchain/fetch.sh simpoint`、既定のランダム射影 15 次元、k-means、BIC 閾値 0.9、maxK 30) | 区間番号と重み |
 | チェックポイント | 自作の QEMU plugin | 区間の開始 (warmup の前) のレジスタ、触ったページ、区間内の syscall の結果 |
 | RTL | heliodor の bare-metal ハーネスとローダ | 区間ごとのサイクル数と命令数 |
 | 集計 | スクリプト | ワークロードごとの重み付き CPI、ベンチごとの値 |

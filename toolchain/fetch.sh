@@ -9,6 +9,7 @@
 #   ./fetch.sh spike        # build one of spike | openocd | gdb
 #   ./fetch.sh glt          # clone litmus-tests-riscv + build herd7 (GLT)
 #   ./fetch.sh qemu         # build QEMU user mode with plugins (SPEC SimPoint flow)
+#   ./fetch.sh simpoint     # build SimPoint 3.2 (SPEC SimPoint flow)
 #   ./fetch.sh elf linux    # fetch several
 #
 # Resolves the release asset via the GitHub API (so the exact dated asset name
@@ -157,6 +158,19 @@ build_qemu() {
     && mkdir -p "$dest/plugins" && cp contrib/plugins/*.so "$dest/plugins/" )
 }
 
+# Its sources lean on headers that old libstdc++ included transitively.
+build_simpoint() {
+  local src="$here/src/simpoint" dest="$here/simpoint" tmp; tmp="$(mktemp -d)"
+  fetch_pinned simpoint "$SIMPOINT_URL" "$SIMPOINT_SHA256" "$tmp/simpoint.tar.gz" || return 1
+  rm -rf "$src"; mkdir -p "$src"
+  tar -xzf "$tmp/simpoint.tar.gz" -C "$src" --strip-components=1
+  rm -rf "$tmp"
+  ( cd "$src/analysiscode" \
+    && make -j"$JOBS" CPPFLAGS=-O3 \
+         CXX="g++ -std=gnu++98 -include iostream -include cstring -include climits -include cstdlib" \
+    && mkdir -p "$dest/bin" && cp simpoint "$dest/bin/" )
+}
+
 build_herd() {
   local dest="$here/herd" src="$here/src/herdtools7"
   mkdir -p "$dest/bin"
@@ -230,7 +244,7 @@ targets=("$@")
 rc=0
 for t in "${targets[@]}"; do
   case "$t" in
-    spike|openocd|gdb|herd|i18n|qemu) build_one "$t" || { echo "[$t] FAILED" >&2; rc=1; } ;;
+    spike|openocd|gdb|herd|i18n|qemu|simpoint) build_one "$t" || { echo "[$t] FAILED" >&2; rc=1; } ;;
     litmus) fetch_litmus || { echo "[$t] FAILED" >&2; rc=1; } ;;
     *) fetch_one "$t" || { echo "[$t] FAILED" >&2; rc=1; } ;;
   esac
