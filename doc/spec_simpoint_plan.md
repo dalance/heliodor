@@ -58,7 +58,7 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 
 ### 5.1 QEMU のゲスト条件 (`test/spec/qemu-run.sh`)
 
-プロファイルとチェックポイント取得で命令列を一致させ、heliodor 上の Linux と同じ経路を通すため、全実行を次の条件で起動する。
+プロファイルとチェックポイント取得で命令列を一致させ、別のホストやリポジトリの置き場所でも同じ命令列を再現し、heliodor 上の Linux と同じ経路を通すため、全実行を次の条件で起動する。
 
 | 条件 | 理由 |
 |---|---|
@@ -66,7 +66,10 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 | `-seed 1` | AT_RANDOM を固定する (スタックカナリアがレジスタに乗る) |
 | `-R 0x4000000000` | ゲストのアドレス空間を Sv39 のユーザ半分 (256 GiB) に収める。無いとホストの ASLR でアドレスが 47 ビットになり、実行ごとに命令数も変わる |
 | `-cpu rv64` | 既定の `max` は拡張を広く報告する |
-| `libnohwprobe.so` | `riscv_hwprobe` を ENOSYS にする (Linux 6.4 より前と同じ)。QEMU は misaligned FAST を返すので、glibc が非整列アクセス前提の `__memcpy_noalignment` を選んでしまう |
+| `libguest.so`: `riscv_hwprobe` | ENOSYS にする (Linux 6.4 より前と同じ)。QEMU は misaligned FAST を返すので、glibc が非整列アクセス前提の `__memcpy_noalignment` を選んでしまう |
+| `libguest.so`: `readlinkat("/proc/self/exe")` | ENOENT にする。静的 glibc が起動時に読むので、実行ディレクトリの絶対パスの長さで命令数がずれる (mcf test で 11 命令) |
+| `libguest.so`: `fstat`、`newfstatat` | `st_blksize` を 4096 に固定する。stdio がバッファの大きさと read の単位に使うので、ホストのファイルシステムで命令列が変わる。他の plugin の戻りのコールバックより先に値を確定させるため、フィルタの中でホストの `fstat` を呼んで答える。`statx` は ENOSYS |
+| 標準出力を通常ファイルへ | `/dev/null` などの文字デバイスでは stdio の動きが変わる。runspec は常にファイルへ出す |
 
 この条件で 29 本全部の test 入力が照合を通る。ref の BBV はこの条件で取り直した。
 
@@ -93,4 +96,4 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 ### 5.5 warmup と日常セット
 
 - mcf の重みの大きい 3 区間 (L = 1,000 万) で、W = 1,000 万と 3,000 万の CPI の差は 0.2 % 以内 (CPI 2.17、10.3、7.25)。正式な測定は W = 1,000 万とする。
-- 最適化の前後比較には、全区間でなく小さな固定セットを使う (ユーザ承認)。SimPoint を maxK 2 でやり直し (`MAXK=2`、BBV は共有)、ワークロードごとに 2 区間、計 110 区間。`test/spec/pick.py` で選び、`test/spec/report.py` で重み付き CPI と前後の IPC 変化を出す。W と L は mcf の W = 100 万、200 万の結果を見て決める。
+- 最適化の前後比較には、全区間でなく小さな固定セットを使う (ユーザ承認)。SimPoint を maxK 2 でやり直し (`MAXK=2`、BBV は共有)、ワークロードごとに 2 区間、計 110 区間。`test/spec/pick.py` で選び、`test/spec/report.py` で重み付き CPI と前後の IPC 変化を出す。mcf の同じ 3 区間で W = 100 万は W = 1,000 万との差が 0.35 % 以内 (L = 1,000 万) だったので、日常セットは W = 100 万、L = 100 万とする。
