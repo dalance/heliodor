@@ -75,7 +75,7 @@ typedef struct {
     uint64_t va, len;
 } Block;
 
-static struct qemu_plugin_register *xreg[32], *freg[32], *pcreg, *fcsrreg;
+static struct qemu_plugin_register *xreg[32], *freg[32], *fcsrreg;
 
 static uint64_t read_reg(struct qemu_plugin_register *r)
 {
@@ -87,10 +87,11 @@ static uint64_t read_reg(struct qemu_plugin_register *r)
     return v;
 }
 
-static void write_regs(const char *path, uint64_t icount)
+/* The pc register is not synced at a block callback: pc is the block's. */
+static void write_regs(const char *path, uint64_t icount, uint64_t pc)
 {
     FILE *f = fopen(path, "w");
-    fprintf(f, "icount %" PRIu64 "\npc %016" PRIx64 "\n", icount, read_reg(pcreg));
+    fprintf(f, "icount %" PRIu64 "\npc %016" PRIx64 "\n", icount, pc);
     for (int i = 1; i < 32; i++) {
         fprintf(f, "x%d %016" PRIx64 "\n", i, read_reg(xreg[i]));
     }
@@ -141,7 +142,7 @@ static void schedule(unsigned int vcpu, uint64_t now)
     qemu_plugin_u64_set(trig, vcpu, nwin > 0 || gap == 0 ? TRIG : gap < TRIG ? TRIG - gap : 0);
 }
 
-static void open_window(unsigned int vcpu, uint64_t now)
+static void open_window(uint64_t now, uint64_t pc)
 {
     while (next_point < npoints && points[next_point].start <= now) {
         if (nwin == MAXWIN) {
@@ -156,7 +157,7 @@ static void open_window(unsigned int vcpu, uint64_t now)
         g_autofree char *dir = g_strdup_printf("%s/%d", outdir, w->pt.id);
         g_mkdir_with_parents(dir, 0755);
         g_autofree char *rp = win_path(w, "start.regs");
-        write_regs(rp, now);
+        write_regs(rp, now, pc);
         g_autofree char *sp = win_path(w, "sys.txt");
         g_autofree char *mp = win_path(w, "sysmem.bin");
         w->sys = fopen(sp, "w");
@@ -165,7 +166,7 @@ static void open_window(unsigned int vcpu, uint64_t now)
 }
 
 /* At exit the registers cannot be read: end.regs then only says so. */
-static void close_windows(uint64_t now, bool at_exit)
+static void close_windows(uint64_t now, uint64_t pc, bool at_exit)
 {
     for (int i = 0; i < nwin;) {
         Win *w = &win[i];
@@ -179,7 +180,7 @@ static void close_windows(uint64_t now, bool at_exit)
             fprintf(e, "icount %" PRIu64 "\nexit\n", now);
             fclose(e);
         } else {
-            write_regs(rp, now);
+            write_regs(rp, now, pc);
         }
         g_autofree char *pp = win_path(w, "pages.bin");
         FILE *f = fopen(pp, "wb");
@@ -204,9 +205,9 @@ static void tb_start(unsigned int vcpu, void *udata)
 {
     Block *b = udata;
     uint64_t now = qemu_plugin_u64_get(count, vcpu);
-    close_windows(now, false);
+    close_windows(now, b->va, false);
     if (now >= next_start) {
-        open_window(vcpu, now);
+        open_window(now, b->va);
     }
     schedule(vcpu, now);
     capture_range(b->va, b->len);
@@ -414,9 +415,6 @@ static void vcpu_init(unsigned int vcpu, void *ud)
                 freg[r] = d->handle;
             }
         }
-        if (!strcmp(d->name, "pc")) {
-            pcreg = d->handle;
-        }
         if (!strcmp(d->name, "fcsr")) {
             fcsrreg = d->handle;
         }
@@ -427,8 +425,8 @@ static void vcpu_init(unsigned int vcpu, void *ud)
             exit(1);
         }
     }
-    if (!pcreg || !fcsrreg) {
-        fprintf(stderr, "ckpt: pc or fcsr not found\n");
+    if (!fcsrreg) {
+        fprintf(stderr, "ckpt: fcsr not found\n");
         exit(1);
     }
     schedule(vcpu, 0);
@@ -436,7 +434,7 @@ static void vcpu_init(unsigned int vcpu, void *ud)
 
 static void at_exit(void *ud)
 {
-    close_windows(qemu_plugin_u64_get(count, 0), true);
+    close_windows(qemu_plugin_u64_get(count, 0), 0, true);
 }
 
 static int cmp_point(const void *a, const void *b)
