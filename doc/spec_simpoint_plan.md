@@ -69,6 +69,7 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
 | `libguest.so`: `riscv_hwprobe` | ENOSYS にする (Linux 6.4 より前と同じ)。QEMU は misaligned FAST を返すので、glibc が非整列アクセス前提の `__memcpy_noalignment` を選んでしまう |
 | `libguest.so`: `readlinkat("/proc/self/exe")` | ENOENT にする。静的 glibc が起動時に読むので、実行ディレクトリの絶対パスの長さで命令数がずれる (mcf test で 11 命令) |
 | `libguest.so`: `fstat`、`newfstatat` | `st_blksize` を 4096 に固定する。stdio がバッファの大きさと read の単位に使うので、ホストのファイルシステムで命令列が変わる。他の plugin の戻りのコールバックより先に値を確定させるため、フィルタの中でホストの `fstat` を呼んで答える。`statx` は ENOSYS |
+| `libguest.so`: 時刻と sleep | `clock_gettime`、`gettimeofday`、`times`、`getrusage` は固定の時刻から 1 回 1 ms 進む仮想時計を返し、`nanosleep` は眠らずに仮想時計を進める。test 入力を 2 回流すと、perlbench と leslie3d の BBV が実時刻で変わっていた |
 | 標準出力を通常ファイルへ | `/dev/null` などの文字デバイスでは stdio の動きが変わる。runspec は常にファイルへ出す |
 
 この条件で 29 本全部の test 入力が照合を通る。ref の BBV はこの条件で取り直した。
