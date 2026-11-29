@@ -388,8 +388,10 @@ Three things matter for any synthesis build:
   write mask in `sram_1r1w_wm`), read-old when a row is read and written in the
   same cycle, and no reset. Synthesis maps them to block RAM or URAM. For a
   technology with SRAM macros, replace these two modules with macro wrappers of
-  the same names and ports. The L1 tags and a few small arrays map to
-  distributed RAM.
+  the same names and ports. The D-cache data array is built from 64-bit wide
+  arrays (256 rows on the 2-wide core, 128 on the 4-wide), with the ways of a
+  set rotated across them, so that no array is wide and shallow. The L1 tags
+  and a few small arrays map to distributed RAM.
 
 ```bash
 veryl build
