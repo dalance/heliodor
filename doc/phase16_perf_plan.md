@@ -526,10 +526,24 @@ SPEC CPU2006 の日常セット (110 区間、W2、master `4c422f34`) で IPC �
 - B (先に入れる): fill forwarding。GATHER 中に届いたビートを、そのまま L1 へ流す。INSTALL は STREAM と並行して進め、slot は両方が終わってから IDLE に戻る。
 - A (後で入れる): hart あたり D slot を複数にし、dcache の `N_FILL` と `MSHR_N` を増やす。L1 への返答は要求から切り離し、どの MSHR 宛てかを付けて返す。
 
-### 19.3 B で守ること
+### 19.3 B の作り
 
-- 今は IN op の時点で書き込み衝突 (`iok_q = 0`) が分かり、L1 へ渡る前に要求元へ ABORT の invalidate を送っている。forwarding では、L1 がデータを受け取った後に衝突が起きうる。
-  - L2 にないラインを書けるのは、包含性から、要求元自身の追い出し (fill 完了後) と SBA だけ。前者は L1 がもう持っていないので ABORT で正しい。後者は、そのラインの slot が動いている間は SBA の書き込みを選ばないようにする。
-- grant 状態 (`excl_q`) は今は INSTALL で決まる。forwarding では STREAM の前に要る。ミスで入れるラインの決め方を、`l2cache` の install の規則と合わせて確かめる。
-- DRAM からのビートは line base からの INCR で 0〜7 の順に来る。L1 は critical dword から順に読むので、そのビートが届くまで grant を待たせる。届いたビートの印を slot に持たせる。
-- I-read は今も INSTALL を通らず GATHER の後に流しているので、同じ仕組みに載せる。
+- 今は IN op でディレクトリに要求元が載ってから L1 へ流すので、L1 がラインを持つ時点ではディレクトリが知っている。forwarding でもこの順を崩さないため、最後のビートだけは INSTALL が終わるまで渡さない。dcache はタグを最後のビートで登録するので、それまで L1 にラインは無く、先に使えるのは critical dword を待つロードへの先渡し (`cdat_q`) だけになる。E/S の決め方は今のまま。
+- 先渡しの後でそのラインへの書き込みが来ると、古い値を読んだロードが書き込みより後に並ぶ。共有者と同じく、書き込みと同時に要求元へ invalidate を送る (`fwd_inv`)。dcache は FILL 中の entry を abort し、`cdat_q` の先渡しも止まる。L2 にないラインへの書き込みは、他の hart や自分のライン丸ごとの直書き (`dwt`) と SBA。writeback は、要求元がまだラインを持てないので来ない。
+- DRAM からのビートは line base からの INCR で 0〜7 の順に来る。L1 は critical dword から読むので、そのビートが届くまで grant を待たせる (`av_q`)。
+- 対象は D slot のライン読み (RFO を含む)。I-read、uncached、SBA は今のまま。
+
+### 19.4 B の結果
+
+- 日常セット (110 区間): IPC の geomean は CINT 0.773 → 0.813 (+5.2 %)、CFP 0.640 → 0.688 (+7.5 %)、全体 0.692 → 0.737 (+6.5 %)。29 本すべてが伸び、下がったものはない。大きいのは libquantum +18.9 %、bwaves +16.8 %、dealII +15.0 %、GemsFDTD +14.2 %、milc +12.8 %、sphinx3 +12.1 %、lbm +11.8 %、soplex +11.6 %、mcf +11.0 %。bwaves はまだ CPI 8.5、mcf は 5.4 で、ミスの直列は A で崩す。
+- ゲート: 既定の `veryl test` 874/0、litmus N=4 4,410,400 → 4,401,749、N=1 lockstep 10,787,976 → 10,677,565 (hash 60e504ab77211f61 は不変)、N=1 boot 10,790,000 → 10,676,192、N=2 14,358,303 → 14,200,590、hvlinux 14,812,929 → 14,692,847、W4 N=2 13,193,304 → 13,022,045。N=4 boot は A の後にまとめて回す (ユーザ合意)。
+
+### 19.5 A の作り (案)
+
+B の後も bwaves/mcf はミスが 1 本ずつ直列になる。hart の D 側の読みが 1 本しか同時に出ないためで、A ではこれを `MSHR_N` 本まで重ねる。
+
+- `mem_ctrl`: hart あたり D slot を `D_SPH` 本にする (`SPH = D_SPH + 1`)。番号は今と同じ slot-major で、[0, D_SPH·N) が D、その次の N 本が I、最後が SBA。D かどうかの判定 (`h <: N_HARTS`) は `h <: D_SPH·N` になる。MMIO と uncached と CMO_HOME は各 hart の最初の D slot だけが使う。STREAM と forwarding の grant は `i_hreq` が立っている slot に限る (L1 が受け取る slot を選ぶため)。
+- dcache: 読みポートを `D_SPH` 本にし、MSHR entry e が slot e を使う (`D_SPH = MSHR_N`)。entry の状態に、slot に受け付けられて埋め戻しを待つ段を足す (WAIT_LAUNCH → WAIT_GRANT → WAIT_DATA → FILL → DONE)。launch (victim を選んで落とす) と受け付けは複数の entry が並行してよい。配列への書き込み口は 1 本のままなので FILL は同時に 1 entry で、受け付けた順に埋める。L2 ヒットが DRAM ミスの後ろで待つことはあるが、まずはこの単純な形にする。
+- コヒーレンス: 今も IN op から STREAM の終わりまでは、ディレクトリには載っているが L1 はまだラインを持たない。WAIT_DATA も同じ窓なので、FILL と同じく invalidate と probe で entry を abort し、ビートは受け取って捨てる。
+- 配線: dcache → core → SoC の読みポートを配列にする。ポートを直接つなぐテストベンチ (`test_dcache*`, `test_lsu`, `test_cache_edge`, `test_arch_common`, `test_smode_plic`) も合わせる。
+- `MSHR_N` (= `D_SPH`) は 2 と 4 を日常セットで比べて決める。slot 1 本につき `buf_q` 512 ビットの FF が増える。

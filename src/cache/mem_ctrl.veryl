@@ -15,7 +15,9 @@
 ///           burst (ARLEN 7 from the line base, ARID = slot); the R beats
 ///           land in the slot buffer in arrival order, then the line is
 ///           installed into the L2 and streams (an I-read streams without
-///           installing).
+///           installing). A D line read forwards each arrived beat the L1
+///           addresses while gathering, all but the last, which waits for the
+///           install; a write meanwhile invalidates the requester.
 /// STREAM  : o_hgrant held for 8 cycles; o_hrdata serves the dword the L1
 ///           addresses (i_haddr[5:3]), so critical-word-first is the L1's.
 /// UNCACHED: an i_hunc read (DRAM or ROM) waits in LOOKUP until no L1 owns
@@ -321,6 +323,7 @@ pub module mem_ctrl #(
     var unc_all    : logic               [N_SLOTS]    ; // slot transaction is an uncached single beat
     var ulive_all  : logic               [N_SLOTS]    ; // ... whose requester still asks for it
     var inspec_all : logic               [N_SLOTS]    ; // the last R beat of a line to install arrives
+    var fwd_all    : logic               [N_SLOTS]    ; // a D line read whose beats may reach its L1 before the install
     var cmo_all    : logic               [N_SLOTS]    ; // ... which is a CMO_HOME
     var cmo_go_all : logic               [N_SLOTS]    ; // the CMO_HOME invalidates its line this cycle
     var wbl_all    : logic        <WB_N> [N_SLOTS]    ; // write-buffer entries of the slot's line, less this cycle's B
@@ -600,6 +603,7 @@ pub module mem_ctrl #(
         var cmo_q  : logic                  ; // the transaction is a CMO_HOME
         var pend_q : logic        <WB_N>    ; // write-buffer entries of the line a CMO_HOME waits for
         var buf_q  : logic        <64>   [8];
+        var av_q   : logic        <8>       ; // the R beats in buf_q
 
         assign st_all[h]    = st_q;
         assign line_all[h]  = line_q;
@@ -624,6 +628,15 @@ pub module mem_ctrl #(
         // A write granted to this slot's line.
         let conflict: logic = i_w_valid && w_line == line_q;
 
+        // A D line read streams each beat to its L1 as it arrives, all but
+        // the last: the L1 installs the line with the last beat, so it holds
+        // a copy only once the directory lists it. Until then a write to the
+        // line invalidates the requester (fwd_all), as it would a sharer.
+        let fwd_el: logic = (h <: N_HARTS) && !iread_q && !unc_q;
+        let fwd_ok: logic = fwd_el && (st_q == ST_GATHER || st_q == ST_INSTALL)
+            && (i_haddr[h][pma_pkg::PALEN - 1:6] == line_q) && av_q[i_haddr[h][5:3]] && scnt_q != 3'd7;
+        assign fwd_all[h] = fwd_el && (st_q == ST_GATHER || st_q == ST_INSTALL || (st_q == ST_AR && ar_mine));
+
         always_ff (clk, rst) {
             if_reset {
                 st_q    = ST_IDLE;
@@ -644,6 +657,7 @@ pub module mem_ctrl #(
                 for l in 0..8 {
                     buf_q[l] = 64'd0;
                 }
+                av_q = 8'd0;
             } else {
                 case st_q {
                     ST_IDLE: {
@@ -653,6 +667,7 @@ pub module mem_ctrl #(
                             wcnt_q  = 8'd0;
                             gcnt_q  = 3'd0;
                             scnt_q  = 3'd0;
+                            av_q    = 8'd0;
                             iok_q   = 1'b1;
                             rfo_q   = i_hrfo[h] && !i_hunc[h];
                             iread_q = i_iread[h];
@@ -722,12 +737,16 @@ pub module mem_ctrl #(
                         }
                     }
                     ST_GATHER: {
+                        if fwd_ok {
+                            scnt_q = scnt_q + 3'd1;
+                        }
                         if r_mine[h] {
                             if unc_q {
                                 buf_q[dw_q] = i_rdata;
                                 st_q        = ST_UNCD;
                             } else {
                                 buf_q[gcnt_q] = i_rdata;
+                                av_q[gcnt_q]  = 1'b1;
                                 if gcnt_q == 3'd7 {
                                     // An I-read does not install into the L2.
                                     if iread_q {
@@ -749,10 +768,15 @@ pub module mem_ctrl #(
                         // INSTALL holds (no IN op yet, a blocked or OWNED
                         // victim): advance only on inst_go, folding write
                         // conflicts into iok.
+                        if fwd_ok {
+                            scnt_q = scnt_q + 3'd1;
+                        }
                         if inst_go_all[h] {
                             excl_q = inst_excl_w[h];
-                            scnt_q = 3'd0;
-                            st_q   = ST_STREAM;
+                            if !fwd_el {
+                                scnt_q = 3'd0;
+                            }
+                            st_q = ST_STREAM;
                         }
                         if conflict {
                             iok_q = 1'b0;
@@ -791,7 +815,7 @@ pub module mem_ctrl #(
         // line: the core's routing of the shared read port can drift
         // mid-STREAM, and mismatched beats must stream out unconsumed.
         let stream_ok: logic = (st_q == ST_STREAM) && (i_haddr[h][pma_pkg::PALEN - 1:6] == line_q);
-        assign o_hgrant[h] = (accept[h] && !i_hunc[h]) || stream_ok || unc_dlv || cmo_dlv
+        assign o_hgrant[h] = (accept[h] && !i_hunc[h]) || stream_ok || fwd_ok || unc_dlv || cmo_dlv
             || (legacy && slot_bus_gnt[h]);
         assign o_hrdata[h] = buf_q[i_haddr[h][5:3]];
         assign o_hexcl[h]  = excl_q;
@@ -1171,7 +1195,13 @@ pub module mem_ctrl #(
     // itself), and an SBA write has no writer. A WB (eviction, recall or
     // flush) invalidates nobody: the writer already dropped its copy and no
     // other sharer exists (it was the owner).
-    let ev_w1_mask: logic<N_HARTS> = i_x_shr & ~w_hart_oh;
+    var fwd_inv: logic<N_HARTS>;
+    always_comb {
+        for h in 0..N_HARTS {
+            fwd_inv[h] = fwd_all[h] && line_all[h] == w_line;
+        }
+    }
+    let ev_w1_mask: logic<N_HARTS> = (i_x_shr & ~w_hart_oh) | fwd_inv;
     let ev_w1_v   : logic          = i_w_valid && !i_w_wb && (ev_w1_mask != '0);
 
     // An OWNED victim is NOT back-invalidated — the recall engine fetches
