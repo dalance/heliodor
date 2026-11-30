@@ -538,12 +538,37 @@ SPEC CPU2006 の日常セット (110 区間、W2、master `4c422f34`) で IPC �
 - 日常セット (110 区間): IPC の geomean は CINT 0.773 → 0.813 (+5.2 %)、CFP 0.640 → 0.688 (+7.5 %)、全体 0.692 → 0.737 (+6.5 %)。29 本すべてが伸び、下がったものはない。大きいのは libquantum +18.9 %、bwaves +16.8 %、dealII +15.0 %、GemsFDTD +14.2 %、milc +12.8 %、sphinx3 +12.1 %、lbm +11.8 %、soplex +11.6 %、mcf +11.0 %。bwaves はまだ CPI 8.5、mcf は 5.4 で、ミスの直列は A で崩す。
 - ゲート: 既定の `veryl test` 874/0、litmus N=4 4,410,400 → 4,401,749、N=1 lockstep 10,787,976 → 10,677,565 (hash 60e504ab77211f61 は不変)、N=1 boot 10,790,000 → 10,676,192、N=2 14,358,303 → 14,200,590、hvlinux 14,812,929 → 14,692,847、W4 N=2 13,193,304 → 13,022,045。N=4 boot は A の後にまとめて回す (ユーザ合意)。
 
-### 19.5 A の作り (案)
+### 19.5 A の作り
 
 B の後も bwaves/mcf はミスが 1 本ずつ直列になる。hart の D 側の読みが 1 本しか同時に出ないためで、A ではこれを `MSHR_N` 本まで重ねる。
 
-- `mem_ctrl`: hart あたり D slot を `D_SPH` 本にする (`SPH = D_SPH + 1`)。番号は今と同じ slot-major で、[0, D_SPH·N) が D、その次の N 本が I、最後が SBA。D かどうかの判定 (`h <: N_HARTS`) は `h <: D_SPH·N` になる。MMIO と uncached と CMO_HOME は各 hart の最初の D slot だけが使う。STREAM と forwarding の grant は `i_hreq` が立っている slot に限る (L1 が受け取る slot を選ぶため)。
-- dcache: 読みポートを `D_SPH` 本にし、MSHR entry e が slot e を使う (`D_SPH = MSHR_N`)。entry の状態に、slot に受け付けられて埋め戻しを待つ段を足す (WAIT_LAUNCH → WAIT_GRANT → WAIT_DATA → FILL → DONE)。launch (victim を選んで落とす) と受け付けは複数の entry が並行してよい。配列への書き込み口は 1 本のままなので FILL は同時に 1 entry で、受け付けた順に埋める。L2 ヒットが DRAM ミスの後ろで待つことはあるが、まずはこの単純な形にする。
-- コヒーレンス: 今も IN op から STREAM の終わりまでは、ディレクトリには載っているが L1 はまだラインを持たない。WAIT_DATA も同じ窓なので、FILL と同じく invalidate と probe で entry を abort し、ビートは受け取って捨てる。
-- 配線: dcache → core → SoC の読みポートを配列にする。ポートを直接つなぐテストベンチ (`test_dcache*`, `test_lsu`, `test_cache_edge`, `test_arch_common`, `test_smode_plic`) も合わせる。
-- `MSHR_N` (= `D_SPH`) は 2 と 4 を日常セットで比べて決める。slot 1 本につき `buf_q` 512 ビットの FF が増える。
+- `mem_ctrl`: hart あたり D slot を `D_SPH` 本にする (`SPH = D_SPH + 1`)。番号は slot-major で、[0, D_SPH·N) が D、その次の N 本が I、最後が SBA。D かどうかの判定 (`h <: N_HARTS`) は `h <: D_SPH·N` になる。MMIO、uncached、CMO_HOME は各 hart の最初の D slot だけが使う。
+- D slot の STREAM と forwarding はフロー制御付きにする。今の STREAM は L1 が受け取るかに関係なく毎サイクル進む (L1 は必ず受け取るので問題にならなかった)。A では L1 が同時に 1 本しか受け取れないので、D slot は `i_hreq` が立つサイクルだけ grant してビートを進める。slot ごとに「今 grant できる」を `o_hrdy` で返す (`i_hreq` に依存しない)。
+- dcache: 読みポートを `MSHR_N` 本にし、MSHR entry e が slot e を使う。launch (victim を選んで落とす) は entry ごとに並行してよい (entry は set ごとに 1 本なので、victim も install も別の set)。受け付けられた entry はすべて FILL 状態になり、毎サイクル `o_hrdy` の立っている FILL entry のうち最も古いものを 1 本選んで `i_hreq` を立て、そのビートを受け取る。配列への書き込み口は 1 本のままで、ビートの順番は entry ごとに crit から数える今のまま。
+- 受け取る順を固定しない理由: L2 は 4-way で、slot が持つラインは L2 の victim から外れる。受け付け順に固定すると、hart A が待つ古い slot の install が hart B の STREAM 中のラインで塞がり、B も A の STREAM 中のラインで塞がる、という hart をまたぐ循環がありうる。ready な slot から受け取れば、STREAM の slot は必ず掃けるので循環しない。
+- イベント: FILL_CRIT と FILL_DONE/ABORT が同じサイクルに複数の entry から出うるので、1 本ずつ出す。DONE の entry は自分のイベントを出すまで FREE に戻らない。FILL_START は checker しか使わないので、受け付けのサイクルに出せないときは出さない。
+- コヒーレンス: 今も IN op から STREAM の終わりまでは、ディレクトリには載っているが L1 はまだラインを持たない。受け付け後の entry はすべて FILL なので、invalidate と probe による abort は今の FILL と同じ扱いになる。
+- uncached と CMO_HOME は slot 0 を使い、今と同じく MSHR が読みポートを使っていないときだけ始める。
+- 配線: dcache → core → SoC の読みポートを配列にする。dcache を直接つなぐ `test_lsu` のメモリモデルも合わせる。
+- `MSHR_N` は今 2 (W2/W4 とも)。まず 2 のまま通し、4 と日常セットで比べて決める。slot 1 本につき `buf_q` 512 ビットの FF が増える。
+
+### 19.6 A の結果
+
+日常セット 110 区間、W2、IPC の幾何平均 (SimPoint による推定値)。
+
+| | B | A, `MSHR_N=2` | A, `MSHR_N=4` |
+|---|---|---|---|
+| CINT | 0.813 | 0.893 (+9.9 %) | 0.910 (+1.8 %) |
+| CFP | 0.688 | 0.789 (+14.8 %) | 0.826 (+4.6 %) |
+| 全体 | 0.737 | 0.831 (+12.7 %) | 0.860 (+3.5 %) |
+
+括弧内は左の列との比。`MSHR_N=2` で 29 本すべてプラス、大きいのは dealII +51 %、mcf +47 %、bwaves +37 %、milc +25 %。`MSHR_N=4` で更に伸びるのは dealII +43 %、milc +13 %、mcf +10 %、soplex +7 %。bwaves は 2→4 でほぼ動かず CPI 6.1 のままで、同時ミス数ではない別の限界 (帯域か L2 容量) に当たっている。
+
+検証で見つかったバグ (どちらも slot が hart あたり 1 本なら表に出ない):
+
+- L2 install のディレクトリ登録が slot 番号をそのまま hart 番号として渡していた。hart 1 の 2 本目の D slot で埋めたラインが hart 3 の所有として載り、SBA の読みが recall せず DRAM の古い値を返した (`sba_coh_2hart`、`cbo_vis_2hart`)。I slot の install が sharer を足さないのも番号が範囲外になることに頼っていたので、`o_inst_shr` で明示した。
+- forwarding 中のラインへの書き込みによる invalidate (`fwd_inv`) が各 hart の最初の D slot しか見ていなかった。
+
+`test_lsu` の W4 構成 1 つは seed を替えた。予約喪失による SC 失敗はもともと稀なカバレッジ (W2 でも 4 構成中 1 つ) で、A のタイミング変化で W4 の 4 構成すべてから消えたため。
+
+ゲート (`MSHR_N=2`、N=4 boot と W4 N=2 は一連の最後に回す): default 874/0、litmus N=4 4,401,749 → 4,345,743、N=1 lockstep 10,677,565 → 10,534,050 (hash 60e504ab77211f61 不変)、N=1 boot 10,676,192 → 10,533,779、N=2 14,200,590 → 14,025,203、hvlinux 14,692,847 → 14,512,749。

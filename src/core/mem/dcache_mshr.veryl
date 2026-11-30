@@ -1,13 +1,16 @@
 /// The line-granular miss status holding registers of the
-/// dcache and its fill context, which streams one line at a time into the
-/// arrays.
+/// dcache. Entry e reads through mem_ctrl read slot e, so every entry can
+/// have its line in flight; the fill context writes one beat per cycle into
+/// the arrays, of the oldest FILL entry whose slot is ready.
 ///
 /// # Owns
 ///
 /// - at most one live (non-FREE) entry per set, hence per line
-/// - at most N_FILL = 1 entry in WAIT_GRANT, FILL or DONE
+/// - at most one beat per cycle, and a slot is granted only while its entry
+///   is the one selected
 /// - every field of an event comes from the entry's own registers
-/// - every allocated entry ends with FILL_DONE or FILL_ABORT of its id
+/// - every allocated entry ends with FILL_DONE or FILL_ABORT of its id, and
+///   leaves DONE only once that event is sent
 ///
 /// # Rationale
 ///
@@ -16,6 +19,12 @@
 ///   an invalidate or another port
 /// - fills launch in allocation order (an age matrix), so no entry waits
 ///   forever behind younger ones
+/// - beats are taken from any ready slot, not in launch order: a slot holds
+///   its line out of the L2's victim choice, so an L1 that waited for one
+///   slot while another of its slots held an L2 way could close a cycle of
+///   blocked installs across harts
+/// - one event per cycle, the oldest pending: FILL_CRIT and DONE of several
+///   entries can coincide
 /// - one allocation per cycle: the miss rate of a cycle does not justify a
 ///   second allocation port
 pub module dcache_mshr::<CFG: core_cfg> #(
@@ -75,31 +84,33 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     /// See i_up_v.
     i_up_xl  : input logic        ,
 
-    /// Registered: the oldest WAIT_LAUNCH entry, when the fill
-    /// context is free; i_launch (with the victim way the dcache
-    /// took for it) moves it to WAIT_GRANT on this edge
+    /// Registered: the oldest WAIT_LAUNCH entry; i_launch (with
+    /// the victim way the dcache took for it) moves it to
+    /// WAIT_GRANT on this edge
     o_lc_v      : output logic           ,
     /// See o_lc_v.
     o_lc_line   : output pma_pkg::Line   ,
     i_launch    : input  logic           ,
     i_launch_way: input  logic        <2>,
 
-    /// The read-channel request of the WAIT_GRANT or FILL
-    /// entry, registered state only; i_grant is the grant of
-    /// this cycle, given only while the MSHR owns the channel
-    o_rd_req : output logic    ,
+    /// Read slot e of entry e: the request of a WAIT_GRANT entry
+    /// or of the selected FILL entry; the address of the entry's
+    /// next dword (registered state only), so the slot's i_rdy is
+    /// valid for every FILL entry; i_grant is given only while
+    /// o_rd_busy holds (the MSHR owns the slots)
+    o_rd_req   : output logic           [CFG::MSHR_N],
     /// See o_rd_req.
-    o_rd_fill: output logic    , // the request is a FILL entry's (streaming)
+    o_rd_addr  : output logic<64>       [CFG::MSHR_N],
     /// See o_rd_req.
-    o_rd_addr: output logic<64>,
-    /// See o_rd_req.
-    o_rd_rfo : output logic    ,
-    i_grant  : input  logic    ,
-    i_mem_rdata: input logic<64>,
+    o_rd_rfo   : output logic           [CFG::MSHR_N],
+    i_rdy      : input  logic           [CFG::MSHR_N],
+    i_grant    : input  logic           [CFG::MSHR_N],
+    i_mem_rdata: input  logic<64>       [CFG::MSHR_N],
+    o_rd_busy  : output logic                        , // an entry is in WAIT_GRANT, FILL or DONE
 
-    /// Registered: the FILL entry, the set, way and dword of its
-    /// next beat (written when granted, i_mem_rdata), whether it
-    /// is the last one (which installs the line), and whether
+    /// The selected FILL entry, whose beat arrives this cycle:
+    /// the set, way and dword of the beat (o_fill_data), whether
+    /// it is the last one (which installs the line), and whether
     /// the fill is aborted, including by this cycle's
     /// invalidates and probe
     /// i_inv*, i_pab_*: invalidates and the non-self probe of this cycle; they
@@ -118,6 +129,10 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_fill_last : output logic                 ,
     /// See o_fill_v.
     o_fill_abort: output logic                 ,
+    /// See o_fill_v.
+    o_fill_data : output logic        <64>     ,
+    /// See o_fill_v.
+    o_fill_sel  : output logic<CFG::MSHR_N>     ,
 
     i_inv_v    : input logic        ,
     i_inv_line : input pma_pkg::Line,
@@ -125,10 +140,11 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     i_inv2_line: input pma_pkg::Line,
     i_pab_v    : input logic        ,
     i_pab_line : input pma_pkg::Line,
+    o_pab_hit  : output logic       , // a FILL entry holds i_pab_line
 
-    /// The fill event of this cycle: FILL_START at the grant,
-    /// FILL_CRIT once the critical dword has arrived intact,
-    /// FILL_DONE or FILL_ABORT in DONE
+    /// The fill event of this cycle: FILL_CRIT once the
+    /// critical dword has arrived intact, FILL_DONE or
+    /// FILL_ABORT in DONE
     o_ev: output core_types::<CFG>::MemEvent,
 
     /// DONE of an intact read for ownership that an
@@ -138,8 +154,8 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_pin_line: output pma_pkg::Line,
 
     /// Sticky checker flags (HELIODOR_CHK only, else 0):
-    /// 0 two live entries in one set, 1 two entries using the
-    /// fill context
+    /// 0 two live entries in one set, 1 a slot granted to an
+    /// entry not selected
     o_chk: output logic<2>,
 ) {
     import core_types::<CFG>::*;
@@ -256,16 +272,29 @@ pub module dcache_mshr::<CFG: core_cfg> #(
         }
         return c;
     }
-    var lc: logic<N>;
+    function oldest (
+        v: input logic<N>,
+    ) -> logic<N> {
+        var o: logic<N>;
+        for e in 0..N {
+            o[e] = v[e] && (v & age_col(e)) == '0;
+        }
+        return o;
+    }
+    let lc: logic<N> = oldest(wl);
+    assign o_lc_v    = lc != '0;
+    assign o_lc_line = tree_onehot_mux::<N, pma_pkg::LINE_W>(lc, lines);
+    assign o_rd_busy = (wg | fl | dn) != '0;
+
+    var rdys: logic<N>;
+    var gnts: logic<N>;
     always_comb {
         for e in 0..N {
-            lc[e] = wl[e] && (wl & age_col(e)) == '0;
+            rdys[e] = i_rdy[e];
+            gnts[e] = i_grant[e];
         }
     }
-    let fc  : logic<N> = wg | fl | dn;
-    let rc  : logic<N> = wg | fl;
-    assign o_lc_v    = lc != '0 && fc == '0;
-    assign o_lc_line = tree_onehot_mux::<N, pma_pkg::LINE_W>(lc, lines);
+    let sel: logic<N> = oldest(fl & rdys);
 
     var woff: logic<3> [N];
     var rfos: logic    [N];
@@ -281,37 +310,40 @@ pub module dcache_mshr::<CFG: core_cfg> #(
             abn[e]  = abort_q[e] || inv_e[e];
         }
     }
-    let rc_line: pma_pkg::Line    = tree_onehot_mux::<N, pma_pkg::LINE_W>(rc, lines);
-    let rc_off : logic        <3> = tree_onehot_mux::<N, 3>(fl, woff);
-    assign o_rd_req  = rc != '0;
-    assign o_rd_fill = fl != '0;
-    assign o_rd_addr = {8'd0, rc_line, rc_off, 3'd0};
-    assign o_rd_rfo  = tree_onehot_mux::<N, 1>(rc, rfos);
+    for e in 0..N :g_rd {
+        assign o_rd_req[e]  = wg[e] || sel[e];
+        assign o_rd_addr[e] = {8'd0, line_q[e], woff[e], 3'd0};
+        assign o_rd_rfo[e]  = rfo_q[e];
+    }
 
-    assign o_fill_v     = fl != '0;
-    assign o_fill_line  = tree_onehot_mux::<N, pma_pkg::LINE_W>(fl, lines);
+    assign o_fill_v     = sel != '0;
+    assign o_fill_line  = tree_onehot_mux::<N, pma_pkg::LINE_W>(sel, lines);
     assign o_fill_set   = set_of(o_fill_line);
-    assign o_fill_way   = tree_onehot_mux::<N, 2>(fl, ways);
-    assign o_fill_dw    = rc_off;
-    assign o_fill_last  = tree_onehot_mux::<N, 1>(fl, last);
-    assign o_fill_abort = tree_onehot_mux::<N, 1>(fl, abn);
+    assign o_fill_way   = tree_onehot_mux::<N, 2>(sel, ways);
+    assign o_fill_dw    = tree_onehot_mux::<N, 3>(sel, woff);
+    assign o_fill_last  = tree_onehot_mux::<N, 1>(sel, last);
+    assign o_fill_abort = tree_onehot_mux::<N, 1>(sel, abn);
+    assign o_fill_data  = tree_onehot_mux::<N, 64>(sel, i_mem_rdata);
+    assign o_fill_sel   = sel;
+
+    var pab_m: logic<N>;
+    always_comb {
+        for e in 0..N {
+            pab_m[e] = fl[e] && line_q[e] == i_pab_line;
+        }
+    }
+    assign o_pab_hit = pab_m != '0;
 
     // ---- events ----
 
-    var ev_s : logic<N>; // FILL_START
     var ev_c : logic<N>; // FILL_CRIT
-    var ev_v : logic<N>;
     var ev_k : logic<3> [N];
     var crits: logic<3> [N];
     always_comb {
         for e in 0..N {
-            ev_s[e]  = wg[e] && i_grant;
             ev_c[e]  = fl[e] && cv_q[e] && !cs_q[e] && !abn[e];
-            ev_v[e]  = ev_s[e] || ev_c[e] || dn[e];
             crits[e] = crit_q[e];
-            ev_k[e]  = if ev_s[e] ?
-                EvKind::FILL_START
-            : if ev_c[e] ?
+            ev_k[e]  = if ev_c[e] ?
                 EvKind::FILL_CRIT
             : if abort_q[e] ?
                 EvKind::FILL_ABORT
@@ -320,6 +352,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
             ;
         }
     }
+    let ev_v: logic<N> = oldest(ev_c | dn);
     always_comb {
         o_ev.valid   = ev_v != '0;
         o_ev.fill_id = tree_onehot_mux::<N, FILL_ID_W>(ev_v, fid);
@@ -332,7 +365,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     var pins: logic<N>;
     always_comb {
         for e in 0..N {
-            pins[e] = dn[e] && rfo_q[e] && xl_q[e] && !abort_q[e];
+            pins[e] = dn[e] && ev_v[e] && rfo_q[e] && xl_q[e] && !abort_q[e];
         }
     }
     assign o_pin_v    = pins != '0;
@@ -384,18 +417,18 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                         way_q[e] = i_launch_way;
                     }
                 } else if wg[e] {
-                    if i_grant {
+                    if i_grant[e] {
                         st_q[e]    = MshrSt::FILL;
                         abort_q[e] = inv_e[e];
                     }
                 } else if fl[e] {
                     abort_q[e] = abn[e];
-                    if ev_c[e] {
+                    if ev_v[e] {
                         cs_q[e] = 1'b1;
                     }
-                    if i_grant {
+                    if sel[e] && i_grant[e] {
                         if cnt_q[e] == 3'd0 {
-                            cdat_q[e] = i_mem_rdata;
+                            cdat_q[e] = i_mem_rdata[e];
                             cv_q[e]   = 1'b1;
                         }
                         cnt_q[e] = cnt_q[e] + 1;
@@ -403,7 +436,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                             st_q[e] = MshrSt::DONE;
                         }
                     }
-                } else if dn[e] {
+                } else if dn[e] && ev_v[e] {
                     st_q[e] = MshrSt::FREE;
                 }
             }
@@ -423,7 +456,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                     }
                 }
             }
-            bad[1] = tree_popcount::<N, CW>(fc) >: 1;
+            bad[1] = (fl & gnts & ~sel) != '0;
         }
         always_ff {
             if_reset {

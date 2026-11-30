@@ -1,6 +1,7 @@
 /// The L1 data cache of the core: MEM_W request ports with a tag
 /// lookup each (dcache_tags), DC_NB dword-interleaved data banks
-/// (dcache_data), a line-granular MSHR file with one fill context
+/// (dcache_data), a line-granular MSHR file whose entries each read
+/// through their own mem_ctrl slot and share one fill context
 /// (dcache_mshr), the sb drain port, and the coherence side (probe,
 /// invalidates, departures, writeback buffer) towards mem_ctrl.
 ///
@@ -135,24 +136,26 @@ pub module dcache::<CFG: core_cfg> #(
     o_xw_np     : output logic<core_types::<CFG>::NP_N>,
     o_xw_line   : output pma_pkg::Line                ,
 
-    /// The mem_ctrl read slot and write
-    /// channel, unchanged from the reused dcache; o_memr_cmo
-    /// marks the slot's single-beat request as a CMO_HOME
-    o_memr_addr : output logic<64>,
+    /// The mem_ctrl read slots, one per MSHR entry, and the
+    /// write channel. Slot 0 also carries the single-beat
+    /// request of the nf slot (o_memr_line = 0; o_memr_cmo marks
+    /// a CMO_HOME); every other slot reads lines only
+    o_memr_addr : output logic<64> [CFG::MSHR_N],
     /// See o_memr_addr.
-    o_memr_ren  : output logic    ,
+    o_memr_ren  : output logic                  ,
     /// See o_memr_addr.
-    o_memr_rfo  : output logic    ,
+    o_memr_rfo  : output logic     [CFG::MSHR_N],
     /// See o_memr_addr.
-    o_memr_line : output logic    ,
+    o_memr_line : output logic                  ,
     /// See o_memr_addr.
-    o_memr_cmo  : output logic    ,
+    o_memr_cmo  : output logic                  ,
     /// See o_memr_addr.
-    o_memr_req  : output logic    ,
-    i_memr_grant: input  logic    ,
-    i_mem_rdata : input  logic<64>,
+    o_memr_req  : output logic     [CFG::MSHR_N],
+    i_memr_rdy  : input  logic     [CFG::MSHR_N],
+    i_memr_grant: input  logic     [CFG::MSHR_N],
+    i_mem_rdata : input  logic<64> [CFG::MSHR_N],
     /// See o_memr_addr.
-    i_fill_excl : input  logic    ,
+    i_fill_excl : input  logic     [CFG::MSHR_N],
 
     /// See o_memr_addr.
     o_memw_addr : output logic<64>    ,
@@ -244,6 +247,8 @@ pub module dcache::<CFG: core_cfg> #(
     var fill_dw   : logic        <3>      ;
     var fill_last : logic                 ;
     var fill_abort: logic                 ;
+    var fill_data : logic        <64>     ;
+    var fill_excl : logic                 ;
 
     // ---- requests in A ----
 
@@ -390,7 +395,8 @@ pub module dcache::<CFG: core_cfg> #(
     let p_wbw   : logic    = wb_v_q && wb_line_q == pr_line;
     let p_act   : logic    = pr_v && !p_wbw && !pinned;
     let p_cap   : logic    = p_act && p_dirty && !wb_v_q;
-    let p_fill  : logic    = p_act && fill_v && fill_line == pr_line && !pr_self;
+    var p_fhit  : logic   ;
+    let p_fill  : logic    = p_act && !pr_self && p_fhit;
     let p_drop  : logic    = p_act && p_any && (!p_dirty || p_cap);
     // An unpinned probe of a line holds the writers of that line for the cycle.
     let p_clash : logic    = pr_v && !pinned;
@@ -424,21 +430,44 @@ pub module dcache::<CFG: core_cfg> #(
 
     // ---- read channel: the fill context, or the uncached read of the slot ----
 
-    var own_unc_q  : logic    ;
-    var mshr_rd_req: logic    ;
-    var mshr_rd_fil: logic    ;
-    var mshr_rd_adr: logic<64>;
-    var mshr_rd_rfo: logic    ;
-    let mshr_grant : logic = !own_unc_q && i_memr_grant;
-    let unc_grant  : logic = own_unc_q && i_memr_grant;
-    assign o_memr_req  = if own_unc_q ? 1'b1 : mshr_rd_req;
-    assign o_memr_addr = if own_unc_q ? {8'd0, sl_q.pa} : mshr_rd_adr;
-    assign o_memr_rfo  = !own_unc_q && mshr_rd_rfo;
+    const RN: u32 = CFG::MSHR_N;
+    var own_unc_q  : logic               ;
+    var mshr_rd_req: logic          [RN] ;
+    var mshr_rd_adr: logic<64>      [RN] ;
+    var mshr_rd_rfo: logic          [RN] ;
+    var mshr_busy  : logic               ;
+    var mshr_grant : logic          [RN] ;
+    let unc_grant  : logic = own_unc_q && i_memr_grant[0];
+    for e in 0..RN :g_memr {
+        if e == 0 :g_s0 {
+            assign o_memr_req[e]  = if own_unc_q ? 1'b1 : mshr_rd_req[e];
+            assign o_memr_addr[e] = if own_unc_q ? {8'd0, sl_q.pa} : mshr_rd_adr[e];
+            assign o_memr_rfo[e]  = !own_unc_q && mshr_rd_rfo[e];
+            assign mshr_grant[e]  = !own_unc_q && i_memr_grant[e];
+        } else :g_sn {
+            assign o_memr_req[e]  = mshr_rd_req[e];
+            assign o_memr_addr[e] = mshr_rd_adr[e];
+            assign o_memr_rfo[e]  = mshr_rd_rfo[e];
+            assign mshr_grant[e]  = i_memr_grant[e];
+        }
+    }
     assign o_memr_line = !own_unc_q;
     assign o_memr_cmo  = own_unc_q && sl_home;
-    assign o_memr_ren  = if own_unc_q ? i_memr_grant : mshr_rd_fil || (mshr_rd_req && i_memr_grant);
+    assign o_memr_ren  = own_unc_q && i_memr_grant[0];
 
-    let beat   : logic    = fill_v && mshr_grant;
+    var fill_sel: logic<RN>;
+    var fill_gnt: logic    ;
+    always_comb {
+        fill_gnt  = 1'b0;
+        fill_excl = 1'b0;
+        for e in 0..RN {
+            if mshr_grant[e] && fill_sel[e] {
+                fill_gnt  = 1'b1;
+                fill_excl = i_fill_excl[e];
+            }
+        }
+    }
+    let beat   : logic    = fill_v && fill_gnt;
     let beat_bk: logic<BW> = bank_of(fill_dw);
     assign inst_v  = beat && fill_last;
     assign inst_ok = !fill_abort;
@@ -604,7 +633,7 @@ pub module dcache::<CFG: core_cfg> #(
         i_beat_set : fill_set                             ,
         i_beat_dw  : fill_dw                              ,
         i_beat_way : fill_way                             ,
-        i_beat_data: i_mem_rdata                          ,
+        i_beat_data: fill_data                            ,
         i_wt_v     : wt_fire && w_hit,
         i_wt_set   : set_of(sl_q.pa[pma_pkg::PALEN - 1:6]),
         i_wt_dw    : wt_dw                                ,
@@ -841,7 +870,7 @@ pub module dcache::<CFG: core_cfg> #(
         i_ins_line: fill_line       ,
         i_ins_way : fill_way        ,
         i_ins_ok  : inst_ok         ,
-        i_ins_excl: i_fill_excl     ,
+        i_ins_excl: fill_excl       ,
         i_clr_v   : clr_v           ,
         i_clr_set : clr_set         ,
         i_clr_way : clr_way         ,
@@ -891,11 +920,12 @@ pub module dcache::<CFG: core_cfg> #(
         i_launch    : launch         ,
         i_launch_way: vic            ,
         o_rd_req    : mshr_rd_req    ,
-        o_rd_fill   : mshr_rd_fil    ,
         o_rd_addr   : mshr_rd_adr    ,
         o_rd_rfo    : mshr_rd_rfo    ,
+        i_rdy       : i_memr_rdy     ,
         i_grant     : mshr_grant     ,
         i_mem_rdata                  ,
+        o_rd_busy   : mshr_busy      ,
         o_fill_v    : fill_v         ,
         o_fill_set  : fill_set       ,
         o_fill_line : fill_line      ,
@@ -903,12 +933,15 @@ pub module dcache::<CFG: core_cfg> #(
         o_fill_dw   : fill_dw        ,
         o_fill_last : fill_last      ,
         o_fill_abort: fill_abort     ,
+        o_fill_data : fill_data      ,
+        o_fill_sel  : fill_sel       ,
         i_inv_v                      ,
         i_inv_line  : inv_line       ,
         i_inv2_v                     ,
         i_inv2_line : inv2_line      ,
         i_pab_v     : p_fill         ,
         i_pab_line  : pr_line        ,
+        o_pab_hit   : p_fhit         ,
         o_ev        : mshr_ev        ,
         o_pin_v     : mshr_pin_v     ,
         o_pin_line  : mshr_pin_line  ,
@@ -940,7 +973,7 @@ pub module dcache::<CFG: core_cfg> #(
         sk_in.fill_id = sl_id;
         sk_in.line    = sl_q.pa[pma_pkg::PALEN - 1:6];
         sk_in.crit    = sl_q.pa[5:3];
-        sk_in.data    = i_mem_rdata;
+        sk_in.data    = i_mem_rdata[0];
         sk_in.kind    = if unc_grant ? EvKind::UNC_DONE : EvKind::WT_DONE;
     }
 
@@ -1018,10 +1051,10 @@ pub module dcache::<CFG: core_cfg> #(
             // Read-channel owner: the slot's uncached read waits until the
             // fill context neither requests nor streams.
             if own_unc_q {
-                if i_memr_grant {
+                if i_memr_grant[0] {
                     own_unc_q = 1'b0;
                 }
-            } else if sl_unc && !mshr_rd_req && !launch {
+            } else if sl_unc && !mshr_busy && !launch {
                 own_unc_q = 1'b1;
             }
 
@@ -1132,7 +1165,7 @@ pub module dcache::<CFG: core_cfg> #(
             c_bad[2] = (sl_unc || sl_wt) && sl_q.tag.rob_v && killed(i_kill, sl_q.tag.rob);
             c_bad[3] = done_in && sk_q.valid && !sk_out;
             c_bad[4] = d_wconf;
-            c_bad[5] = own_unc_q && (mshr_rd_req || fill_v);
+            c_bad[5] = own_unc_q && (mshr_busy || fill_v);
             c_bad[6] = sl_home && unc_grant && (w_hit || (wb_v_q && wb_line_q == sl_line));
         }
         inst u_chk: chk_dcache::<CFG> (

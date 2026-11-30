@@ -49,9 +49,11 @@ pub module heliodor_soc_smp #(
     // single-hart ceiling measurements.
     param BP_ORACLE     : u32    = 0 ,
     param BP_ORACLE_FILE: string = "",
+    // mem_ctrl D slots per hart, one per dcache MSHR entry.
+    const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
-    // (two per hart and the SBA slot).
-    const AXI_ID_W: u32 = $clog2(N_HARTS * 2 + 1),
+    // (the D slots and one I slot per hart, and the SBA slot).
+    const AXI_ID_W: u32 = $clog2(N_HARTS * (D_SPH + 1) + 1),
 ) (
     clk: input clock,
     rst: input reset,
@@ -174,9 +176,11 @@ pub module heliodor_soc_smp #(
     var c_dmemw_addr   : logic<64> [N_HARTS];
     var c_dmemw_req    : logic     [N_HARTS];
 
-    // mem_ctrl slots: D and I per hart, and the SBA slot.
-    const MC_N : u32 = N_HARTS * 2 + 1;
-    const SBA_S: u32 = N_HARTS * 2;
+    // mem_ctrl slots: D_SPH D slots and one I slot per hart, and the SBA
+    // slot; IS is the first I slot.
+    const MC_N : u32 = N_HARTS * (D_SPH + 1) + 1;
+    const SBA_S: u32 = N_HARTS * (D_SPH + 1);
+    const IS   : u32 = N_HARTS * D_SPH;
 
     // Per-hart MMIO address decode.
     var in_clint: logic [N_HARTS];
@@ -218,6 +222,7 @@ pub module heliodor_soc_smp #(
     // P9.1: mem_ctrl <-> SoC wires (split-transaction DRAM reads).
     var ctrl_bus_rreq: logic     [N_HARTS];
     var ctrl_hgrant  : logic     [MC_N];
+    var ctrl_hrdy    : logic     [MC_N];
     var ctrl_hrdata  : logic<64> [MC_N];
     var l2_t_addr    : logic<64>          ;
     var l2_cren      : logic              ;
@@ -232,6 +237,7 @@ pub module heliodor_soc_smp #(
     var l2_x_shr      : logic        <N_HARTS>          ;
     var l2_x_owned    : logic                           ;
     var l2_inst_hart  : logic        <3>                ;
+    var l2_inst_shr   : logic                           ;
     var l2_iv_valid   : logic                           ;
     var l2_iv_addr    : logic        <64>               ;
     var l2_iv_sharers : logic        <N_HARTS>          ;
@@ -337,7 +343,7 @@ pub module heliodor_soc_smp #(
         let i_single: logic = c_imemr_req[h] && !c_imemr_line[h] && !i_on_axi[h];
         assign bus_in_raddr[h] = if !d_single && i_single ? c_imemr_addr[h] : c_dmem_addr[h];
         assign bus_in_ren[h]   = (c_dmem_ren[h] && !c_dmem_line[h] && !d_on_axi[h] && !c_dmem_cmo[h])
-            || (i_single && ctrl_hgrant[N_HARTS + h]);
+            || (i_single && ctrl_hgrant[IS + h]);
         assign bus_in_rreq[h]  = ctrl_bus_rreq[h] && !sba_iocyc;
         assign bus_in_waddr[h] = c_dmemw_addr[h];
         for l in 0..8 :gen_busin_lane {
@@ -523,31 +529,32 @@ pub module heliodor_soc_smp #(
     var mc_dram : logic     [MC_N];
     var mc_unc  : logic     [MC_N];
     var mc_rom  : logic     [MC_N];
-    // SLOT-MAJOR (see mem_ctrl's header): slots [0, N_HARTS) are the D side, one per
-    // hart in hart order, and [N_HARTS, 2*N_HARTS) the I side. Hart-major numbering
-    // would hand hart 0 two consecutive slots and let it win both lowest-id-wins
-    // encoders in mem_ctrl, starving the higher harts.
+    // SLOT-MAJOR (see mem_ctrl's header): D slot k of hart h is k * N_HARTS + h,
+    // the I slot of hart h is IS + h. Hart-major numbering would hand hart 0
+    // consecutive slots and let it win both lowest-id-wins encoders in
+    // mem_ctrl, starving the higher harts. D slot 0 also carries the hart's
+    // single beats; the others read lines only (assigned with the core).
     for h in 0..N_HARTS :gen_mcslot {
         assign mc_req[h]      = c_dmem_req[h];
         assign mc_addr[h]     = c_dmem_addr[h];
         assign mc_dram[h]     = c_dmem_line[h];
         assign mc_unc[h]      = c_dmem_req[h] && !c_dmem_line[h] && (d_on_axi[h] || c_dmem_cmo[h]);
         assign mc_cmo[h]      = c_dmem_cmo[h];
-        assign mc_cmo[N_HARTS + h] = 1'b0;
+        assign mc_cmo[IS + h] = 1'b0;
         assign mc_rom[h]      = d_rom[h];
-        assign mc_req[N_HARTS + h]  = c_imemr_req[h];
-        assign mc_rom[N_HARTS + h]  = i_rom[h];
-        assign mc_addr[N_HARTS + h] = c_imemr_addr[h];
-        assign mc_dram[N_HARTS + h] = c_imemr_line[h];
-        assign mc_unc[N_HARTS + h]  = c_imemr_req[h] && !c_imemr_line[h] && i_on_axi[h];
-        assign c_dmem_rfo[N_HARTS + h]   = 1'b0;
-        assign c_dmem_iread[N_HARTS + h] = c_imemr_iread[h];
+        assign mc_req[IS + h]  = c_imemr_req[h];
+        assign mc_rom[IS + h]  = i_rom[h];
+        assign mc_addr[IS + h] = c_imemr_addr[h];
+        assign mc_dram[IS + h] = c_imemr_line[h];
+        assign mc_unc[IS + h]  = c_imemr_req[h] && !c_imemr_line[h] && i_on_axi[h];
+        assign c_dmem_rfo[IS + h]   = 1'b0;
+        assign c_dmem_iread[IS + h] = c_imemr_iread[h];
     }
 
     var mc_perf: soc_pkg::McPerf;
     inst u_mctrl: mem_ctrl #(
         N_HARTS: N_HARTS ,
-        SPH    : 2       ,
+        D_SPH  : D_SPH   ,
         WB_N   : AXI_WB_N,
     ) (
         clk                                                 ,
@@ -556,6 +563,7 @@ pub module heliodor_soc_smp #(
         i_haddr       : mc_addr                             ,
         i_hdram       : mc_dram                             ,
         o_hgrant      : ctrl_hgrant                         ,
+        o_hrdy        : ctrl_hrdy                           ,
         o_hrdata      : ctrl_hrdata                         ,
         i_hrfo        : c_dmem_rfo                          , // P9.2: store fill = RFO
         i_iread       : c_dmem_iread                        , // P9.6: I-cache fill (uncounted read)
@@ -585,6 +593,7 @@ pub module heliodor_soc_smp #(
         o_l2_inst_v   : l2_inst_v                           ,
         o_l2_inst_data: l2_inst_data                        ,
         o_inst_hart   : l2_inst_hart                        ,
+        o_inst_shr    : l2_inst_shr                         ,
         o_busy_line   : ctrl_busy_line                      ,
         o_busy_v      : ctrl_busy_v                         ,
         i_wt_req      : wt_req                              ,
@@ -665,7 +674,7 @@ pub module heliodor_soc_smp #(
     // write-passthrough only.
     inst u_l2: l2cache #(
         N_HARTS: N_HARTS,
-        SPH    : 2      ,
+        SPH    : D_SPH + 1,
         N_SLOTS: MC_N   ,
     ) (
         clk                          ,
@@ -689,6 +698,7 @@ pub module heliodor_soc_smp #(
         i_cinv_v     : l2_cinv_v     ,
         i_inst_v     : l2_inst_v     ,
         i_inst_hart  : l2_inst_hart  ,
+        i_inst_shr   : l2_inst_shr   ,
         i_inst_data  : l2_inst_data  ,
         i_eclr_v     : ctrl_eclr_v   ,
         i_eclr_hart  : ctrl_eclr_hart,
@@ -1061,7 +1071,7 @@ pub module heliodor_soc_smp #(
         assign core_imemr_rdata[h] = if in_dm_i[h] ?
             dm_rdata
         :
-            ctrl_hrdata[N_HARTS + h]
+            ctrl_hrdata[IS + h]
         ;
     }
 
@@ -1069,6 +1079,34 @@ pub module heliodor_soc_smp #(
     for h in 0..N_HARTS :gen_core {
         var core_wdata: logic<64> [8];
         var core_wstrb: logic<8>  [8];
+        // The hart's D slots; slot 0 is c_dmem_* (decoded above).
+        var d_addr : logic<64> [D_SPH];
+        var d_req  : logic     [D_SPH];
+        var d_rfo  : logic     [D_SPH];
+        var d_rdy  : logic     [D_SPH];
+        var d_gnt  : logic     [D_SPH];
+        var d_rdata: logic<64> [D_SPH];
+        var d_excl : logic     [D_SPH];
+        assign c_dmem_addr[h] = d_addr[0];
+        assign c_dmem_req[h]  = d_req[0];
+        assign c_dmem_rfo[h]  = d_rfo[0];
+        assign d_rdata[0]     = core_dmem_rdata[h];
+        for k in 0..D_SPH :gen_dslot {
+            assign d_rdy[k]  = ctrl_hrdy[k * N_HARTS + h];
+            assign d_gnt[k]  = ctrl_hgrant[k * N_HARTS + h];
+            assign d_excl[k] = ctrl_hexcl[k * N_HARTS + h];
+            if k >: 0 :gen_line {
+                assign d_rdata[k]                    = ctrl_hrdata[k * N_HARTS + h];
+                assign mc_req[k * N_HARTS + h]       = d_req[k];
+                assign mc_addr[k * N_HARTS + h]      = d_addr[k];
+                assign mc_dram[k * N_HARTS + h]      = 1'b1;
+                assign mc_unc[k * N_HARTS + h]       = 1'b0;
+                assign mc_rom[k * N_HARTS + h]       = 1'b0;
+                assign mc_cmo[k * N_HARTS + h]       = 1'b0;
+                assign c_dmem_rfo[k * N_HARTS + h]   = d_rfo[k];
+                assign c_dmem_iread[k * N_HARTS + h] = 1'b0;
+            }
+        }
         for l in 0..8 :gen_core_lane {
             assign c_dmem_wdata[h * 8 + l] = core_wdata[l];
             assign c_dmem_wstrb[h * 8 + l] = core_wstrb[l];
@@ -1089,20 +1127,21 @@ pub module heliodor_soc_smp #(
                 i_dc_rst             : sys_rst                 ,
                 i_hart_id            : h as 8                  ,
                 i_reset_pc           : RESET_PC                ,
-                o_dmem_addr          : c_dmem_addr[h]          ,
+                o_dmem_addr          : d_addr                  ,
                 o_dmem_ren           : c_dmem_ren[h]           ,
-                o_dmem_req           : c_dmem_req[h]           ,
-                o_dmem_rfo           : c_dmem_rfo[h]           ,
+                o_dmem_req           : d_req                   ,
+                o_dmem_rfo           : d_rfo                   ,
                 o_dmem_dram          : c_dmem_line[h]          ,
                 o_dmem_cmo           : c_dmem_cmo[h]           ,
-                i_dmem_grant         : ctrl_hgrant[h]          ,
-                i_dmem_rdata         : core_dmem_rdata[h]      ,
-                i_dmem_fill_excl     : ctrl_hexcl[h]           ,
+                i_dmem_rdy           : d_rdy                   ,
+                i_dmem_grant         : d_gnt                   ,
+                i_dmem_rdata         : d_rdata                 ,
+                i_dmem_fill_excl     : d_excl                  ,
                 o_imemr_addr         : c_imemr_addr[h]         ,
                 o_imemr_req          : c_imemr_req[h]          ,
                 o_imemr_dram         : c_imemr_line[h]         ,
                 o_imemr_iread        : c_imemr_iread[h]        ,
-                i_imemr_grant        : ctrl_hgrant[N_HARTS + h],
+                i_imemr_grant        : ctrl_hgrant[IS + h],
                 i_imemr_rdata        : core_imemr_rdata[h]     ,
                 o_dmemw_addr         : c_dmemw_addr[h]         ,
                 o_dmem_wdata         : core_wdata              ,
@@ -1164,20 +1203,21 @@ pub module heliodor_soc_smp #(
                 i_dc_rst             : sys_rst                 ,
                 i_hart_id            : h as 8                  ,
                 i_reset_pc           : RESET_PC                ,
-                o_dmem_addr          : c_dmem_addr[h]          ,
+                o_dmem_addr          : d_addr                  ,
                 o_dmem_ren           : c_dmem_ren[h]           ,
-                o_dmem_req           : c_dmem_req[h]           ,
-                o_dmem_rfo           : c_dmem_rfo[h]           ,
+                o_dmem_req           : d_req                   ,
+                o_dmem_rfo           : d_rfo                   ,
                 o_dmem_dram          : c_dmem_line[h]          ,
                 o_dmem_cmo           : c_dmem_cmo[h]           ,
-                i_dmem_grant         : ctrl_hgrant[h]          ,
-                i_dmem_rdata         : core_dmem_rdata[h]      ,
-                i_dmem_fill_excl     : ctrl_hexcl[h]           ,
+                i_dmem_rdy           : d_rdy                   ,
+                i_dmem_grant         : d_gnt                   ,
+                i_dmem_rdata         : d_rdata                 ,
+                i_dmem_fill_excl     : d_excl                  ,
                 o_imemr_addr         : c_imemr_addr[h]         ,
                 o_imemr_req          : c_imemr_req[h]          ,
                 o_imemr_dram         : c_imemr_line[h]         ,
                 o_imemr_iread        : c_imemr_iread[h]        ,
-                i_imemr_grant        : ctrl_hgrant[N_HARTS + h],
+                i_imemr_grant        : ctrl_hgrant[IS + h],
                 i_imemr_rdata        : core_imemr_rdata[h]     ,
                 o_dmemw_addr         : c_dmemw_addr[h]         ,
                 o_dmem_wdata         : core_wdata              ,

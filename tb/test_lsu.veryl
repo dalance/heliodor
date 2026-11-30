@@ -757,12 +757,14 @@ module lsu_harness::<CFG: core_cfg> #(
     var ev2_v    : logic    ;
     var ev2_a    : logic<64>;
 
-    var mr_addr : logic<64>    ;
-    var mr_req  : logic        ;
-    var mr_gnt  : logic        ;
-    var mr_data : logic<64>    ;
-    var mr_rfo  : logic        ;
-    var fexcl_q : logic        ;
+    const SN     : u32 = CFG::MSHR_N; // read slots
+    var mr_addr : logic<64> [SN];
+    var mr_req  : logic     [SN];
+    var mr_gnt  : logic     [SN];
+    var mr_rdy  : logic     [SN];
+    var mr_data : logic<64> [SN];
+    var mr_rfo  : logic     [SN];
+    var fexcl_q : logic     [SN];
     var mw_addr : logic<64>    ;
     var mw_data : logic<64> [8];
     var mw_strb : logic<8>  [8];
@@ -812,6 +814,7 @@ module lsu_harness::<CFG: core_cfg> #(
         o_memr_line   : _             ,
         o_memr_cmo    : _             ,
         o_memr_req    : mr_req        ,
+        i_memr_rdy    : mr_rdy        ,
         i_memr_grant  : mr_gnt        ,
         i_mem_rdata   : mr_data       ,
         i_fill_excl   : fexcl_q       ,
@@ -877,13 +880,19 @@ module lsu_harness::<CFG: core_cfg> #(
     var dev_rd_q: logic<32>     ; // device and NC reads
     var dev_wr_q: logic<32>     ; // device and NC writes
 
-    var rs_q: logic<2>; // 0 idle, 1 latency, 2 stream
-    var rw_q: logic<4>;
-    var rb_q: logic<3>;
-    let mr_unc : logic     = is_io(mr_addr) || is_nc(mr_addr);
-    let unc_dat: logic<64> = if is_nc(mr_addr) ? nc_mem[mr_addr[7:3]] : if mr_addr[3] ? dev_d_q : dev_c_q;
-    assign mr_gnt  = (rs_q == 2'd0 && mr_req && lfsr[40]) || rs_q == 2'd2;
-    assign mr_data = if mr_unc ? unc_dat : if mem_w[mr_addr[14:3]] ? mem[mr_addr[14:3]] : mem_init(mr_addr[14:3]);
+    // One read slot per MSHR entry; slot 0 also serves the uncached reads.
+    // A slot streams a beat in a cycle its request is up.
+    var rs_q: logic<2> [SN]; // 0 idle, 1 latency, 2 stream
+    var rw_q: logic<4> [SN];
+    var rb_q: logic<3> [SN];
+    let mr_unc : logic     = is_io(mr_addr[0]) || is_nc(mr_addr[0]);
+    let unc_dat: logic<64> = if is_nc(mr_addr[0]) ? nc_mem[mr_addr[0][7:3]] : if mr_addr[0][3] ? dev_d_q : dev_c_q;
+    for k in 0..SN :g_mr {
+        let unc: logic = k == 0 && mr_unc;
+        assign mr_rdy[k]  = rs_q[k] == 2'd2;
+        assign mr_gnt[k]  = (rs_q[k] == 2'd0 && mr_req[k] && lfsr[40 + k]) || (rs_q[k] == 2'd2 && mr_req[k]);
+        assign mr_data[k] = if unc ? unc_dat : if mem_w[mr_addr[k][14:3]] ? mem[mr_addr[k][14:3]] : mem_init(mr_addr[k][14:3]);
+    }
     assign mw_gnt  = mw_req && lfsr[41:40] != 2'd0;
 
     var mw_old: logic<64> [8];
@@ -1464,14 +1473,16 @@ module lsu_harness::<CFG: core_cfg> #(
             idle_q = 0;
             at_g_q = '0;
             cyc_q  = 0;
-            rs_q   = 2'd0;
-            rw_q   = 4'd0;
-            rb_q   = 3'd0;
+            for k in 0..SN {
+                rs_q[k]    = 2'd0;
+                rw_q[k]    = 4'd0;
+                rb_q[k]    = 3'd0;
+                fexcl_q[k] = 1'b1;
+            }
             pr_v_q = 1'b0;
             pr_a_q = '0;
             pr_inc_q  = 1'b0;
             rcnt_q    = 0;
-            fexcl_q   = 1'b1;
             inv_q     = 1'b0;
             inv_a_q   = '0;
             spur_q    = 1'b0;
@@ -1532,30 +1543,32 @@ module lsu_harness::<CFG: core_cfg> #(
             lfsr  = t;
             cyc_q = cyc_q + 1;
 
-            // memory read slot; an uncached read is served in its grant cycle
-            case rs_q {
-                2'd0: if mr_gnt && mr_unc {
-                    dev_rd_q = dev_rd_q + 1;
-                    if is_io(mr_addr) && !mr_addr[3] {
-                        dev_c_q = dev_c_q + 64'd1;
+            // memory read slots; an uncached read is served in its grant cycle
+            for k in 0..SN {
+                case rs_q[k] {
+                    2'd0: if mr_gnt[k] && k == 0 && mr_unc {
+                        dev_rd_q = dev_rd_q + 1;
+                        if is_io(mr_addr[0]) && !mr_addr[0][3] {
+                            dev_c_q = dev_c_q + 64'd1;
+                        }
+                    } else if mr_gnt[k] {
+                        rs_q[k]    = 2'd1;
+                        rw_q[k]    = {2'd0, lfsr[46 + 2 * k+:2]} + 4'd1;
+                        fexcl_q[k] = mr_rfo[k] || lfsr[39 - k];
+                        own_q[mr_addr[k][14:6]] = mr_rfo[k] || lfsr[39 - k];
                     }
-                } else if mr_gnt {
-                    rs_q    = 2'd1;
-                    rw_q    = {2'd0, lfsr[47:46]} + 4'd1;
-                    fexcl_q = mr_rfo || lfsr[39];
-                    own_q[mr_addr[14:6]] = mr_rfo || lfsr[39];
-                }
-                2'd1: {
-                    rw_q = rw_q - 4'd1;
-                    if rw_q == 4'd1 {
-                        rs_q = 2'd2;
-                        rb_q = 3'd0;
+                    2'd1: {
+                        rw_q[k] = rw_q[k] - 4'd1;
+                        if rw_q[k] == 4'd1 {
+                            rs_q[k] = 2'd2;
+                            rb_q[k] = 3'd0;
+                        }
                     }
-                }
-                default: {
-                    rb_q = rb_q + 3'd1;
-                    if rb_q == 3'd7 {
-                        rs_q = 2'd0;
+                    default: if mr_gnt[k] {
+                        rb_q[k] = rb_q[k] + 3'd1;
+                        if rb_q[k] == 3'd7 {
+                            rs_q[k] = 2'd0;
+                        }
                     }
                 }
             }
@@ -1637,11 +1650,15 @@ module lsu_harness::<CFG: core_cfg> #(
             }
             // the reservation as the program sees it
             // (frozen once an SC presented its write: later events are after it)
+            // (a spurious event in the cycle the SC presents is after it:
+            // atomic_unit sees it a cycle later, and only real events reach
+            // the dcache's decision in A)
             if np_v[NP_ATOMIC] && np_req[NP_ATOMIC].cls == MemCls::STORE_EXCL {
                 sc_sent_q = 1'b1;
             }
             for c in 0..COH_N {
-                if at_coh_v[c] && at_coh_l[c] == trsv_pa_q[pma_pkg::PALEN - 1:6] && !sc_sent_q {
+                if at_coh_v[c] && at_coh_l[c] == trsv_pa_q[pma_pkg::PALEN - 1:6] && !sc_sent_q
+                    && !(c == 1 && np_v[NP_ATOMIC] && np_req[NP_ATOMIC].cls == MemCls::STORE_EXCL) {
                     tlost_q = 1'b1;
                 }
             }
@@ -2108,7 +2125,7 @@ module test_lsu {
         o_chk    : c[8]   ,
     );
     inst h9: lsu_harness::<cfg_w4> #(
-        SEED: 64'h13,
+        SEED: 64'h113,
     ) (
         clk               ,
         rst               ,

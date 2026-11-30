@@ -124,9 +124,10 @@
 /// ```
 pub module mem_ctrl #(
     param N_HARTS  : u32 = 1 ,
-    // ── Block N (cp_mshr_mlp_plan.md §5): transaction SLOTS per hart. ──
-    // Slot numbering is SLOT-MAJOR: slots [0, N_HARTS) are one requester class (the
-    // D side), [N_HARTS, 2*N_HARTS) the next (the I side), so hart_of(s) = s % N_HARTS.
+    // Transaction SLOTS per hart: D_SPH D slots, then one I slot.
+    // Slot numbering is SLOT-MAJOR: slots [0, D_SPH*N_HARTS) are the D side (one
+    // class of N_HARTS per D slot), the next N_HARTS the I side, so
+    // hart_of(s) = s % N_HARTS.
     // Hart-major numbering would give hart 0 SPH CONSECUTIVE slots, and both
     // lowest-id-wins encoders here (accept, and the single L2 lookup port — which a
     // slot re-enters every cycle while it retries an OWNED line) would then rank all
@@ -138,7 +139,8 @@ pub module mem_ctrl #(
     // fill FSM. SPH separates them; at SPH=1, N_SLOTS == N_HARTS and every
     // slot->hart map (slot / SPH) is the identity, so the module is byte-identical
     // to the pre-Block-N version.
-    param SPH      : u32 = 2 ,
+    param D_SPH    : u32 = 1 ,
+    const SPH      : u32 = D_SPH + 1,
     param HIT_WAIT : u32 = 2 , // LK issue -> first stream beat, minus one (L2 latency model), >= 1
     param WB_N     : u32 = 2 * N_HARTS, // write buffer entries
     const SBA_S    : u32 = N_HARTS * SPH, // the SBA slot
@@ -155,6 +157,10 @@ pub module mem_ctrl #(
     i_hdram : input  logic     [N_SLOTS],
     o_hgrant: output logic     [N_SLOTS],
     o_hrdata: output logic<64> [N_SLOTS],
+    // A D slot grants a line beat only while i_hreq is up, and o_hrdy says
+    // it would grant one this cycle (independent of i_hreq): a requester
+    // with several slots in flight takes the beats of one per cycle.
+    o_hrdy  : output logic     [N_SLOTS],
     // P9.2: read-for-ownership flag (store fill) + grant state to the L1
     // (sampled at fill completion: 1 = E/M-capable, 0 = S).
     i_hrfo : input  logic [N_SLOTS],
@@ -205,6 +211,7 @@ pub module mem_ctrl #(
     o_l2_inst_v   : output logic        ,
     o_l2_inst_data: output logic<64> [8],
     o_inst_hart   : output logic<3>     ,
+    o_inst_shr    : output logic        , // the install lists o_inst_hart (a D slot)
     // Active-transaction lines, excluded from the L2's victim selection.
     o_busy_line: output pma_pkg::Line [N_SLOTS],
     o_busy_v   : output logic         [N_SLOTS],
@@ -632,9 +639,16 @@ pub module mem_ctrl #(
         // the last: the L1 installs the line with the last beat, so it holds
         // a copy only once the directory lists it. Until then a write to the
         // line invalidates the requester (fwd_all), as it would a sharer.
-        let fwd_el: logic = (h <: N_HARTS) && !iread_q && !unc_q;
-        let fwd_ok: logic = fwd_el && (st_q == ST_GATHER || st_q == ST_INSTALL)
+        let fwd_el: logic = (h <: D_SPH * N_HARTS) && !iread_q && !unc_q;
+        let fwd_rdy: logic = fwd_el && (st_q == ST_GATHER || st_q == ST_INSTALL)
             && (i_haddr[h][pma_pkg::PALEN - 1:6] == line_q) && av_q[i_haddr[h][5:3]] && scnt_q != 3'd7;
+        let fwd_ok : logic = fwd_rdy && i_hreq[h];
+        // A STREAM beat is granted only to a consumer addressing this slot's
+        // line: the core's routing of the shared read port can drift
+        // mid-STREAM, and mismatched beats must stream out unconsumed. A D
+        // slot streams a beat only when it is taken.
+        let str_rdy  : logic = (st_q == ST_STREAM) && (i_haddr[h][pma_pkg::PALEN - 1:6] == line_q);
+        let stream_ok: logic = str_rdy && (!(h <: D_SPH * N_HARTS) || i_hreq[h]);
         assign fwd_all[h] = fwd_el && (st_q == ST_GATHER || st_q == ST_INSTALL || (st_q == ST_AR && ar_mine));
 
         always_ff (clk, rst) {
@@ -675,7 +689,7 @@ pub module mem_ctrl #(
                             rom_q   = i_hunc[h] && i_hrom[h];
                             excl_q  = 1'b0;
                             wr_q    = h == SBA_S && i_sba_wr;
-                            cmo_q   = h <: N_HARTS && i_hunc[h] && i_hcmo[h];
+                            cmo_q   = h <: D_SPH * N_HARTS && i_hunc[h] && i_hcmo[h];
                             st_q    = ST_LOOKUP;
                         }
                     }
@@ -783,9 +797,11 @@ pub module mem_ctrl #(
                         }
                     }
                     ST_STREAM: {
-                        scnt_q = scnt_q + 3'd1;
-                        if scnt_q == 3'd7 {
-                            st_q = ST_IDLE;
+                        if stream_ok || !(h <: D_SPH * N_HARTS) {
+                            scnt_q = scnt_q + 3'd1;
+                            if scnt_q == 3'd7 {
+                                st_q = ST_IDLE;
+                            }
                         }
                     }
                     ST_UNCD: {
@@ -811,10 +827,7 @@ pub module mem_ctrl #(
         let legacy : logic = i_hreq[h] && !i_hdram[h] && !i_hunc[h];
         let unc_dlv: logic = (st_q == ST_UNCD) && !wr_q && !cmo_q && unc_live && (i_haddr[h][5:3] == dw_q);
         let cmo_dlv: logic = (st_q == ST_UNCD) && cmo_q && unc_live && pend_q == '0;
-        // A STREAM beat is granted only to a consumer addressing this slot's
-        // line: the core's routing of the shared read port can drift
-        // mid-STREAM, and mismatched beats must stream out unconsumed.
-        let stream_ok: logic = (st_q == ST_STREAM) && (i_haddr[h][pma_pkg::PALEN - 1:6] == line_q);
+        assign o_hrdy[h]   = str_rdy || fwd_rdy;
         assign o_hgrant[h] = (accept[h] && !i_hunc[h]) || stream_ok || fwd_ok || unc_dlv || cmo_dlv
             || (legacy && slot_bus_gnt[h]);
         assign o_hrdata[h] = buf_q[i_haddr[h][5:3]];
@@ -1197,8 +1210,11 @@ pub module mem_ctrl #(
     // other sharer exists (it was the owner).
     var fwd_inv: logic<N_HARTS>;
     always_comb {
-        for h in 0..N_HARTS {
-            fwd_inv[h] = fwd_all[h] && line_all[h] == w_line;
+        fwd_inv = '0;
+        for h in 0..N_SLOTS {
+            if fwd_all[h] && line_all[h] == w_line {
+                fwd_inv[h % N_HARTS] = 1'b1;
+            }
         }
     }
     let ev_w1_mask: logic<N_HARTS> = (i_x_shr & ~w_hart_oh) | fwd_inv;
@@ -1305,12 +1321,14 @@ pub module mem_ctrl #(
     // L2 install: the executing IN op's slot.
     always_comb {
         o_inst_hart = 3'd0;
+        o_inst_shr  = 1'b0;
         for l in 0..8 {
             o_l2_inst_data[l] = 64'd0;
         }
         for h in 0..N_SLOTS {
             if inx_all[h] {
-                o_inst_hart = h as 3;
+                o_inst_hart = (h % N_HARTS) as 3;
+                o_inst_shr  = h <: D_SPH * N_HARTS;
                 for l in 0..8 {
                     o_l2_inst_data[l] = buf_all[h * 8 + l];
                 }
