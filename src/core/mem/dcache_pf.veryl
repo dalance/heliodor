@@ -1,7 +1,9 @@
 /// The stride prefetcher of the dcache. A table indexed by the PC hash of
 /// a load learns the line stride of that load from its misses and its first
 /// hits on prefetched lines; a confident entry queues the lines up to a
-/// distance ahead of the access, inside the access's 4 KiB page.
+/// distance ahead of the access, inside the access's 4 KiB page. The
+/// distance follows the accuracy and the lateness of the prefetches, measured
+/// over intervals of 256 allocations.
 ///
 /// # Owns
 ///
@@ -19,6 +21,9 @@
 ///   back to back, so the same distance covers half the time
 /// - the training event is registered: the table is read, updated and the
 ///   candidates made in the cycle after the dcache decided the access
+/// - below a quarter useful the distance halves, at three quarters useful
+///   with a quarter of the uses late it doubles; useless at the shortest
+///   distance, only one training in eight may queue lines
 pub module dcache_pf::<CFG: core_cfg> (
     clk: input clock,
     rst: input reset,
@@ -38,6 +43,20 @@ pub module dcache_pf::<CFG: core_cfg> (
     /// The head entered a dcache port this cycle
     i_take   : input  logic        ,
 
+    /// The dcache allocated an entry for a prefetch
+    i_fb_alloc: input logic,
+    /// A demand used a prefetched line or entry
+    i_fb_use  : input logic,
+    /// A demand attached to a prefetch's entry
+    i_fb_late : input logic,
+
+    /// The distance is below its start
+    o_dlo : output logic,
+    /// The distance is at its largest
+    o_dhi : output logic,
+    /// Only one training in eight may queue lines
+    o_slow: output logic,
+
     /// Lines queued this cycle (0 to 2)
     o_cand: output logic<2>,
     /// Candidates dropped this cycle for a full queue
@@ -49,7 +68,10 @@ pub module dcache_pf::<CFG: core_cfg> (
     const TIW: u32 = $clog2(TN);
     const TGW: u32 = PCH_W - TIW;
     const QN : u32 = CFG::PF_Q_N;
-    const DW : u32 = $clog2(2 * CFG::PF_DIST) + 1; // holds 2 * PF_DIST
+    const DW : u32 = $clog2(2 * CFG::PF_DMAX) + 1; // holds 2 * PF_DMAX
+    const LW : u32 = $clog2($clog2(CFG::PF_DMAX) + 1); // the distance level
+    const LMX: u32 = $clog2(CFG::PF_DMAX);
+    const L0 : u32 = if LMX >: 0 ? LMX - 1 : 0;
     const PW : u32 = DW + 6; // a distance times a stride magnitude
 
     // The line offset in a page and the page of a line.
@@ -143,8 +165,54 @@ pub module dcache_pf::<CFG: core_cfg> (
 
     // Candidates: strides n_ahd + 1 and n_ahd + 2 ahead of the access, up to
     // the distance and inside its page.
-    let lim : logic<DW> = if n_mag == 6'd1 ? (2 * CFG::PF_DIST) as DW : CFG::PF_DIST as DW;
-    let go   : logic     = tr_v_q && hit && moved && n_conf >= 2'd2 && n_mag != 6'd0;
+    // ---- the throttle ----
+
+    var lvl_q : logic<LW>;
+    var slow_q: logic    ;
+    var tick_q: logic<3> ; // trainings counted in the slow mode
+    var n_al_q: logic<8> ;
+    var n_us_q: logic<9> ;
+    var n_lt_q: logic<9> ;
+    let iv_end: logic = i_fb_alloc && n_al_q == 8'd255;
+    let us    : logic<9> = n_us_q + {8'd0, i_fb_use};
+    let lt    : logic<9> = n_lt_q + {8'd0, i_fb_late};
+    always_ff {
+        if_reset {
+            lvl_q  = L0 as LW;
+            slow_q = 1'b0;
+            tick_q = '0;
+            n_al_q = '0;
+            n_us_q = '0;
+            n_lt_q = '0;
+        } else {
+            if tr_v_q && hit && moved {
+                tick_q = tick_q + 3'd1;
+            }
+            if iv_end {
+                n_al_q = '0;
+                n_us_q = '0;
+                n_lt_q = '0;
+                slow_q = lvl_q == '0 && us <: 9'd26;
+                if us <: 9'd64 {
+                    if lvl_q != '0 {
+                        lvl_q = lvl_q - 1;
+                    }
+                } else if us >= 9'd192 && {lt, 2'd0} >= {2'd0, us} {
+                    if lvl_q != LMX as LW {
+                        lvl_q = lvl_q + 1;
+                    }
+                }
+            } else {
+                n_al_q = n_al_q + {7'd0, i_fb_alloc};
+                n_us_q = if n_us_q == '1 ? n_us_q : us;
+                n_lt_q = if n_lt_q == '1 ? n_lt_q : lt;
+            }
+        }
+    }
+    let dlen: logic<DW> = (1 as DW) << lvl_q;
+
+    let lim : logic<DW> = if n_mag == 6'd1 ? dlen << 1 : dlen;
+    let go  : logic     = tr_v_q && hit && moved && n_conf >= 2'd2 && n_mag != 6'd0 && (!slow_q || tick_q == '0);
     var c_v  : logic        [2];
     var c_ln : pma_pkg::Line [2];
     var c_adv: logic<DW>       ; // strides the entry advances
@@ -248,5 +316,8 @@ pub module dcache_pf::<CFG: core_cfg> (
     assign o_pf_v    = q_v[0];
     assign o_pf_line = q_ln[0];
     assign o_cand    = {1'b0, c_v[0]} + {1'b0, c_v[1]};
+    assign o_dlo     = lvl_q <: L0 as LW;
+    assign o_dhi     = lvl_q == LMX as LW;
+    assign o_slow    = slow_q;
     assign o_qful    = drop;
 }
