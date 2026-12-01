@@ -1,0 +1,252 @@
+/// The stride prefetcher of the dcache. A table indexed by the PC hash of
+/// a load learns the line stride of that load from its misses and its first
+/// hits on prefetched lines; a confident entry queues the lines up to a
+/// distance ahead of the access, inside the access's 4 KiB page.
+///
+/// # Owns
+///
+/// - every queued line lies in the page of the access that trained it, and
+///   only an access whose page may be prefetched (MemReq.pf_ok) trains
+/// - a line is in the queue at most once
+///
+/// # Rationale
+///
+/// - physical lines: inside a page the PA stride is the VA stride, and a
+///   candidate keeps the page of its trigger, so no translation is needed
+/// - an access in another page than the entry's last keeps the stride and
+///   its confidence: a stream runs on into the next page
+/// - a unit stride (a stream) gets twice the distance: its lines arrive
+///   back to back, so the same distance covers half the time
+/// - the training event is registered: the table is read, updated and the
+///   candidates made in the cycle after the dcache decided the access
+pub module dcache_pf::<CFG: core_cfg> (
+    clk: input clock,
+    rst: input reset,
+
+    /// A load decided this cycle that missed or first hit a
+    /// prefetched line
+    i_tr_v   : input logic                                 ,
+    /// See i_tr_v.
+    i_tr_pch : input logic<core_types::<CFG>::PCH_W>       ,
+    /// See i_tr_v.
+    i_tr_line: input pma_pkg::Line                         ,
+
+    /// The head of the queue, held until i_take
+    o_pf_v   : output logic        ,
+    /// See o_pf_v.
+    o_pf_line: output pma_pkg::Line,
+    /// The head entered a dcache port this cycle
+    i_take   : input  logic        ,
+
+    /// Lines queued this cycle (0 to 2)
+    o_cand: output logic<2>,
+    /// Candidates dropped this cycle for a full queue
+    o_qful: output logic   ,
+) {
+    import core_types::<CFG>::*;
+
+    const TN : u32 = CFG::PF_TBL_N;
+    const TIW: u32 = $clog2(TN);
+    const TGW: u32 = PCH_W - TIW;
+    const QN : u32 = CFG::PF_Q_N;
+    const DW : u32 = $clog2(2 * CFG::PF_DIST) + 1; // holds 2 * PF_DIST
+    const PW : u32 = DW + 6; // a distance times a stride magnitude
+
+    // The line offset in a page and the page of a line.
+    function off_of (
+        l: input pma_pkg::Line,
+    ) -> logic<6> {
+        return l[5:0];
+    }
+    function pg_of (
+        l: input pma_pkg::Line,
+    ) -> logic<pma_pkg::LINE_W - 6> {
+        return l[pma_pkg::LINE_W - 1:6];
+    }
+
+    // ---- the training event, registered ----
+
+    var tr_v_q   : logic        ;
+    var tr_pch_q : logic<PCH_W> ;
+    var tr_line_q: pma_pkg::Line;
+    always_ff {
+        if_reset {
+            tr_v_q = 1'b0;
+        } else {
+            tr_v_q = i_tr_v;
+        }
+    }
+    always_ff {
+        tr_pch_q  = i_tr_pch;
+        tr_line_q = i_tr_line;
+    }
+
+    // ---- the table ----
+
+    var t_v   : logic<TN>                  ;
+    var t_tag : logic<TGW>          [TN]   ;
+    var t_last: pma_pkg::Line       [TN]   ;
+    var t_neg : logic               [TN]   ; // stride sign
+    var t_mag : logic<6>            [TN]   ; // stride magnitude, lines
+    var t_conf: logic<2>            [TN]   ;
+    var t_ahd : logic<DW>           [TN]   ; // strides queued ahead of last
+
+    let ix: logic<TIW> = tr_pch_q[TIW - 1:0];
+    let tg: logic<TGW> = tr_pch_q[PCH_W - 1:TIW];
+    var e_v   : logic        ;
+    var e_tag : logic<TGW>   ;
+    var e_last: pma_pkg::Line;
+    var e_neg : logic        ;
+    var e_mag : logic<6>     ;
+    var e_conf: logic<2>     ;
+    var e_ahd : logic<DW>    ;
+    always_comb {
+        e_v    = t_v[ix];
+        e_tag  = t_tag[ix];
+        e_last = t_last[ix];
+        e_neg  = t_neg[ix];
+        e_mag  = t_mag[ix];
+        e_conf = t_conf[ix];
+        e_ahd  = t_ahd[ix];
+    }
+
+    let hit    : logic    = e_v && e_tag == tg;
+    let same_pg: logic    = pg_of(tr_line_q) == pg_of(e_last);
+    let lo     : logic<6> = off_of(tr_line_q);
+    let d_neg  : logic    = lo <: off_of(e_last);
+    let d_mag  : logic<6> = if d_neg ? off_of(e_last) - lo : lo - off_of(e_last);
+    let moved  : logic    = tr_line_q != e_last;
+    let match_ : logic    = same_pg && e_mag != 6'd0 && d_neg == e_neg && d_mag == e_mag;
+
+    // The updated entry of a hit that moved.
+    var n_neg : logic    ;
+    var n_mag : logic<6> ;
+    var n_conf: logic<2> ;
+    var n_ahd : logic<DW>;
+    always_comb {
+        n_neg  = e_neg;
+        n_mag  = e_mag;
+        n_conf = e_conf;
+        n_ahd  = '0;
+        if !same_pg {
+            n_ahd = '0;
+        } else if match_ {
+            n_conf = if e_conf == 2'd3 ? 2'd3 : e_conf + 2'd1;
+            n_ahd  = if e_ahd == '0 ? '0 : e_ahd - 1;
+        } else if e_conf == 2'd0 {
+            n_neg = d_neg;
+            n_mag = d_mag;
+        } else {
+            n_conf = e_conf - 2'd1;
+        }
+    }
+
+    // Candidates: strides n_ahd + 1 and n_ahd + 2 ahead of the access, up to
+    // the distance and inside its page.
+    let lim : logic<DW> = if n_mag == 6'd1 ? (2 * CFG::PF_DIST) as DW : CFG::PF_DIST as DW;
+    let go   : logic     = tr_v_q && hit && moved && n_conf >= 2'd2 && n_mag != 6'd0;
+    var c_v  : logic        [2];
+    var c_ln : pma_pkg::Line [2];
+    var c_adv: logic<DW>       ; // strides the entry advances
+    always_comb {
+        c_adv = '0;
+        for k in 0..2 {
+            let n   : logic<DW> = n_ahd + (k + 1) as DW;
+            let prd : logic<PW> = (n as PW) * (n_mag as PW);
+            let up  : logic<PW> = (lo as PW) + prd;
+            let inpg: logic     = if n_neg ? prd <= (lo as PW) : up <= 63;
+            let off : logic<6>  = if n_neg ? lo - prd[5:0] : up[5:0];
+            c_v[k]  = go && n <= lim && inpg;
+            c_ln[k] = {pg_of(tr_line_q), off};
+            if c_v[k] {
+                c_adv = (k + 1) as DW;
+            }
+        }
+    }
+
+    always_ff {
+        if_reset {
+            t_v = '0;
+        } else {
+            for i in 0..TN {
+                if tr_v_q && ix == i {
+                    t_v[i] = 1'b1;
+                }
+            }
+        }
+    }
+    always_ff {
+        for i in 0..TN {
+            if tr_v_q && ix == i {
+                if !hit {
+                    t_tag[i]  = tg;
+                    t_last[i] = tr_line_q;
+                    t_neg[i]  = 1'b0;
+                    t_mag[i]  = 6'd0;
+                    t_conf[i] = 2'd0;
+                    t_ahd[i]  = '0;
+                } else if moved {
+                    t_last[i] = tr_line_q;
+                    t_neg[i]  = n_neg;
+                    t_mag[i]  = n_mag;
+                    t_conf[i] = n_conf;
+                    t_ahd[i]  = n_ahd + c_adv;
+                }
+            }
+        }
+    }
+
+    // ---- the queue, oldest at 0 ----
+
+    var q_v : logic<QN>               ;
+    var q_ln: pma_pkg::Line      [QN] ;
+    var x_v : logic<QN>               ;
+    var x_ln: pma_pkg::Line      [QN] ;
+    var drop: logic                   ;
+    always_comb {
+        var dup: logic;
+        var put: logic;
+        // Pop.
+        for i in 0..QN {
+            if i_take {
+                x_v[i]  = if i + 1 <: QN ? q_v[i + 1] : 1'b0;
+                x_ln[i] = if i + 1 <: QN ? q_ln[i + 1] : q_ln[i];
+            } else {
+                x_v[i]  = q_v[i];
+                x_ln[i] = q_ln[i];
+            }
+        }
+        // Push the candidates in order, skipping lines already queued.
+        drop = 1'b0;
+        for k in 0..2 {
+            dup = 1'b0;
+            for i in 0..QN {
+                dup |= x_v[i] && x_ln[i] == c_ln[k];
+            }
+            put = 1'b0;
+            for i in 0..QN {
+                if c_v[k] && !dup && !put && !x_v[i] {
+                    x_v[i]  = 1'b1;
+                    x_ln[i] = c_ln[k];
+                    put     = 1'b1;
+                }
+            }
+            drop |= c_v[k] && !dup && !put;
+        }
+    }
+    always_ff {
+        if_reset {
+            q_v = '0;
+        } else {
+            q_v = x_v;
+        }
+    }
+    always_ff {
+        q_ln = x_ln;
+    }
+
+    assign o_pf_v    = q_v[0];
+    assign o_pf_line = q_ln[0];
+    assign o_cand    = {1'b0, c_v[0]} + {1'b0, c_v[1]};
+    assign o_qful    = drop;
+}

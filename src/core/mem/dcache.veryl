@@ -234,6 +234,7 @@ pub module dcache::<CFG: core_cfg> #(
     var   tc_valid: logic        <4>     [TC_N]   ;
     var   tc_excl : logic        <4>     [TC_N]   ;
     var   tc_dirty: logic        <4>     [TC_N]   ;
+    var   tc_pf   : logic        <4>     [TC_N]   ;
     var   tc_plru : logic        <3>     [TC_N]   ;
     var   tc_tag  : logic        <TAG_W> [TC_N, 4];
 
@@ -249,6 +250,7 @@ pub module dcache::<CFG: core_cfg> #(
     var fill_abort: logic                 ;
     var fill_data : logic        <64>     ;
     var fill_excl : logic                 ;
+    var fill_pf   : logic                 ;
 
     // ---- requests in A ----
 
@@ -301,6 +303,20 @@ pub module dcache::<CFG: core_cfg> #(
         np_q.tag.rob.wrap = rob[ROB_TAG_W - 1];
         np_q.tag.rob.idx  = rob[ROB_TAG_W - 2:0];
     }
+    // A prefetch takes the last port in a cycle it is free. It looks its line
+    // up like a load but reads no bank and is answered to no one.
+    const PFP: u32 = MW - 1;
+    var pf_v   : logic        ;
+    var pf_line: pma_pkg::Line;
+    var pf_req : MemReq       ;
+    let pf_go  : logic = CFG::PF_EN && pf_v && !i_req_valid[PFP] && !(PFP == HEAD_PORT && np_any);
+    always_comb {
+        pf_req           = 0 as MemReq;
+        pf_req.cls       = MemCls::LOAD;
+        pf_req.pa        = {pf_line, 6'd0};
+        pf_req.tag.rob_v = 1'b0;
+    }
+    var a_pf: logic [MW];
     always_comb {
         for p in 0..MW {
             if p == HEAD_PORT {
@@ -311,6 +327,10 @@ pub module dcache::<CFG: core_cfg> #(
                 a_v[p]  = i_req_valid[p];
                 a_np[p] = 1'b0;
                 a_q[p]  = i_req[p];
+            }
+            a_pf[p] = p == PFP && pf_go;
+            if a_pf[p] {
+                a_q[p] = pf_req;
             }
             a_line[p] = a_q[p].pa[pma_pkg::PALEN - 1:6];
             a_dw[p]   = a_q[p].pa[5:3];
@@ -666,6 +686,8 @@ pub module dcache::<CFG: core_cfg> #(
     var s1_bok : logic     [MW];
     var s1_pre : logic     [MW];
     var s1_race: logic     [MW];
+    var s1_pf  : logic     [MW]; // a prefetch
+    var s1_pfl : logic     [MW]; // the hit way was prefetched and is unused
     var s1_ad  : logic     [MW]; // decided in A: s1_ar is the response
     var resp_q : MemResp   [MW];
     var s1_ar  : MemResp   [MW];
@@ -746,7 +768,18 @@ pub module dcache::<CFG: core_cfg> #(
         tree_oldest::<MW, ROB_TAG_W>(v_cand, v_rtag)
     ;
     let d_win   : logic             = d_cand && (v_cand == '0 || i_drain_urgent);
-    let a_line_w: pma_pkg::Line     = if d_win ? d_line : tree_onehot_mux::<MW, pma_pkg::LINE_W>(p_win, v_line);
+
+    // A prefetch allocates only in a cycle nothing else does, and leaves an
+    // entry free for the demand; a line cached, in flight or racing is
+    // dropped.
+    var mshr_free2: logic;
+    let pf_s      : logic = s1_pf[PFP];
+    let pf_race   : logic = pf_s && (s1_race[PFP] || coh_hit(v_line[PFP], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line));
+    let pf_cached : logic = pf_s && !pf_race && (s1_hit[PFP] || lk_hit[PFP]);
+    let pf_cand   : logic = pf_s && !pf_race && !pf_cached && !lk_set[PFP] && mshr_free2 && !(cmo_blk && v_line[PFP] == sl_line);
+    let pf_win    : logic = pf_cand && v_cand == '0 && !d_cand;
+
+    let a_line_w: pma_pkg::Line     = if d_win ? d_line : if pf_win ? v_line[PFP] : tree_onehot_mux::<MW, pma_pkg::LINE_W>(p_win, v_line);
     var v_new   : logic        <MW>; // answered MISS(new fill id)
     var v_up    : logic        <MW>;
     always_comb {
@@ -755,7 +788,7 @@ pub module dcache::<CFG: core_cfg> #(
             v_up[p]  = v_miss[p] && lk_hit[p] && lk_wait[p] && v_xl[p];
         }
     }
-    let alloc_v   : logic            = d_win || v_cand != '0;
+    let alloc_v   : logic            = d_win || v_cand != '0 || pf_win;
     let alloc_xl  : logic            = (v_new & v_xl) != '0;
     let alloc_rfo : logic            = d_win || alloc_xl;
     let alloc_crit: logic        <3> = if d_win ? 3'd0 : tree_onehot_mux::<MW, 3>(p_win, v_dw);
@@ -817,6 +850,89 @@ pub module dcache::<CFG: core_cfg> #(
         }
     }
 
+    // Prefetch bookkeeping: a demand that attaches to a prefetch's entry or
+    // first hits a prefetched line uses it. The bit read in A misses the
+    // clear of the cycle before, so a hit on the way cleared then is not
+    // counted again.
+    var lk_pf  : logic          [LK_N];
+    var lk_use : logic          [LK_N];
+    var pfc_v  : logic          [MW]  ;
+    var pfc_set: logic<INDEX_W> [MW]  ;
+    var pfc_way: logic<2>       [MW]  ;
+    var pfc_vq : logic          [MW]  ;
+    var pfc_sq : logic<INDEX_W> [MW]  ;
+    var pfc_wq : logic<2>       [MW]  ;
+    var v_late : logic<MW>;
+    var v_pfh  : logic<MW>;
+    var v_tr   : logic<MW>;
+    always_comb {
+        for p in 0..MW {
+            var stale: logic;
+            stale = 1'b0;
+            for p2 in 0..MW {
+                stale |= pfc_vq[p2] && pfc_sq[p2] == set_of(v_line[p]) && pfc_wq[p2] == s1_way[p];
+            }
+            lk_use[p]  = v_miss[p] && lk_hit[p];
+            v_late[p]  = lk_use[p] && lk_pf[p];
+            v_pfh[p]   = v_hitok[p] && s1_bok[p] && !s1_pre[p] && s1_pfl[p] && !stale;
+            pfc_v[p]   = v_pfh[p];
+            pfc_set[p] = set_of(v_line[p]);
+            pfc_way[p] = s1_way[p];
+            v_tr[p]    = s1_v[p] && !s1_ad[p] && s1_q[p].cls == MemCls::LOAD && s1_q[p].pf_ok
+                && ((v_miss[p] && !v_cblk[p]) || v_pfh[p]);
+        }
+        lk_use[MW] = 1'b0;
+    }
+    always_ff {
+        if_reset {
+            for p in 0..MW {
+                pfc_vq[p] = 1'b0;
+            }
+        } else {
+            for p in 0..MW {
+                pfc_vq[p] = pfc_v[p];
+            }
+        }
+    }
+    always_ff {
+        for p in 0..MW {
+            pfc_sq[p] = pfc_set[p];
+            pfc_wq[p] = pfc_way[p];
+        }
+    }
+
+    // One training event per cycle, the first port's.
+    let tr_oh  : logic<MW>     = tree_first::<MW>(v_tr);
+    var tr_pchs: logic<PCH_W> [MW];
+    always_comb {
+        for p in 0..MW {
+            tr_pchs[p] = s1_q[p].pc_h;
+        }
+    }
+    let tr_pch : logic<PCH_W>  = tree_onehot_mux::<MW, PCH_W>(tr_oh, tr_pchs);
+    let tr_line: pma_pkg::Line = tree_onehot_mux::<MW, pma_pkg::LINE_W>(tr_oh, v_line);
+    var pf_cn  : logic<2>;
+    var pf_qf  : logic   ;
+    if CFG::PF_EN :g_pf {
+        inst u_pf: dcache_pf::<CFG> (
+            clk                 ,
+            rst                 ,
+            i_tr_v   : v_tr != '0,
+            i_tr_pch : tr_pch   ,
+            i_tr_line: tr_line  ,
+            o_pf_v   : pf_v     ,
+            o_pf_line: pf_line  ,
+            i_take   : pf_go    ,
+            o_cand   : pf_cn    ,
+            o_qful   : pf_qf    ,
+        );
+    } else {
+        assign pf_v    = 1'b0;
+        assign pf_line = '0;
+        assign pf_cn   = '0;
+        assign pf_qf   = 1'b0;
+    }
+
     // Ways dropped this cycle: the victim, invalidates, the probe, the own
     // copy of a written-through drain; ways made dirty: the exclusive write
     // and the drain merge.
@@ -864,6 +980,7 @@ pub module dcache::<CFG: core_cfg> #(
         o_rd_valid: tc_valid        ,
         o_rd_excl : tc_excl         ,
         o_rd_dirty: tc_dirty        ,
+        o_rd_pf   : tc_pf           ,
         o_rd_plru : tc_plru         ,
         o_rd_tag  : tc_tag          ,
         i_ins_v   : inst_v          ,
@@ -871,6 +988,10 @@ pub module dcache::<CFG: core_cfg> #(
         i_ins_way : fill_way        ,
         i_ins_ok  : inst_ok         ,
         i_ins_excl: fill_excl       ,
+        i_ins_pf  : fill_pf         ,
+        i_pfc_v   : pfc_v           ,
+        i_pfc_set : pfc_set         ,
+        i_pfc_way : pfc_way         ,
         i_clr_v   : clr_v           ,
         i_clr_set : clr_set         ,
         i_clr_way : clr_way         ,
@@ -903,15 +1024,19 @@ pub module dcache::<CFG: core_cfg> #(
         o_lk_cdw    : lk_cdw         ,
         o_lk_cdat   : lk_cdat        ,
         o_lk_set    : lk_set         ,
+        o_lk_pf     : lk_pf          ,
+        i_lk_use    : lk_use         ,
         o_free      : mshr_free      ,
         o_live1     : mshr_live1     ,
         o_live2     : mshr_live2     ,
+        o_free2     : mshr_free2     ,
         o_new_fid   : mshr_newfid    ,
         i_alloc_v   : alloc_v        ,
         i_alloc_line: a_line_w       ,
         i_alloc_crit: alloc_crit     ,
         i_alloc_rfo : alloc_rfo      ,
         i_alloc_xl  : alloc_xl       ,
+        i_alloc_pf  : pf_win         ,
         i_up_v      : up_v           ,
         i_up_line   : up_line        ,
         i_up_xl     : up_any         ,
@@ -935,6 +1060,7 @@ pub module dcache::<CFG: core_cfg> #(
         o_fill_abort: fill_abort     ,
         o_fill_data : fill_data      ,
         o_fill_sel  : fill_sel       ,
+        o_fill_pf   : fill_pf        ,
         i_inv_v                      ,
         i_inv_line  : inv_line       ,
         i_inv2_v                     ,
@@ -1003,6 +1129,7 @@ pub module dcache::<CFG: core_cfg> #(
             for p in 0..MW {
                 s1_v[p]  = 1'b0;
                 s1_ad[p] = 1'b0;
+                s1_pf[p] = 1'b0;
                 resp_q[p].valid = 1'b0;
             }
         } else {
@@ -1079,6 +1206,8 @@ pub module dcache::<CFG: core_cfg> #(
                 s1_pre[p]  = cap_go;
                 s1_race[p] = coh_hit(a_line[p], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line);
                 s1_ad[p]   = p == HEAD_PORT && (sx_v || h_nf);
+                s1_pf[p]   = a_pf[p];
+                s1_pfl[p]  = (tc_hv[p] & tc_pf[p]) != 4'd0;
                 s1_ar[p]   = h_ar;
             }
         }
@@ -1147,6 +1276,15 @@ pub module dcache::<CFG: core_cfg> #(
         o_perf.probe_wb    = p_cap;
         o_perf.probe_defer = pr_v && pinned;
         o_perf.ev_skid     = sk_q.valid && mshr_ev.valid;
+        o_perf.pf_cand     = pf_cn != 2'd0;
+        o_perf.pf_qful     = pf_qf;
+        o_perf.pf_inject   = pf_go;
+        o_perf.pf_drop_hit = pf_cached;
+        o_perf.pf_drop_bsy = pf_s && !pf_race && !pf_cached && !pf_win;
+        o_perf.pf_alloc    = pf_win;
+        o_perf.pf_useful   = (v_late | v_pfh) != '0;
+        o_perf.pf_late     = v_late != '0;
+        o_perf.pf_unused   = launch && v_valid && v_hv == 4'd0 && tc_pf[TC_V][vic];
     }
     #[ifdef(HELIODOR_CHK)]
     {

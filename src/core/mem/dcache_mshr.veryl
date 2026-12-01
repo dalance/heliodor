@@ -54,12 +54,19 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_lk_cdat: output logic                    <64> [LK_N],
     /// See i_lk_line.
     o_lk_set : output logic                         [LK_N],
+    /// See i_lk_line: the entry was allocated by a prefetch
+    /// that no demand has used yet
+    o_lk_pf  : output logic                         [LK_N],
+    /// A demand used the entry of lookup r (attached or took
+    /// its critical dword): it is a prefetch no more
+    i_lk_use : input  logic                         [LK_N],
 
     /// Registered: an entry is free; the id the next
     /// allocation gets
     o_free   : output logic                     ,
     o_live1  : output logic                     , // at least one entry is live
     o_live2  : output logic                     , // at least two entries are live
+    o_free2  : output logic                     , // at least two entries are free
     /// See o_free.
     o_new_fid: output core_types::<CFG>::FillId ,
 
@@ -74,6 +81,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     i_alloc_rfo : input logic           ,
     /// See i_alloc_v.
     i_alloc_xl  : input logic           , // allocated by an exclusive read: arm the pin at DONE
+    i_alloc_pf  : input logic           , // allocated by a prefetch
 
     /// An exclusive requester attached to the line: a
     /// WAIT_LAUNCH entry of that line becomes a read for
@@ -133,6 +141,8 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_fill_data : output logic        <64>     ,
     /// See o_fill_v.
     o_fill_sel  : output logic<CFG::MSHR_N>     ,
+    /// See o_fill_v: the entry is still an unused prefetch
+    o_fill_pf   : output logic                 ,
 
     i_inv_v    : input logic        ,
     i_inv_line : input pma_pkg::Line,
@@ -177,6 +187,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     var crit_q : logic        <3>          [N]; // the demanded dword, the first beat
     var rfo_q  : logic                     [N];
     var xl_q   : logic                     [N];
+    var pf_q   : logic                     [N]; // a prefetch no demand has used
     var way_q  : logic        <2>          [N];
     var gen_q  : logic        <FILL_GEN_W> [N];
     var abort_q: logic                     [N];
@@ -224,6 +235,17 @@ pub module dcache_mshr::<CFG: core_cfg> #(
             cdws[e] = crit_q[e];
         }
     }
+    var pfs : logic<N>;
+    var used: logic<N>; // a demand used the entry this cycle
+    always_comb {
+        for e in 0..N {
+            pfs[e]  = pf_q[e];
+            used[e] = 1'b0;
+            for r in 0..LK_N {
+                used[e] |= i_lk_use[r] && live[e] && line_q[e] == i_lk_line[r];
+            }
+        }
+    }
     for r in 0..LK_N :g_lk {
         var m: logic<N>;
         var s: logic<N>;
@@ -240,6 +262,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
         assign o_lk_cdw[r]  = tree_onehot_mux::<N, 3>(m, cdws);
         assign o_lk_cdat[r] = tree_onehot_mux::<N, 64>(m, cdat_q);
         assign o_lk_set[r]  = s != '0;
+        assign o_lk_pf[r]   = (m & pfs) != '0;
     }
 
     // ---- allocation ----
@@ -258,6 +281,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     }
     assign o_live1 = live_n >= 1;
     assign o_live2 = live_n >= 2;
+    assign o_free2 = live_n <= N - 2;
     let new_gen: logic<FILL_GEN_W> = tree_onehot_mux::<N, FILL_GEN_W>(free_oh, gen_q) + 1;
     assign o_new_fid = {free_ix, new_gen};
 
@@ -325,6 +349,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     assign o_fill_abort = tree_onehot_mux::<N, 1>(sel, abn);
     assign o_fill_data  = tree_onehot_mux::<N, 64>(sel, i_mem_rdata);
     assign o_fill_sel   = sel;
+    assign o_fill_pf    = (sel & pfs & ~used) != '0;
 
     var pab_m: logic<N>;
     always_comb {
@@ -381,6 +406,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                 crit_q[e] = '0;
                 rfo_q[e]  = 1'b0;
                 xl_q[e]   = 1'b0;
+                pf_q[e]   = 1'b0;
                 way_q[e]  = '0;
                 gen_q[e]  = '0;
                 abort_q[e] = 1'b0;
@@ -398,6 +424,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                     crit_q[e]  = i_alloc_crit;
                     rfo_q[e]   = i_alloc_rfo;
                     xl_q[e]    = i_alloc_xl;
+                    pf_q[e]    = i_alloc_pf;
                     gen_q[e]   = gen_q[e] + 1;
                     abort_q[e] = 1'b0;
                     cnt_q[e]   = '0;
@@ -438,6 +465,9 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                     }
                 } else if dn[e] && ev_v[e] {
                     st_q[e] = MshrSt::FREE;
+                }
+                if used[e] && !(i_alloc_v && free_oh[e]) {
+                    pf_q[e] = 1'b0;
                 }
             }
         }
