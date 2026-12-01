@@ -730,3 +730,13 @@ FP を増やすと `cut_rob` が残る (bwaves 62 %)。bwaves の主区間では
 日常セットは int 80 / FP 80 比 +1.69 % (CINT +0.34 %、CFP +2.66 %、geomean 0.912)。bwaves +30.8 % (CPI 5.99 → 4.57)、GemsFDTD +13.5 %、leslie3d +2.9 %。bwaves の主区間は launch 30.2 万回 → 45.4 万回、`cut_rob` 62 % → 31 %。FILL_BUSY は 52 万回残り、これは MSHR 4 本が全て埋まっていることによる。
 
 軽いゲートと default (874/0) を全て通過。N=1 boot 10,402,641、lockstep 10,403,624 (instret と hash は 20.5 前と同じ)、litmus N=4 4,358,130、N=2 13,867,040 (第 3 段の 14,269,287 から −2.8 %)、hvlinux 14,459,984。
+
+### 20.7 MSHR 6 本 (2026-12-02)
+
+`MSHR_N` を 6 にすると、日常セットの 6 区間 (bwaves、leslie3d、GemsFDTD、astar) が止まった。1 セットに 5 本のラインのミスが同時に入ると、1 本の受け取りが終わって way の予約が外れた直後に、待っていた 5 本目がその way へ発行される。受け取ったばかりのラインは、それを待つロードが読む前に追い出され、取り直しが続く。4 本以下ではセットに 5 本目が入らないので起きない。
+
+1 セットの生きたエントリを way 数 (4) までにした。5 本目は FILL_BUSY で再試行する。これで発行時の victim は必ず残る。
+
+日常セット (`lite_mset` 比): 6 本 +0.77 % (GemsFDTD +9.9 %、soplex +4.1 %、sphinx3 +3.2 %、libquantum +2.6 %、leslie3d −1.9 %)、8 本 +0.73 % (GemsFDTD +15.7 %、bwaves −5.0 %、leslie3d −3.2 %)。6 本を採用した。bwaves は 1 セットに 5 本以上集まる形で、L1 の連想度が上限になる。W4 は 4 本のまま。
+
+test_lsu は W2 の EXCL_FAIL のカバレッジが落ちたので h0 の seed を変えた。軽いゲートと default (874/0) を全て通過: N=1 boot 10,392,723、lockstep 10,392,809 (hash 不変)、litmus N=4 4,358,132、N=2 13,851,426、hvlinux 14,416,023。
