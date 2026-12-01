@@ -23,8 +23,8 @@
 ///     4 an MSHR entry holds its line -> HIT from the critical-dword buffer
 ///       (a 1-dword LOAD/PTW_READ of the arrived critical dword), else
 ///       MISS(the entry's fill id)
-///     5 an entry holds another line of its set, or no entry is free ->
-///       RETRY(FILL_BUSY); the line is held by a CMO -> RETRY(CMO_BUSY)
+///     5 no entry is free -> RETRY(FILL_BUSY); the line is held by a CMO
+///       -> RETRY(CMO_BUSY)
 ///     6 MISS(new fill id): it allocates (the oldest of the cycle; the drain
 ///       when urgent or alone) or attaches to the line allocated this cycle
 /// - STORE_EXCL is decided in A: owned hit -> EXCL_PASS (merged on this
@@ -44,8 +44,9 @@
 ///   write-through merge, else the drain merge; each lower writer waits
 ///   for the cycle (the drain is not acked)
 /// - the fill victim is chosen and dropped at launch from registered state
-///   (a matching S copy is upgraded in place); a dirty victim goes to the
-///   writeback buffer in that cycle; a clean departure raises ev1
+///   (a matching S copy is upgraded in place), avoiding the ways other
+///   launched fills of its set write; a dirty victim goes to the writeback
+///   buffer in that cycle; a clean departure raises ev1
 /// - the drain merges into an owned line, writes a full line through and
 ///   drops the own copy, or allocates a read for ownership
 /// - a waiter is bound to its fill when it is answered MISS(id) (at the
@@ -427,21 +428,25 @@ pub module dcache::<CFG: core_cfg> #(
 
     var mshr_lc_v   : logic                 ;
     var mshr_lc_line: pma_pkg::Line         ;
+    var mshr_lc_rsv : logic        <4>       ;
     let ls          : logic        <INDEX_W> = set_of(mshr_lc_line);
     let v_hv        : logic        <4>       = tc_hv[TC_V];
-    let v_inval     : logic        <4>       = ~tc_valid[TC_V];
+    let v_inval     : logic        <4>       = ~tc_valid[TC_V] & ~mshr_lc_rsv;
+    let v_plru      : logic        <2>       = plru_way(tc_plru[TC_V]);
     let vic         : logic        <2>       = if v_hv != 4'd0 ?
         enc4(v_hv)
     : if v_inval != 4'd0 ?
         enc4(tree_first::<4>(v_inval))
+    : if !mshr_lc_rsv[v_plru] ?
+        v_plru
     :
-        plru_way(tc_plru[TC_V])
+        enc4(tree_first::<4>(~mshr_lc_rsv))
     ;
     let v_valid     : logic                  = tc_valid[TC_V][vic];
     let v_dirty     : logic                  = v_valid && tc_dirty[TC_V][vic];
     let vic_line    : pma_pkg::Line          = {tc_tag[TC_V][vic], ls};
     let v_inplace   : logic                  = v_hv != 4'd0;
-    let launch      : logic                  = mshr_lc_v && !p_act && !sl_unc
+    let launch      : logic                  = mshr_lc_v && !p_act && !sl_unc && (v_hv != 4'd0 || mshr_lc_rsv != 4'd15)
         && !(wb_v_q && (v_dirty || wb_line_q == mshr_lc_line));
     let l_cap       : logic                  = launch && v_dirty;
     let cap_go      : logic                  = l_cap || p_cap;
@@ -523,7 +528,6 @@ pub module dcache::<CFG: core_cfg> #(
     var lk_cv  : logic             [LK_N];
     var lk_cdw : logic        <3>  [LK_N];
     var lk_cdat: logic        <64> [LK_N];
-    var lk_set : logic             [LK_N];
     var lk_line: pma_pkg::Line     [LK_N];
 
     let wt_dw : logic<3>  = sl_q.pa[5:3];
@@ -748,7 +752,7 @@ pub module dcache::<CFG: core_cfg> #(
             v_crit[p]  = v_miss[p] && lk_hit[p] && lk_cv[p] && !v_xl[p] && s1_q[p].mask[15:8] == 8'd0
                 && lk_cdw[p] == s1_q[p].pa[5:3];
             v_cblk[p]  = v_miss[p] && !lk_hit[p] && cmo_blk && v_line[p] == sl_line;
-            v_cand[p]  = v_miss[p] && !lk_hit[p] && !lk_set[p] && mshr_free && !v_cblk[p];
+            v_cand[p]  = v_miss[p] && !lk_hit[p] && mshr_free && !v_cblk[p];
             v_rtag[p]  = {s1_q[p].tag.rob.wrap, s1_q[p].tag.rob.idx};
         }
     }
@@ -761,7 +765,7 @@ pub module dcache::<CFG: core_cfg> #(
             v_way[p] = s1_way[p];
         }
     }
-    let d_cand  : logic             = d_rfo && !lk_hit[MW] && !lk_set[MW] && mshr_free;
+    let d_cand  : logic             = d_rfo && !lk_hit[MW] && mshr_free;
     let p_win   : logic        <MW> = if v_cand[HEAD_PORT] && s1_np[HEAD_PORT] ?
         (1 << HEAD_PORT) as MW
     :
@@ -776,7 +780,7 @@ pub module dcache::<CFG: core_cfg> #(
     let pf_s      : logic = s1_pf[PFP];
     let pf_race   : logic = pf_s && (s1_race[PFP] || coh_hit(v_line[PFP], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line));
     let pf_cached : logic = pf_s && !pf_race && (s1_hit[PFP] || lk_hit[PFP]);
-    let pf_cand   : logic = pf_s && !pf_race && !pf_cached && !lk_set[PFP] && mshr_free2 && !(cmo_blk && v_line[PFP] == sl_line);
+    let pf_cand   : logic = pf_s && !pf_race && !pf_cached && mshr_free2 && !(cmo_blk && v_line[PFP] == sl_line);
     let pf_win    : logic = pf_cand && v_cand == '0 && !d_cand;
 
     let a_line_w: pma_pkg::Line     = if d_win ? d_line : if pf_win ? v_line[PFP] : tree_onehot_mux::<MW, pma_pkg::LINE_W>(p_win, v_line);
@@ -1035,7 +1039,6 @@ pub module dcache::<CFG: core_cfg> #(
         o_lk_cv     : lk_cv          ,
         o_lk_cdw    : lk_cdw         ,
         o_lk_cdat   : lk_cdat        ,
-        o_lk_set    : lk_set         ,
         o_lk_pf     : lk_pf          ,
         i_lk_use    : lk_use         ,
         o_free      : mshr_free      ,
@@ -1054,6 +1057,7 @@ pub module dcache::<CFG: core_cfg> #(
         i_up_xl     : up_any         ,
         o_lc_v      : mshr_lc_v      ,
         o_lc_line   : mshr_lc_line   ,
+        o_lc_rsv    : mshr_lc_rsv    ,
         i_launch    : launch         ,
         i_launch_way: vic            ,
         o_rd_req    : mshr_rd_req    ,

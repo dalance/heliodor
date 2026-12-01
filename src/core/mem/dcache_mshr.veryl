@@ -5,7 +5,8 @@
 ///
 /// # Owns
 ///
-/// - at most one live (non-FREE) entry per set, hence per line
+/// - at most one live (non-FREE) entry per line
+/// - the launched entries of a set fill distinct ways
 /// - at most one beat per cycle, and a slot is granted only while its entry
 ///   is the one selected
 /// - every field of an event comes from the entry's own registers
@@ -14,9 +15,11 @@
 ///
 /// # Rationale
 ///
-/// - an entry blocks nothing but allocations (in its set, or when no entry
-///   is free): a WAIT_LAUNCH or WAIT_GRANT entry never holds back a probe,
-///   an invalidate or another port
+/// - an entry blocks nothing but allocations when no entry is free: a
+///   WAIT_LAUNCH or WAIT_GRANT entry never holds back a probe, an
+///   invalidate or another port
+/// - a launch never lacks a victim while N <= 4: at most N - 1 other
+///   entries of its set hold a way
 /// - fills launch in allocation order (an age matrix), so no entry waits
 ///   forever behind younger ones
 /// - beats are taken from any ready slot, not in launch order: a slot holds
@@ -37,8 +40,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     /// Combinational lookup of requester r against the
     /// registered entries: an entry holds the line (o_lk_hit:
     /// its fill id, its state, its critical dword and whether
-    /// that dword has arrived intact), or another line of the
-    /// same set (o_lk_set)
+    /// that dword has arrived intact)
     i_lk_line: input  pma_pkg::Line                 [LK_N],
     /// See i_lk_line.
     o_lk_hit : output logic                         [LK_N],
@@ -52,8 +54,6 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_lk_cdw : output logic                    <3>  [LK_N],
     /// See i_lk_line.
     o_lk_cdat: output logic                    <64> [LK_N],
-    /// See i_lk_line.
-    o_lk_set : output logic                         [LK_N],
     /// See i_lk_line: the entry was allocated by a prefetch
     /// that no demand has used yet
     o_lk_pf  : output logic                         [LK_N],
@@ -98,6 +98,9 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_lc_v      : output logic           ,
     /// See o_lc_v.
     o_lc_line   : output pma_pkg::Line   ,
+    /// See o_lc_v: the ways of its set that launched entries
+    /// fill, which its victim must avoid
+    o_lc_rsv    : output logic        <4>,
     i_launch    : input  logic           ,
     i_launch_way: input  logic        <2>,
 
@@ -164,7 +167,8 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_pin_line: output pma_pkg::Line,
 
     /// Sticky checker flags (HELIODOR_CHK only, else 0):
-    /// 0 two live entries in one set, 1 a slot granted to an
+    /// 0 two live entries of one line or two launched entries
+    /// on one way, 1 a slot granted to an
     /// entry not selected
     o_chk: output logic<2>,
 ) {
@@ -248,11 +252,9 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     }
     for r in 0..LK_N :g_lk {
         var m: logic<N>;
-        var s: logic<N>;
         always_comb {
             for e in 0..N {
                 m[e] = live[e] && line_q[e] == i_lk_line[r];
-                s[e] = live[e] && set_of(line_q[e]) == set_of(i_lk_line[r]) && line_q[e] != i_lk_line[r];
             }
         }
         assign o_lk_hit[r]  = m != '0;
@@ -261,7 +263,6 @@ pub module dcache_mshr::<CFG: core_cfg> #(
         assign o_lk_cv[r]   = tree_onehot_mux::<N, 1>(m, cvs);
         assign o_lk_cdw[r]  = tree_onehot_mux::<N, 3>(m, cdws);
         assign o_lk_cdat[r] = tree_onehot_mux::<N, 64>(m, cdat_q);
-        assign o_lk_set[r]  = s != '0;
         assign o_lk_pf[r]   = (m & pfs) != '0;
     }
 
@@ -308,6 +309,14 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     let lc: logic<N> = oldest(wl);
     assign o_lc_v    = lc != '0;
     assign o_lc_line = tree_onehot_mux::<N, pma_pkg::LINE_W>(lc, lines);
+    always_comb {
+        o_lc_rsv = 4'd0;
+        for e in 0..N {
+            if (wg[e] || fl[e]) && set_of(line_q[e]) == set_of(o_lc_line) {
+                o_lc_rsv[way_q[e]] = 1'b1;
+            }
+        }
+    }
     assign o_rd_busy = (wg | fl | dn) != '0;
 
     var rdys: logic<N>;
@@ -481,7 +490,11 @@ pub module dcache_mshr::<CFG: core_cfg> #(
             bad = 2'd0;
             for e in 0..N {
                 for f in 0..N {
-                    if e != f && live[e] && live[f] && set_of(line_q[e]) == set_of(line_q[f]) {
+                    if e != f && live[e] && live[f] && line_q[e] == line_q[f] {
+                        bad[0] = 1'b1;
+                    }
+                    if e != f && (wg[e] || fl[e]) && (wg[f] || fl[f]) && set_of(line_q[e]) == set_of(line_q[f])
+                        && way_q[e] == way_q[f] {
                         bad[0] = 1'b1;
                     }
                 }
