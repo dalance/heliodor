@@ -12,6 +12,8 @@
 ///   load forwards and reads the data array in the same cycle, so the ack
 ///   edge itself hands over); CFG_ERR bit 17 rejects any other value
 /// - only the head drives the drain port, so the driver is the owner
+/// - the read-for-ownership port offers each entry behind the head once,
+///   in order
 ///
 /// # Rationale
 ///
@@ -64,6 +66,15 @@ pub module sb::<CFG: core_cfg> (
     o_drain_urgent: output logic        ,
     i_drain_ack   : input  logic        ,
 
+    /// Registered state only: the line of an entry behind
+    /// the head that has not yet asked for ownership, held
+    /// until i_rfo_take
+    o_rfo_v   : output logic        ,
+    /// See o_rfo_v.
+    o_rfo_line: output pma_pkg::Line,
+    /// See o_rfo_v.
+    i_rfo_take: input  logic        ,
+
     /// No entry: every committed store is visible; what
     /// FENCE and the other draining ops wait for
     o_ordering_empty: output logic,
@@ -107,7 +118,15 @@ pub module sb::<CFG: core_cfg> (
         return if s >= QN ? {~t[QTW - 1], (s - QN) as QIW} : {t[QTW - 1], s as QIW};
     }
 
-    let cnt: logic<32> = if head_q[QTW - 1] == tail_q[QTW - 1] ? (tail_q[QIW - 1:0] as 32) - (head_q[QIW - 1:0] as 32) : QN - (head_q[QIW - 1:0] as 32) + (tail_q[QIW - 1:0] as 32);
+    // Entries from b up to a; past QN when a is behind b.
+    function sb_dist (
+        a: input logic<QTW>,
+        b: input logic<QTW>,
+    ) -> logic<32> {
+        return if a[QTW - 1] == b[QTW - 1] ? (a[QIW - 1:0] as 32) - (b[QIW - 1:0] as 32) : QN - (b[QIW - 1:0] as 32) + (a[QIW - 1:0] as 32);
+    }
+
+    let cnt: logic<32> = sb_dist(tail_q, head_q);
     let hix: logic<QIW> = head_q[QIW - 1:0];
     assign o_credit = (if QN - cnt >: PUSH_W ? PUSH_W : QN - cnt) as SB_CREDIT_W;
 
@@ -237,6 +256,21 @@ pub module sb::<CFG: core_cfg> (
     }
     assign o_ordering_empty = cnt == 0;
 
+    // A committed store will be drained, so its line can be owned before
+    // it reaches the head: the misses of the lines behind the head overlap
+    // instead of running one at a time. pre_q stays at least one entry
+    // past the head. The youngest entry may still merge, so it is offered
+    // only once a younger one exists, and a full line is skipped: it drains
+    // by write-through without ownership.
+    var pre_q: logic<QTW>;
+    let pre_ok: logic      = sb_dist(pre_q, head_q) + 1 <: cnt;
+    let pre_fl: logic      = e_strb[pre_q[QIW - 1:0]] == '1;
+    let head_n: logic<QTW> = sb_adv(head_q, i_drain_ack as 32);
+    let pre_t : logic<QTW> = sb_adv(pre_q, (i_rfo_take || (pre_ok && pre_fl)) as 32);
+    let pre_d : logic<32>  = sb_dist(pre_t, head_n);
+    assign o_rfo_v    = pre_ok && !pre_fl;
+    assign o_rfo_line = e_line[pre_q[QIW - 1:0]];
+
     // ---- state ----
 
     // Each entry's next value applies this cycle's pushes in port order.
@@ -274,9 +308,11 @@ pub module sb::<CFG: core_cfg> (
         if_reset {
             head_q = '0;
             tail_q = '0;
+            pre_q  = 1;
         } else {
-            head_q = sb_adv(head_q, i_drain_ack as 32);
+            head_q = head_n;
             tail_q = sb_adv(tail_q, n_new);
+            pre_q  = if pre_d == 0 || pre_d >: QN ? sb_adv(head_n, 1) : pre_t;
         }
     }
 
@@ -306,6 +342,7 @@ pub module sb::<CFG: core_cfg> (
         o_perf.full       = cnt == QN;
         o_perf.urgent     = o_drain_urgent;
         o_perf.drain      = i_drain_ack;
+        o_perf.rfo        = i_rfo_take;
         o_perf.push_multi = (pv & (pv - 1)) != '0;
         o_perf.merge_same = |ms;
     }

@@ -112,6 +112,13 @@ pub module dcache::<CFG: core_cfg> #(
     /// See i_drain_v.
     i_drain_urgent: input  logic        ,
     o_drain_ack   : output logic        ,
+    /// A line of the sb behind the head, held until
+    /// o_rfo_take; read for ownership like a prefetch
+    i_rfo_v       : input  logic        ,
+    /// See i_rfo_v.
+    i_rfo_line    : input  pma_pkg::Line,
+    /// See i_rfo_v.
+    o_rfo_take    : output logic        ,
 
     /// This cycle's invalidates and recall probe (held until
     /// o_probe_ack, or until the writeback it causes)
@@ -306,16 +313,21 @@ pub module dcache::<CFG: core_cfg> #(
         np_q.tag.rob.idx  = rob[ROB_TAG_W - 2:0];
     }
     // A prefetch takes the last port in a cycle it is free. It looks its line
-    // up like a load but reads no bank and is answered to no one.
+    // up like a load but reads no bank and is answered to no one. An sb read
+    // for ownership goes first: its store is committed, so the line will be
+    // written.
     const PFP: u32 = MW - 1;
     var pf_v   : logic        ;
     var pf_line: pma_pkg::Line;
     var pf_req : MemReq       ;
-    let pf_go  : logic = CFG::PF_EN && pf_v && !i_req_valid[PFP] && !(PFP == HEAD_PORT && np_any);
+    let pf_free: logic = !i_req_valid[PFP] && !(PFP == HEAD_PORT && np_any);
+    let rfo_go : logic = i_rfo_v && pf_free;
+    let pf_go  : logic = rfo_go || (CFG::PF_EN && pf_v && pf_free);
+    assign o_rfo_take = rfo_go;
     always_comb {
         pf_req           = 0 as MemReq;
         pf_req.cls       = MemCls::LOAD;
-        pf_req.pa        = {pf_line, 6'd0};
+        pf_req.pa        = {if rfo_go ? i_rfo_line : pf_line, 6'd0};
         pf_req.tag.rob_v = 1'b0;
     }
     var a_pf: logic [MW];
@@ -693,6 +705,7 @@ pub module dcache::<CFG: core_cfg> #(
     var s1_pre : logic     [MW];
     var s1_race: logic     [MW];
     var s1_pf  : logic     [MW]; // a prefetch
+    var s1_pfx : logic     [MW]; // the prefetch is an sb read for ownership
     var s1_pfl : logic     [MW]; // the hit way was prefetched and is unused
     var s1_ad  : logic     [MW]; // decided in A: s1_ar is the response
     var resp_q : MemResp   [MW];
@@ -780,8 +793,9 @@ pub module dcache::<CFG: core_cfg> #(
     // dropped.
     var mshr_free2: logic;
     let pf_s      : logic = s1_pf[PFP];
+    let pf_x      : logic = s1_pfx[PFP];
     let pf_race   : logic = pf_s && (s1_race[PFP] || coh_hit(v_line[PFP], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line));
-    let pf_cached : logic = pf_s && !pf_race && (s1_hit[PFP] || lk_hit[PFP]);
+    let pf_cached : logic = pf_s && !pf_race && ((s1_hit[PFP] && (!pf_x || s1_excl[PFP])) || lk_hit[PFP]);
     let pf_cand   : logic = pf_s && !pf_race && !pf_cached && !lk_full[PFP] && mshr_free2 && !(cmo_blk && v_line[PFP] == sl_line);
     let pf_win    : logic = pf_cand && v_cand == '0 && !d_cand;
 
@@ -796,7 +810,7 @@ pub module dcache::<CFG: core_cfg> #(
     }
     let alloc_v   : logic            = d_win || v_cand != '0 || pf_win;
     let alloc_xl  : logic            = (v_new & v_xl) != '0;
-    let alloc_rfo : logic            = d_win || alloc_xl;
+    let alloc_rfo : logic            = d_win || alloc_xl || (pf_win && pf_x);
     let alloc_crit: logic        <3> = if d_win ? 3'd0 : tree_onehot_mux::<MW, 3>(p_win, v_dw);
     let up_any    : logic            = v_up != '0;
     let up_line   : pma_pkg::Line    = if up_any ?
@@ -931,8 +945,8 @@ pub module dcache::<CFG: core_cfg> #(
             i_tr_line : tr_line              ,
             o_pf_v    : pf_v                 ,
             o_pf_line : pf_line              ,
-            i_take    : pf_go                ,
-            i_fb_alloc: pf_win               ,
+            i_take    : pf_go && !rfo_go     ,
+            i_fb_alloc: pf_win && !pf_x      ,
             i_fb_use  : (v_late | v_pfh) != '0,
             i_fb_late : v_late != '0         ,
             o_dlo     : pf_dlo               ,
@@ -1054,7 +1068,7 @@ pub module dcache::<CFG: core_cfg> #(
         i_alloc_crit: alloc_crit     ,
         i_alloc_rfo : alloc_rfo      ,
         i_alloc_xl  : alloc_xl       ,
-        i_alloc_pf  : pf_win         ,
+        i_alloc_pf  : pf_win && !pf_x,
         i_up_v      : up_v           ,
         i_up_line   : up_line        ,
         i_up_xl     : up_any         ,
@@ -1149,6 +1163,7 @@ pub module dcache::<CFG: core_cfg> #(
                 s1_v[p]  = 1'b0;
                 s1_ad[p] = 1'b0;
                 s1_pf[p] = 1'b0;
+                s1_pfx[p] = 1'b0;
                 resp_q[p].valid = 1'b0;
             }
         } else {
@@ -1226,6 +1241,7 @@ pub module dcache::<CFG: core_cfg> #(
                 s1_race[p] = coh_hit(a_line[p], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line);
                 s1_ad[p]   = p == HEAD_PORT && (sx_v || h_nf);
                 s1_pf[p]   = a_pf[p];
+                s1_pfx[p]  = a_pf[p] && rfo_go;
                 s1_pfl[p]  = (tc_hv[p] & tc_pf[p]) != 4'd0;
                 s1_ar[p]   = h_ar;
             }
@@ -1297,16 +1313,18 @@ pub module dcache::<CFG: core_cfg> #(
         o_perf.ev_skid     = sk_q.valid && mshr_ev.valid;
         o_perf.pf_cand     = pf_cn != 2'd0;
         o_perf.pf_qful     = pf_qf;
-        o_perf.pf_inject   = pf_go;
-        o_perf.pf_drop_hit = pf_cached;
-        o_perf.pf_drop_bsy = pf_s && !pf_race && !pf_cached && !pf_win;
-        o_perf.pf_alloc    = pf_win;
+        o_perf.pf_inject   = pf_go && !rfo_go;
+        o_perf.pf_drop_hit = pf_cached && !pf_x;
+        o_perf.pf_drop_bsy = pf_s && !pf_x && !pf_race && !pf_cached && !pf_win;
+        o_perf.pf_alloc    = pf_win && !pf_x;
         o_perf.pf_useful   = (v_late | v_pfh) != '0;
         o_perf.pf_late     = v_late != '0;
         o_perf.pf_unused   = launch && v_valid && v_hv == 4'd0 && tc_pf[TC_V][vic];
         o_perf.pf_dlo      = pf_dlo;
         o_perf.pf_dhi      = pf_dhi;
         o_perf.pf_slow     = pf_slw;
+        o_perf.rfo_alloc   = pf_win && pf_x;
+        o_perf.rfo_drop    = pf_cached && pf_x;
     }
     #[ifdef(HELIODOR_CHK)]
     {
