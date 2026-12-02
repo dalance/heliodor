@@ -1,8 +1,8 @@
 /// IEEE 754 single-precision floating-point square root
-/// Iterative digit-by-digit sqrt, radix-4 (two result bits per RUN cycle), so
-/// the combinational path is two chained 32-bit compare/subtracts instead of the
+/// Iterative digit-by-digit sqrt, two radix-4 steps (four result bits) per RUN cycle, so
+/// the combinational path is four chained 32-bit compare/subtracts instead of the
 /// former 27-deep unrolled chain. Bit-exact with the original digit-recurrence.
-/// Latency: 1 (capture + normalize + iter 0) + 13 (RUN, two iters each) + 1 (DONE) = 15.
+/// Latency: 1 (capture + normalize + iter 0) + 7 (RUN, 13 radix-4 steps, two per cycle) + 1 (DONE) = 9.
 pub module fp_sqrt_s (
     clk: input clock,
     rst: input reset,
@@ -34,20 +34,20 @@ pub module fp_sqrt_s (
     var reg_special_result: logic<32>;
     var reg_special_fflags: logic<5> ;
 
-    // Iteration state, advanced two digits per RUN cycle.
+    // Iteration state, advanced up to four digits per RUN cycle.
     var it_q  : logic<27>; // running result digits
     var it_rem: logic<32>; // running remainder
     var it_rad: logic<27>; // radicand shift register (2 bits consumed per step)
 
     assign o_busy = state != State::IDLE;
 
-    // 13 RUN cycles (two digits each = 26, + iter 0 in IDLE = 27) then DONE — 15 total.
+    // Index of the last radix-4 step (13 steps = 26 digits, + iter 0 in IDLE = 27).
     const RUN_LAST: logic<5> = 5'd12;
 
     // ====================================================================
     // Setup: unpack/classify the live operand, normalize, form the radicand
     // and result exponent, and perform the FIRST sqrt iteration (folded into
-    // IDLE so RUN runs an even 26 iterations at two per cycle). Combinational
+    // IDLE so RUN runs whole radix-4 steps). Combinational
     // off i_a; sampled into reg_*/it_* when IDLE accepts a job.
     // ====================================================================
     var su_is_special    : logic    ;
@@ -168,7 +168,7 @@ pub module fp_sqrt_s (
     }
 
     // ====================================================================
-    // Two digit-by-digit iterations per RUN cycle (radix-4). Each step takes
+    // One radix-4 step: two digit-by-digit iterations. Each step takes
     // the next 2 radicand bits, trial-subtracts (q<<2)|1, and shifts one
     // result bit into q (the radicand register is consumed top-first).
     // ====================================================================
@@ -200,6 +200,38 @@ pub module fp_sqrt_s (
         nxt_rem = if ge2 ? rem_sh2 - trial2 : rem_sh2;
         nxt_q   = {q1[25:0], ge2};
         nxt_rad = {rad1[24:0], 2'b00};
+    }
+
+    // A second radix-4 step chained in the same cycle. An odd step
+    // count ends with a cycle that takes only the first.
+    var nx2_q  : logic<27>;
+    var nx2_rem: logic<32>;
+    var nx2_rad: logic<27>;
+
+    always_comb {
+        // step 1
+        var rem_sh1: logic<32>;
+        var trial1 : logic<32>;
+        var ge1    : logic    ;
+        var q1     : logic<27>;
+        var rem1   : logic<32>;
+        var rad1   : logic<27>;
+        rem_sh1 = {nxt_rem[29:0], nxt_rad[26:25]};
+        trial1  = {3'd0, nxt_q, 2'b01};
+        ge1     = rem_sh1 >= trial1;
+        rem1    = if ge1 ? rem_sh1 - trial1 : rem_sh1;
+        q1      = {nxt_q[25:0], ge1};
+        rad1    = {nxt_rad[24:0], 2'b00};
+        // step 2
+        var rem_sh2: logic<32>;
+        var trial2 : logic<32>;
+        var ge2    : logic    ;
+        rem_sh2 = {rem1[29:0], rad1[26:25]};
+        trial2  = {3'd0, q1, 2'b01};
+        ge2     = rem_sh2 >= trial2;
+        nx2_rem = if ge2 ? rem_sh2 - trial2 : rem_sh2;
+        nx2_q   = {q1[25:0], ge2};
+        nx2_rad = {rad1[24:0], 2'b00};
     }
 
     // ====================================================================
@@ -297,8 +329,8 @@ pub module fp_sqrt_s (
     }
 
     // ====================================================================
-    // FSM: capture + normalize + iter 0 (IDLE), two sqrt iterations per RUN
-    // cycle, present the result (DONE).
+    // FSM: capture + normalize + iter 0 (IDLE), up to four sqrt iterations per
+    // RUN cycle, present the result (DONE).
     // ====================================================================
     always_ff (clk, rst) {
         if_reset {
@@ -338,13 +370,20 @@ pub module fp_sqrt_s (
                     }
                 }
                 State::RUN: {
-                    it_q   = nxt_q;
-                    it_rem = nxt_rem;
-                    it_rad = nxt_rad;
                     if count == RUN_LAST {
+                        it_q   = nxt_q;
+                        it_rem = nxt_rem;
+                        it_rad = nxt_rad;
                         state = State::DONE;
                     } else {
-                        count = count + 5'd1;
+                        it_q   = nx2_q;
+                        it_rem = nx2_rem;
+                        it_rad = nx2_rad;
+                        if count + 5'd1 == RUN_LAST {
+                            state = State::DONE;
+                        } else {
+                            count = count + 5'd2;
+                        }
                     }
                 }
                 State::DONE: {

@@ -740,3 +740,13 @@ FP を増やすと `cut_rob` が残る (bwaves 62 %)。bwaves の主区間では
 日常セット (`lite_mset` 比): 6 本 +0.77 % (GemsFDTD +9.9 %、soplex +4.1 %、sphinx3 +3.2 %、libquantum +2.6 %、leslie3d −1.9 %)、8 本 +0.73 % (GemsFDTD +15.7 %、bwaves −5.0 %、leslie3d −3.2 %)。6 本を採用した。bwaves は 1 セットに 5 本以上集まる形で、L1 の連想度が上限になる。W4 は 4 本のまま。
 
 test_lsu は W2 の EXCL_FAIL のカバレッジが落ちたので h0 の seed を変えた。軽いゲートと default (874/0) を全て通過: N=1 boot 10,392,723、lockstep 10,392,809 (hash 不変)、litmus N=4 4,358,132、N=2 13,851,426、hvlinux 14,416,023。
+
+### 20.8 FDIV/FSQRT を 1 サイクル 4 ビットに (2026-12-02)
+
+zeusmp と gromacs は ROB 先頭の DIV/FDIV 待ち (cpi.long) が 26-31 % を占める。FP の除算と平方根の葉 (`fp_divider`、`fp_divider_s`、`fp_sqrt`、`fp_sqrt_s`) は 1 サイクルに radix-4 の段を 1 つ (2 ビット) まわしていた。これを 2 段 (4 ビット) にした。段の数が奇数のときは最後のサイクルで 1 段だけ使う。遅延は倍精度の除算が 29 → 16 cy、平方根が 30 → 16 cy、単精度はどちらも 15 → 9 cy。計算は同じ restoring の段を並べただけなので結果はビット単位で変わらない。
+
+synth (sky130): `fp_divider` の面積 84,823 → 96,883 µm² (+14 %)。最長経路は fflags 側の 6.88 ns のままで、2 段直列の反復段はそれより短い。周期の床 `fp_adder` (14.17 ns) の半分以下なので、SRT やキャリーセーブ剰余は要らない。
+
+日常セット (`lite_m6` 比): 全体 +1.69 % (CFP +2.9 %、CINT ±0)。zeusmp +19.4 %、gromacs +12.8 %、leslie3d +5.4 %、soplex +4.5 %、bwaves +3.9 %、povray +2.1 %。
+
+軽いゲートと default (874/0) を全て通過し、サイクル数は全て前と同じ (boot では FDIV/FSQRT がほとんど走らない): N=1 boot 10,392,723、lockstep 10,392,809 (hash 不変)、litmus N=4 4,358,132、N=2 13,851,426、hvlinux 14,416,023。

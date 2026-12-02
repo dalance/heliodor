@@ -1,8 +1,8 @@
 /// IEEE 754 double-precision floating-point divider
-/// Iterative restoring divider, radix-4 (two quotient bits per RUN cycle), so
-/// the combinational path is two chained 64-bit subtract/compares instead of the
+/// Iterative restoring divider, two radix-4 steps (four quotient bits) per RUN cycle, so
+/// the combinational path is four chained 64-bit subtract/compares instead of the
 /// former 55-deep unrolled chain. Bit-exact with the original restoring math.
-/// Latency: 1 (capture + normalize + iter 0) + 27 (RUN, two iters each) + 1 (DONE) = 29.
+/// Latency: 1 (capture + normalize + iter 0) + 14 (RUN, 27 radix-4 steps, two per cycle) + 1 (DONE) = 16.
 pub module fp_divider (
     clk: input clock,
     rst: input reset,
@@ -38,14 +38,14 @@ pub module fp_divider (
     var reg_special_result: logic<64>;
     var reg_special_fflags: logic<5> ;
 
-    // Iteration state, advanced two restoring-division steps per RUN cycle.
+    // Iteration state, advanced up to two radix-4 steps per RUN cycle.
     var it_rem : logic<64>; // running remainder
     var it_quot: logic<56>; // running quotient (bit 55 set at init, 54..0 shifted in)
 
     // Busy while RUN or DONE — caller must not re-dispatch until o_valid.
     assign o_busy = state != State::IDLE;
 
-    // 27 RUN cycles (two quotient bits each) then DONE — 29 total.
+    // Index of the last radix-4 step (27 steps, two per RUN cycle).
     const RUN_LAST: logic<6> = 6'd26;
 
     // Overflow result per rounding mode (IEEE/RISC-V): RNE/RMM -> inf,
@@ -230,7 +230,7 @@ pub module fp_divider (
     }
 
     // ====================================================================
-    // Two restoring-division steps per RUN cycle (radix-4). Each step shifts
+    // One radix-4 step: two restoring-division steps. Each step shifts
     // the remainder left, conditionally subtracts the divisor, and emits one
     // quotient bit; the two bits shift into the low 54 bits of it_quot (bit 55
     // is the pre-loop bit and is preserved).
@@ -251,6 +251,26 @@ pub module fp_divider (
         b2       = r2 >= {11'd0, reg_sig_b};
         nxt_rem  = if b2 ? r2 - {11'd0, reg_sig_b} : r2;
         nxt_quot = {it_quot[55], it_quot[52:0], b1, b2};
+    }
+
+    // A second radix-4 step chained in the same cycle. An odd step
+    // count ends with a cycle that takes only the first.
+    var nx2_rem : logic<64>;
+    var nx2_quot: logic<56>;
+
+    always_comb {
+        var r1      : logic<64>;
+        var b1      : logic    ;
+        var r1b     : logic<64>;
+        var r2      : logic<64>;
+        var b2      : logic    ;
+        r1       = {nxt_rem[62:0], 1'b0};
+        b1       = r1 >= {11'd0, reg_sig_b};
+        r1b      = if b1 ? r1 - {11'd0, reg_sig_b} : r1;
+        r2       = {r1b[62:0], 1'b0};
+        b2       = r2 >= {11'd0, reg_sig_b};
+        nx2_rem  = if b2 ? r2 - {11'd0, reg_sig_b} : r2;
+        nx2_quot = {nxt_quot[55], nxt_quot[52:0], b1, b2};
     }
 
     // ====================================================================
@@ -355,7 +375,7 @@ pub module fp_divider (
     }
 
     // ====================================================================
-    // FSM: capture + normalize + iter 0 (IDLE), two restoring-division
+    // FSM: capture + normalize + iter 0 (IDLE), up to four restoring-division
     // iterations per RUN cycle, present the result (DONE).
     // ====================================================================
     always_ff (clk, rst) {
@@ -400,12 +420,18 @@ pub module fp_divider (
                     }
                 }
                 State::RUN: {
-                    it_rem  = nxt_rem;
-                    it_quot = nxt_quot;
                     if count == RUN_LAST {
+                        it_rem  = nxt_rem;
+                        it_quot = nxt_quot;
                         state = State::DONE;
                     } else {
-                        count = count + 6'd1;
+                        it_rem  = nx2_rem;
+                        it_quot = nx2_quot;
+                        if count + 6'd1 == RUN_LAST {
+                            state = State::DONE;
+                        } else {
+                            count = count + 6'd2;
+                        }
                     }
                 }
                 State::DONE: {
