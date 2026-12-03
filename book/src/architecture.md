@@ -83,7 +83,7 @@ units follow one contract, so adding a unit does not change the scheduler.
 | `tlb`, `ptw` | Translation lookaside buffers (instruction and data) and Sv39 page-table walkers, including the two-stage walk of the hypervisor extension. |
 | `pmp_check` | Physical memory protection. |
 | `pma_pkg` | Physical memory attribute table (`PMA_REGIONS`); every physical address decode in the core and the SoC goes through it. |
-| `l2cache` | Shared 128 KiB, 4-way L2 with a coherence directory (sharer mask and owner per line). Its tag and directory words go through one pipelined tag port, and its data arrays are banks that read all four ways in parallel. |
+| `l2cache` | Shared 512 KiB (by default), 4-way L2 with a coherence directory (sharer mask and owner per line). Its tag and directory words go through one pipelined tag port, and its data arrays are banks that read all four ways in parallel. |
 | `mem_ctrl` | The coherent home node. It serves each hart's data and instruction read slots, recalls lines owned by other harts, performs the home side of cache-block operations, buffers writes, and drives the AXI4 master port. |
 | `memory_bus` | Arbitrates the memory-mapped device accesses (CLINT, PLIC, UART, debug memory) of all harts. |
 

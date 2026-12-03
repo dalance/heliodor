@@ -60,8 +60,9 @@ Each constant is read only by the module that owns it (and by `core_types`).
 | `TRIG_N` | `trig_unit` | 2 | 4 | Sdtrig triggers |
 | `PRED_META_W`, `PRED_CKPT_W` | `bpu` | 17, 68 | 27, 69 | Widths of the opaque predictor metadata and checkpoint; `bpu` checks its layout against them |
 
-The L1 cache sizes (32 KiB instruction, 16 KiB data) and the L2 size (128 KiB)
-are fixed by the cache modules, not by the configuration package.
+The L1 cache sizes (32 KiB instruction, 16 KiB data) are fixed by the cache
+modules, not by the configuration package. The L2 size is the SoC parameter
+`L2_IDX_W`, log2 of its sets of four 64-byte ways (11, 512 KiB, by default).
 
 The physical address width is not part of the core configuration either. It is
 the constant `PALEN` of `pma_pkg` (40 bits) and applies to every configuration;

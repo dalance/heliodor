@@ -800,3 +800,11 @@ L2 を 512 KB にしたオラクルで leslie3d_0_176903 が約 22 万サイク�
 日常セット (`lite_keep` 比): 全体 +0.21 % (CFP +0.35 %、CINT +0.00 %)。bwaves +3.48 %、leslie3d +2.40 %。最も下がったのは omnetpp の −0.24 %。
 
 軽いゲートと default (874/0) を全て通過した: N=1 boot 10.36M (量子化後は不変)、lockstep 10,359,810 (hash 60e504ab77 不変)、litmus N=4 4,340,781、N=2 13,828,327、hvlinux 14,318,504。系列の最後の N=4 boot と W4 N=2 が必須である。
+
+### 20.13 L2 を 512 KB に (2026-12-03)
+
+bwaves の遅さは L2 128 KB の容量不足だった (bwaves_0_14219 は L1 MPKI 364、ロードの 35 % がミス、2 MB にしても 512 KB と変わらない)。一般的なコアの L2 は 1 コアあたり 256 KB から 1 MB で、複数 hart で共有する 128 KB は小さい。l2cache に `IDX_W` (set 数の log2) を足し、SoC パラメータ `L2_IDX_W` で渡す。既定は 11 (2048 set、512 KB、ユーザ決定)。tag は PA[PA_W-1:IDX_W+6]。L2 の SRAM はデータで 4 倍になり、tag は 2 ビット狭くなる。
+
+日常セット (`lite_set3` 比): 全体 +5.01 % (CFP +7.35 %、CINT +1.77 %)。bwaves +136 %、zeusmp +11 %、mcf +9.0 %、dealII +8.2 %、astar +3.7 %。下がったベンチはない。
+
+軽いゲートと default (874/0) を全て通過した: N=1 boot 10.31M、lockstep 10,304,441 (hash 60e504ab77 不変)、litmus N=4 4,340,781、N=2 13,816,097、hvlinux 14,275,012。系列の最後の N=4 boot と W4 N=2 が必須である。
