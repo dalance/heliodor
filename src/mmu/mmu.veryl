@@ -417,12 +417,10 @@ pub module mmu #(
     var pte_ppn: logic<44>;
 
     // PTE fields
-    let pte_v: logic = pte[0];
     let pte_r: logic = pte[1];
     let pte_w: logic = pte[2];
     let pte_x: logic = pte[3];
     let pte_u: logic = pte[4];
-    let pte_a: logic = pte[6];
     let pte_d: logic = pte[7];
     // Physical address construction
     var pa: logic<64>;
@@ -594,9 +592,80 @@ pub module mmu #(
     let vs_ad_ok : logic = in_a && (!ts_is_store || in_d);
     let vs_perm_ok: logic = vs_rwx_ok && vs_u_ok && vs_ad_ok;
 
+    // TLB fills. The payload arrays are written by the reset-less block below,
+    // gated by these strobes; the FSM sets the valid bits and advances the
+    // replacement pointers on the same strobes. The FSM takes no transition on
+    // SFENCE, nor on a redirect outside IDLE/DONE/WRITE_AD/TS_DONE.
+    let fsm_hold: logic = i_sfence || (i_redirect && state != State::IDLE && state != State::DONE && state != State::WRITE_AD && state != State::TS_DONE);
+    let tlb_fill: logic = !fsm_hold && state == State::DONE;
+    // A G-stage leaf that completes a two-stage walk fills the V=1 TLB with the
+    // host PA and the smaller of the VS and G page sizes.
+    var g_leaf_ok : logic    ;
+    var g_leaf_hpa: logic<64>;
+    var g_leaf_lvl: logic<2> ;
+    always_comb {
+        g_leaf_ok  = 1'b0;
+        g_leaf_hpa = {8'd0, in_ppn, g_in_gpa[11:0]};
+        g_leaf_lvl = 2'd0;
+        case state {
+            State::GST_L2: {
+                g_leaf_ok  = in_v && in_leaf && g_perm_ok && in_ppn[17:0] == 18'd0;
+                g_leaf_hpa = {8'd0, in_ppn[43:18], g_in_gpa[29:0]};
+                g_leaf_lvl = vs_leaf_lvl;
+            }
+            State::GST_L1: {
+                g_leaf_ok  = in_v && in_leaf && g_perm_ok && in_ppn[8:0] == 9'd0;
+                g_leaf_hpa = {8'd0, in_ppn[43:9], g_in_gpa[20:0]};
+                g_leaf_lvl = if vs_leaf_lvl == 2'd0 ? 2'd0 : 2'd1;
+            }
+            State::GST_L0: {
+                g_leaf_ok = in_v && in_leaf && g_perm_ok;
+            }
+            default: {}
+        }
+    }
+    let v1_fill: logic = !fsm_hold && i_ptw_valid && g_leaf_ok && g_after_fin && ts_fill_ok;
+
+    always_ff (clk) {
+        if tlb_fill {
+            // Use latched walk VA, not the (possibly drifted)
+            // current i_vaddr's vpn_full. See walk_vpn_full
+            // declaration for the v4 Linux stub bug context.
+            tlb_vpn[tlb_replace_idx]    = walk_vpn_full;
+            tlb_ppn[tlb_replace_idx]    = leaf_pte_ppn;
+            tlb_perm_r[tlb_replace_idx] = pte_r;
+            // Fold D bit into TLB write permission so that a
+            // cached leaf with W=1 but D=0 still faults on store,
+            // letting software set D and sfence to retry.
+            tlb_perm_w[tlb_replace_idx] = pte_w && pte_d;
+            tlb_perm_x[tlb_replace_idx] = pte_x;
+            tlb_perm_u[tlb_replace_idx] = pte_u;
+            tlb_level[tlb_replace_idx]  = leaf_level;
+            // P9.5: tag with the walk's ASID + the leaf's global bit.
+            tlb_asid[tlb_replace_idx]   = walk_asid;
+            tlb_global[tlb_replace_idx] = leaf_global;
+            // P10 Svpbmt: cache the NC/IO memory type. pte holds the leaf
+            // PTE; PBMT 01/10 → non-cacheable (only when PBMTE enables it).
+            tlb_unc[tlb_replace_idx]    = i_pbmte && (pte[62:61] == 2'b01 || pte[62:61] == 2'b10);
+        }
+        if v1_fill {
+            v1_vpn[v1_repl]    = ts_gva[38:12];
+            v1_vmid[v1_repl]   = ts_vmid;
+            v1_asid[v1_repl]   = ts_vs_asid;
+            v1_global[v1_repl] = vs_leaf_g;
+            v1_level[v1_repl]  = g_leaf_lvl;
+            v1_ppn[v1_repl]    = g_leaf_hpa[55:12];
+            v1_r[v1_repl]      = vs_leaf_r && in_r;
+            v1_w[v1_repl]      = (vs_leaf_w && vs_leaf_d) && (in_w && in_d);
+            v1_x[v1_repl]      = vs_leaf_x && in_x;
+            v1_u[v1_repl]      = vs_leaf_u;
+        }
+    }
+
     always_ff (clk, rst) {
         if_reset {
             state           = State::IDLE;
+            ptw_addr_reg    = '0;
             pte             = '0;
             leaf_level      = 2'd0;
             leaf_pte_ppn    = 44'd0;
@@ -683,6 +752,10 @@ pub module mmu #(
             // increment) at cy=0x2a83 / 0x2a8e.
             state = State::IDLE;
         } else {
+            if v1_fill {
+                v1_valid[v1_repl] = 1'b1;
+                v1_repl           = v1_repl + 5'd1;
+            }
             case state {
                 State::IDLE: {
                     if i_req && !i_no_walk && vm_enabled && !tlb_hit && !va_noncanonical {
@@ -908,27 +981,9 @@ pub module mmu #(
                     // Fill TLB immediately and return to IDLE.
                     // Don't wait for downstream stall — the TLB entry
                     // is valid regardless of icache/dcache state.
+                    // The payload is written by the tlb_fill block.
                     tlb_valid[tlb_replace_idx] = 1'b1;
-                    // Use latched walk VA, not the (possibly drifted)
-                    // current i_vaddr's vpn_full. See walk_vpn_full
-                    // declaration for the v4 Linux stub bug context.
-                    tlb_vpn[tlb_replace_idx]    = walk_vpn_full;
-                    tlb_ppn[tlb_replace_idx]    = leaf_pte_ppn;
-                    tlb_perm_r[tlb_replace_idx] = pte_r;
-                    // Fold D bit into TLB write permission so that a
-                    // cached leaf with W=1 but D=0 still faults on store,
-                    // letting software set D and sfence to retry.
-                    tlb_perm_w[tlb_replace_idx] = pte_w && pte_d;
-                    tlb_perm_x[tlb_replace_idx] = pte_x;
-                    tlb_perm_u[tlb_replace_idx] = pte_u;
-                    tlb_level[tlb_replace_idx]  = leaf_level;
-                    // P9.5: tag with the walk's ASID + the leaf's global bit.
-                    tlb_asid[tlb_replace_idx]   = walk_asid;
-                    tlb_global[tlb_replace_idx] = leaf_global;
-                    // P10 Svpbmt: cache the NC/IO memory type. pte holds the leaf
-                    // PTE; PBMT 01/10 → non-cacheable (only when PBMTE enables it).
-                    tlb_unc[tlb_replace_idx]    = i_pbmte && (pte[62:61] == 2'b01 || pte[62:61] == 2'b10);
-                    tlb_replace_idx             = tlb_replace_idx + 4'd1;
+                    tlb_replace_idx            = tlb_replace_idx + 4'd1;
                     state                       = State::IDLE;
                 }
                 State::FAULT: {
@@ -971,22 +1026,6 @@ pub module mmu #(
                                 let g_hpa: logic<64> = {8'd0, in_ppn[43:18], g_in_gpa[29:0]};
                                 if g_after_fin {
                                     ts_hpa = g_hpa;
-                                    if ts_fill_ok {
-                                        // G gigapage: effective level = min(VS, 2) = VS.
-                                        let eff_lvl: logic<2> = vs_leaf_lvl;
-                                        v1_valid[v1_repl]  = 1'b1;
-                                        v1_vpn[v1_repl]    = ts_gva[38:12];
-                                        v1_vmid[v1_repl]   = ts_vmid;
-                                        v1_asid[v1_repl]   = ts_vs_asid;
-                                        v1_global[v1_repl] = vs_leaf_g;
-                                        v1_level[v1_repl]  = eff_lvl;
-                                        v1_ppn[v1_repl]    = g_hpa[55:12];
-                                        v1_r[v1_repl]      = vs_leaf_r && in_r;
-                                        v1_w[v1_repl]      = (vs_leaf_w && vs_leaf_d) && (in_w && in_d);
-                                        v1_x[v1_repl]      = vs_leaf_x && in_x;
-                                        v1_u[v1_repl]      = vs_leaf_u;
-                                        v1_repl            = v1_repl + 5'd1;
-                                    }
                                     state  = State::TS_DONE;
                                 } else {
                                     ptw_addr_reg = g_hpa;
@@ -1012,22 +1051,6 @@ pub module mmu #(
                                 let g_hpa: logic<64> = {8'd0, in_ppn[43:9], g_in_gpa[20:0]};
                                 if g_after_fin {
                                     ts_hpa = g_hpa;
-                                    if ts_fill_ok {
-                                        // G megapage: effective level = min(VS, 1).
-                                        let eff_lvl: logic<2> = if vs_leaf_lvl == 2'd0 ? 2'd0 : 2'd1;
-                                        v1_valid[v1_repl]  = 1'b1;
-                                        v1_vpn[v1_repl]    = ts_gva[38:12];
-                                        v1_vmid[v1_repl]   = ts_vmid;
-                                        v1_asid[v1_repl]   = ts_vs_asid;
-                                        v1_global[v1_repl] = vs_leaf_g;
-                                        v1_level[v1_repl]  = eff_lvl;
-                                        v1_ppn[v1_repl]    = g_hpa[55:12];
-                                        v1_r[v1_repl]      = vs_leaf_r && in_r;
-                                        v1_w[v1_repl]      = (vs_leaf_w && vs_leaf_d) && (in_w && in_d);
-                                        v1_x[v1_repl]      = vs_leaf_x && in_x;
-                                        v1_u[v1_repl]      = vs_leaf_u;
-                                        v1_repl            = v1_repl + 5'd1;
-                                    }
                                     state  = State::TS_DONE;
                                 } else {
                                     ptw_addr_reg = g_hpa;
@@ -1049,22 +1072,6 @@ pub module mmu #(
                             let g_hpa: logic<64> = {8'd0, in_ppn, g_in_gpa[11:0]};
                             if g_after_fin {
                                 ts_hpa = g_hpa;
-                                if ts_fill_ok {
-                                    // G 4KB leaf: effective level = min(VS, 0) = 0.
-                                    let eff_lvl: logic<2> = 2'd0;
-                                    v1_valid[v1_repl]  = 1'b1;
-                                    v1_vpn[v1_repl]    = ts_gva[38:12];
-                                    v1_vmid[v1_repl]   = ts_vmid;
-                                    v1_asid[v1_repl]   = ts_vs_asid;
-                                    v1_global[v1_repl] = vs_leaf_g;
-                                    v1_level[v1_repl]  = eff_lvl;
-                                    v1_ppn[v1_repl]    = g_hpa[55:12];
-                                    v1_r[v1_repl]      = vs_leaf_r && in_r;
-                                    v1_w[v1_repl]      = (vs_leaf_w && vs_leaf_d) && (in_w && in_d);
-                                    v1_x[v1_repl]      = vs_leaf_x && in_x;
-                                    v1_u[v1_repl]      = vs_leaf_u;
-                                    v1_repl            = v1_repl + 5'd1;
-                                }
                                 state  = State::TS_DONE;
                             } else {
                                 ptw_addr_reg = g_hpa;
