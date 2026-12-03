@@ -89,6 +89,33 @@ veryl test --ignored --test test_spec_ --format json > new.json
 python3 test/spec/report.py --base old.json test/spec/out/lite_pts new.json
 ```
 
+### Quick-set figures
+
+These are from the quick set, not the full set of SimPoint points, so they are a
+rough excerpt: a SimPoint-based estimate with two intervals per workload and one
+million measured instructions after one million of warmup. The core is the
+2-wide configuration with the default 512 KiB L2, and memory is the harness's
+fixed-latency model. The geomean of IPC is 0.959 over the 12 integer
+benchmarks, 1.100 over the 17 floating-point benchmarks and 1.039 over all 29.
+
+| Benchmark | IPC | Benchmark | IPC |
+|---|---|---|---|
+| 400.perlbench | 1.086 | 453.povray | 0.943 |
+| 401.bzip2 | 1.246 | 454.calculix | 1.599 |
+| 403.gcc | 0.943 | 456.hmmer | 1.318 |
+| 410.bwaves | 0.773 | 458.sjeng | 1.126 |
+| 416.gamess | 1.311 | 459.GemsFDTD | 1.506 |
+| 429.mcf | 0.334 | 462.libquantum | 1.652 |
+| 433.milc | 1.230 | 464.h264ref | 1.439 |
+| 434.zeusmp | 0.655 | 465.tonto | 1.075 |
+| 435.gromacs | 0.866 | 470.lbm | 0.858 |
+| 436.cactusADM | 0.831 | 471.omnetpp | 0.607 |
+| 437.leslie3d | 1.112 | 473.astar | 0.838 |
+| 444.namd | 1.305 | 481.wrf | 0.952 |
+| 445.gobmk | 0.982 | 482.sphinx3 | 1.785 |
+| 447.dealII | 1.583 | 483.xalancbmk | 0.803 |
+| 450.soplex | 1.048 |  | |
+
 ## Linux boots and litmus
 
 Cycles to the SBI shutdown (`x3 == 0xAA`) of the boots in
