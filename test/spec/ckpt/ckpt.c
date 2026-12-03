@@ -19,7 +19,8 @@
  * A page is captured before the first instruction of the window that reads
  * or writes it executes (the address is decoded from the instruction and
  * the registers), so a store never shows through. A syscall's output buffer
- * is captured before the syscall and recorded after it.
+ * is captured before the syscall and recorded after it, and so is every
+ * captured page that mremap or mmap gives new contents.
  */
 #include <glib.h>
 #include <inttypes.h>
@@ -362,6 +363,25 @@ static void sys_entry(unsigned int vcpu, int64_t nr,
     }
 }
 
+/* mremap and mmap can give a captured page new contents: the page as it is
+ * after the syscall is recorded as the syscall's output. A page captured
+ * later is captured with its new contents. */
+static void remap_pages(Win *w, uint64_t va, uint64_t len)
+{
+    for (uint64_t p = va & ~(PAGE - 1); p < va + len; p += PAGE) {
+        if (!g_hash_table_contains(w->pages, &p)) {
+            continue;
+        }
+        g_autoptr(GByteArray) buf = g_byte_array_new();
+        if (!qemu_plugin_read_memory_vaddr(p, buf, PAGE)) {
+            continue;
+        }
+        uint64_t hdr[3] = { w->nsys, p, PAGE };
+        fwrite(hdr, 8, 3, w->sysmem);
+        fwrite(buf->data, 1, PAGE, w->sysmem);
+    }
+}
+
 static void sys_ret(unsigned int vcpu, int64_t nr, int64_t ret, void *ud)
 {
     if (nwin == 0) {
@@ -388,6 +408,9 @@ static void sys_ret(unsigned int vcpu, int64_t nr, int64_t ret, void *ud)
             uint64_t hdr[3] = { w->nsys, pend_va, len };
             fwrite(hdr, 8, 3, w->sysmem);
             fwrite(buf->data, 1, len, w->sysmem);
+        }
+        if ((nr == 216 || nr == 222) && ret >= 0) {
+            remap_pages(w, (uint64_t)ret, nr == 216 ? pend_args[2] : pend_args[1]);
         }
         w->nsys++;
     }
