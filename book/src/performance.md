@@ -14,30 +14,30 @@ freezes the cycle count and the retired-instruction count when the program write
 
 | Benchmark | Configuration | Cycles | Instructions | IPC |
 |---|---|---|---|---|
-| Dhrystone | 2-wide | 271,031 | 264,835 | 0.977 |
-| Dhrystone | 4-wide | 207,221 | 264,835 | 1.278 |
-| CoreMark | 2-wide | 341,194 | 343,861 | 1.008 |
-| CoreMark | 4-wide | 281,741 | 343,861 | 1.220 |
-| FP matrix multiply (`fpmm`) | 2-wide | 1,048,864 | 1,517,201 | 1.447 |
-| FP matrix multiply (`fpmm`) | 4-wide | 866,089 | 1,517,201 | 1.752 |
-| Sparse matrix-vector product (`spmv`) | 2-wide | 41,763 | 37,656 | 0.902 |
-| Sparse matrix-vector product (`spmv`) | 4-wide | 32,709 | 37,656 | 1.151 |
+| Dhrystone | 2-wide | 183,118 | 264,835 | 1.446 |
+| Dhrystone | 4-wide | 157,330 | 264,835 | 1.683 |
+| CoreMark | 2-wide | 240,835 | 343,861 | 1.428 |
+| CoreMark | 4-wide | 183,334 | 343,861 | 1.876 |
+| FP matrix multiply (`fpmm`) | 2-wide | 950,141 | 1,517,201 | 1.597 |
+| FP matrix multiply (`fpmm`) | 4-wide | 755,149 | 1,517,201 | 2.009 |
+| Sparse matrix-vector product (`spmv`) | 2-wide | 33,130 | 37,656 | 1.137 |
+| Sparse matrix-vector product (`spmv`) | 4-wide | 24,589 | 37,656 | 1.531 |
 
 CoreMark is the upstream EEMBC source, vendored under `test/c/coremark/`, built
 with `-O2 -march=rv64imafdc` and run for one iteration. The harness times the whole
 program, one-time setup included, so the steady state comes from a second image
 that runs 10 iterations (`coremark10`): the difference of the two runs is the cost
-of 9 iterations. Per iteration the 2-wide core takes 319,188 cycles for 329,214
-instructions (IPC 1.03) and the 4-wide core 261,449 cycles (IPC 1.26). The
+of 9 iterations. Per iteration the 2-wide core takes 208,036 cycles for 329,214
+instructions (IPC 1.58) and the 4-wide core 153,617 cycles (IPC 2.14). The
 frequency-independent figure is 10^6 divided by the cycles of one iteration:
-CoreMark/MHz is **3.13** for the 2-wide core and **3.82** for the 4-wide core.
+CoreMark/MHz is **4.81** for the 2-wide core and **6.51** for the 4-wide core.
 These are not official scores.
 
 A second build, `coremark_o3` (and `coremark_o3_10`), uses `-O3
 -march=rv64gc_zba_zbb_zbs`, closer to the conditions of published scores. Per
-iteration it retires 304,628 instructions in 398,409 cycles on the 2-wide core (IPC
-0.76, CoreMark/MHz 2.51) and in 326,160 cycles on the 4-wide core (IPC 0.93,
-CoreMark/MHz 3.07). `test/gates/perf_report.py` computes the steady state and the
+iteration it retires 304,628 instructions in 193,845 cycles on the 2-wide core (IPC
+1.57, CoreMark/MHz 5.16) and in 147,431 cycles on the 4-wide core (IPC 2.07,
+CoreMark/MHz 6.78). `test/gates/perf_report.py` computes the steady state and the
 cycle breakdown from the test output.
 
 `spmv` has few instructions and misses the cache on almost every load, so its IPC
