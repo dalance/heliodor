@@ -22,7 +22,7 @@ Each arch run's coverage file is folded into .build/cov_rtl/arch.dat and
 deleted, as each run writes a large one. `report` merges arch.dat and
 boot.dat and writes line and toggle summaries per source module
 (summary.txt, modules.json): a point counts as covered if any instance or
-specialization covered it, only design sources count (not tb/, src/v14/ or
+specialization covered it, only design sources count (not tb/ or
 Verilator's library), and modules under the thresholds are listed.
 """
 
@@ -162,8 +162,8 @@ def parse_dat(paths):
 
 def keep(path):
     """Design sources only: not the testbenches (harnesses, RVFI, perf
-    counters), the V14 core or Verilator's own library."""
-    return "/src/" in path and "/src/v14/" not in path
+    counters) or Verilator's own library."""
+    return "/src/" in path
 
 
 def report(a):

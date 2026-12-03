@@ -66,8 +66,8 @@ to run for a change.
 ## Repository layout
 
 ```
-src/        the core (src/core), caches (src/cache), MMU (src/mmu), peripherals (src/peripheral),
-            shared packages (src/pkg), and the frozen previous core (src/v14, not used by the SoC)
+src/        the core (src/core), caches (src/cache), MMU (src/mmu), peripherals (src/peripheral)
+            and shared packages (src/pkg)
 tb/         Veryl testbenches and harnesses
 sim/        Verilator wrappers
 cosim/      the spike co-simulation component

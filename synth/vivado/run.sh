@@ -46,11 +46,11 @@ esac
 out="$here/out/$target"
 mkdir -p "$out"
 
-# The design sources minus the frozen old core, plus the tb packages that the
+# The design sources, plus the tb packages that the
 # generated core_types refers to (cfg_bad, cfg_w4_sb8) and the boot memory map.
 files="$out/files.f"
 {
-    grep '/src/' "$root/heliodor.f" | grep -v '/src/v14/'
+    grep '/src/' "$root/heliodor.f"
     printf '%s\n' "$root/tb/cfg_bad.sv" "$root/tb/cfg_w4_sb8.sv" \
         "$root/tb/tb_platform_pkg.sv" "$here/syn_soc_w2.sv" "$here/syn_core.sv" "$here/syn_pmp.sv"
 } > "$files.in"

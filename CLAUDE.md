@@ -58,7 +58,6 @@ heliodor/
 ├── Veryl.toml              # Project configuration
 ├── src/
 │   ├── core/               # The core (configs W2 default, W4), shared blocks (decoder, FPU, CSR, VU), SoC
-│   ├── v14/                # Old core (v14_ prefix), frozen and kept for reference; no longer used by the SoC
 │   ├── cache/              # I-Cache / D-Cache / shared L2 / memory_bus
 │   ├── mmu/                # Sv39 MMU
 │   ├── peripheral/         # UART, CLINT, PLIC
@@ -153,8 +152,6 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   numbers are in `book/src/performance.md`. CoreMark runs ITERATIONS=1 with the upstream EEMBC
   sources vendored under `test/c/coremark/` (port layer: core_portme.*,
   start.S, link.ld; tohost at PA 0x80008000 → TOHOST_IDX 8192).
-  `tb/test_bench.veryl` is the old (V14) core's bench, kept but `#[ignore]` and
-  no longer tracked.
 - **SPEC CPU2006 (SimPoint)**: `test/spec/` (see its README; the suite, profiles
   and checkpoints are local and gitignored, never committed or shared). The quick
   set compares a change on 110 checkpoints in about an hour on four cores:
@@ -203,9 +200,9 @@ failed. The harness is `test_arch_common_harness` in
 W2 tests also run in lockstep against golden checkpoint files under
 `test/golden/arch/`. The tests are NOT `#[ignore]`, so they run as part of the
 default `veryl test`; `--test test_w2_rv64ui` just narrows the run. Edit the
-lists and rerun the generator rather than the generated files. The old-core
-arch modules still in `tb/test_arch_common.veryl` and `tb/test_arch_fp.veryl`
-duplicate these and are `#[ignore]`.
+lists and rerun the generator rather than the generated files. The older
+`test_arch_*` modules in `tb/test_arch_common.veryl` and `tb/test_arch_fp.veryl`
+run the same images on the default core and are `#[ignore]`.
 
 ## Running Tests on Verilator
 
