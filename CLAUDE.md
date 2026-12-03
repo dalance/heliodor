@@ -157,7 +157,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   set compares a change on 110 checkpoints in about an hour on four cores:
   ```bash
   python3 test/spec/gen_rtl.py --len 1000000 test/spec/out/ckpt_lite
-  VERYL_AOT_C_ASYNC=0 VERYL_BACKEND_DIAG=1 taskset -c 0-3 \
+  VERYL_AOT_C_ASYNC=0 taskset -c 0-3 \
     veryl test --ignored --test test_spec_ --format json > new.json
   python3 test/spec/report.py --base old.json test/spec/out/lite_pts new.json
   ```
@@ -253,6 +253,6 @@ gitignored. Add a new wrapper by copying one of the above and rewiring the ports
 - **Do NOT use `ps`** to check for running processes. The `ps` command does not work correctly inside the sandbox and produces misleading results (e.g., empty output even when processes are running). Instead, wait for command completion via the shell's return or use the timeout mechanism.
 - **Run long simulations outside the sandbox.** The sandbox kills detached `gcc`, so the
   cc backend's compiled `.so` may never land and the run silently falls back to a path
-  10-100x slower. For boots and N=4 runs use `VERYL_AOT_C_ASYNC=0 VERYL_BACKEND_DIAG=1
-  veryl test ... --format json` and check that the JSON reports `fell_back: 0`.
+  10-100x slower. For boots and N=4 runs use `VERYL_AOT_C_ASYNC=0 veryl test ...
+  --format json` and check that the JSON reports `fell_back: 0`.
   `--format json` holds all `$display` output until the test ends.

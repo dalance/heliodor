@@ -104,7 +104,7 @@ instructions themselves, so it is measured as it is.
 ```bash
 python3 test/spec/gen_rtl.py --len 1000000 $P/ckpt_lite     # the quick set
 python3 test/spec/gen_rtl.py $P/ckpt_full                   # the full set
-VERYL_AOT_C_ASYNC=0 VERYL_BACKEND_DIAG=1 taskset -c 0-3 \
+VERYL_AOT_C_ASYNC=0 taskset -c 0-3 \
   veryl test --ignored --test test_spec_ --format json > $P/run.json
 ```
 
