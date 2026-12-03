@@ -146,7 +146,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      and still deadlock here. Needs `test/hv/hv_dram.hex` (gitignored; see the
      Verilator table for its `make -C test/hv` line).
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
-  default core, `test_cbench_w2_{dhrystone,coremark,fpmm,spmv}` and the
+  default core, `test_cbench_w2_{dhrystone,coremark}` and the
   `test_cbench_w4_*` counterparts, that print cycles + retired instructions
   (IPC = instret / cycles, frozen at `tohost`). NOT a regression gate; run
   individually, e.g. `veryl test --ignored --test test_cbench_w2_coremark`. Current

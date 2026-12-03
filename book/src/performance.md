@@ -8,7 +8,7 @@ differ, mostly in how long a cache miss takes.
 
 ## Benchmarks
 
-Four bare-metal programs run from the test harness to completion. The harness
+Two bare-metal programs run from the test harness to completion. The harness
 freezes the cycle count and the retired-instruction count when the program writes
 `tohost`; IPC is instructions retired divided by cycles. No interrupts occur.
 
@@ -18,10 +18,6 @@ freezes the cycle count and the retired-instruction count when the program write
 | Dhrystone | 4-wide | 157,330 | 264,835 | 1.683 |
 | CoreMark | 2-wide | 240,835 | 343,861 | 1.428 |
 | CoreMark | 4-wide | 183,334 | 343,861 | 1.876 |
-| FP matrix multiply (`fpmm`) | 2-wide | 950,141 | 1,517,201 | 1.597 |
-| FP matrix multiply (`fpmm`) | 4-wide | 755,149 | 1,517,201 | 2.009 |
-| Sparse matrix-vector product (`spmv`) | 2-wide | 33,130 | 37,656 | 1.137 |
-| Sparse matrix-vector product (`spmv`) | 4-wide | 24,589 | 37,656 | 1.531 |
 
 CoreMark is the upstream EEMBC source, vendored under `test/c/coremark/`, built
 with `-O2 -march=rv64imafdc` and run for one iteration. The harness times the whole
@@ -40,9 +36,6 @@ iteration it retires 304,628 instructions in 193,845 cycles on the 2-wide core (
 CoreMark/MHz 6.78). `test/gates/perf_report.py` computes the steady state and the
 cycle breakdown from the test output.
 
-`spmv` has few instructions and misses the cache on almost every load, so its IPC
-mostly shows the memory latency.
-
 The instruction counts are exact and equal in both configurations. The cycle counts
 are exact too, and they are reproducible: a rerun gives the same numbers.
 
@@ -59,8 +52,8 @@ veryl test --ignored --test test_cbench_w2_coremark   # one benchmark
 Each test prints a line `arch: tohost=00000001 cycles=<n> instret=<n> ...` and
 `<core> bench <name>: tohost=00000001 pass=1`. The hex images are committed under
 `test/hex/`. To rebuild them, source the cross toolchain and run
-`make -C test/c/dhrystone`, `make -C test/c/bench` and `make -C test/c/coremark`.
-The first two use the benchmark sources of the riscv-tests clone in
+`make -C test/c/dhrystone` and `make -C test/c/coremark`.
+Dhrystone uses the benchmark source of the riscv-tests clone in
 `test/riscv-arch-test/upstream` (see
 [Getting started](getting-started.md#rebuild-test-programs)); CoreMark is vendored,
 and its makefile builds all four images. A CoreMark image rebuilt with a different compiler can differ from the committed
