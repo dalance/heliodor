@@ -6,7 +6,7 @@ run from the root of the heliodor repository.
 ## Requirements
 
 - Linux on x86-64. The prebuilt toolchains are built for glibc 2.34 or newer.
-- Veryl 0.22.1 or newer (see [Get Veryl](#get-veryl)).
+- Veryl 0.23.0 or newer (see [Get Veryl](#get-veryl)).
 - A Rust toolchain (`cargo`), to build the co-simulation component.
 - [Verilator](https://www.veripool.org/verilator/) 5.x, only for the Verilator flows.
   Install it from your distribution or from the Verilator project.
@@ -19,7 +19,7 @@ run from the root of the heliodor repository.
 ## Get Veryl {#get-veryl}
 
 Heliodor is written in Veryl and is built and tested with the Veryl compiler and
-simulator. Install Veryl 0.22.1 or newer by following the instructions on the
+simulator. Install Veryl 0.23.0 or newer by following the instructions on the
 [Veryl website](https://veryl-lang.org/install/), then check the version:
 
 ```bash

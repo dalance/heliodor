@@ -51,7 +51,7 @@ pass.
 
 ## Quick start
 
-Heliodor needs Veryl 0.22.1 or newer ([install](https://veryl-lang.org/install/)),
+Heliodor needs Veryl 0.23.0 or newer ([install](https://veryl-lang.org/install/)),
 and spike for the co-simulation component that `Veryl.toml` declares:
 
 ```bash
