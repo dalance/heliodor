@@ -121,16 +121,16 @@ at the default time base).
 
 | Test | Harts | 2-wide | 4-wide |
 |---|---|---|---|
-| Linux 5.15 | 1 | 14,695,563 | 12,339,450 |
-| Linux 5.15 | 2 | 19,446,659 | 16,876,581 |
-| Linux 5.15 | 4 | 25,485,977 | 22,692,494 |
-| Linux 6.6 | 1 | 21,497,361 | 18,493,860 |
-| Linux 6.6 | 2 | 47,434,921 | 61,570,636 |
-| Linux 7.1 | 1 | 19,436,507 | 16,881,517 |
-| Linux 7.1 | 2 | 31,242,059 | 36,973,532 |
-| Linux 7.1 with vector | 1 | 20,946,860 | 17,991,524 |
-| Guest Linux under the hypervisor | 1 | 18,792,075 | 16,328,753 |
-| RVWMO litmus battery | 4 | 5,122,506 | 5,201,592 |
+| Linux 5.15 | 1 | 10,305,641 | 8,817,127 |
+| Linux 5.15 | 2 | 13,816,097 | 12,229,964 |
+| Linux 5.15 | 4 | 19,332,976 | 16,916,118 |
+| Linux 6.6 | 1 | 17,238,981 | 15,007,819 |
+| Linux 6.6 | 2 | 42,316,733 | 56,856,247 |
+| Linux 7.1 | 1 | 14,737,183 | 12,676,686 |
+| Linux 7.1 | 2 | 26,257,995 | 32,625,117 |
+| Linux 7.1 with vector | 1 | 16,058,172 | 13,681,805 |
+| Guest Linux under the hypervisor | 1 | 14,275,012 | 12,225,525 |
+| RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
 
 The 4-wide core is faster on the single-hart boots. On the 6.6 and 7.1 two-hart
 boots it takes more cycles than the 2-wide core. A boot is a poor measure of

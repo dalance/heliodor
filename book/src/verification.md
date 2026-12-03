@@ -63,12 +63,12 @@ them to run for which change.
 
 | Test | Expected | Time | What it catches |
 |---|---|---|---|
-| `test_litmus_4hart` | pass, 5,122,506 cycles | about 40 min | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
-| `test_soc_linux_boot` | pass, 14,695,563 cycles | about 7 min | Errors in a real operating-system boot on one hart |
-| `test_w2_linux_boot_lockstep` | pass, 14,619,969 cycles | about 7 min | Any difference in the retired instructions of a whole 1-hart boot, against the golden trace |
-| `test_soc_smp_linux_boot_2hart` | pass, 19,446,659 cycles | about 30 min | Errors that appear only with more than one hart |
-| `test_soc_smp_linux_boot_4hart` | pass, 25,485,977 cycles | about 3 h | Livelocks and races that no smaller test shows |
-| `test_soc_hvlinux` | pass, 18,792,075 cycles | about 10 min | Errors in the two-stage (hypervisor) MMU under load |
+| `test_litmus_4hart` | pass, 4,340,781 cycles | about 40 min | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
+| `test_soc_linux_boot` | pass, 10,305,641 cycles | about 7 min | Errors in a real operating-system boot on one hart |
+| `test_w2_linux_boot_lockstep` | pass, 10,304,441 cycles | about 7 min | Any difference in the retired instructions of a whole 1-hart boot, against the golden trace |
+| `test_soc_smp_linux_boot_2hart` | pass, 13,816,097 cycles | about 30 min | Errors that appear only with more than one hart |
+| `test_soc_smp_linux_boot_4hart` | pass, 19,332,976 cycles | about 3 h | Livelocks and races that no smaller test shows |
+| `test_soc_hvlinux` | pass, 14,275,012 cycles | about 10 min | Errors in the two-stage (hypervisor) MMU under load |
 
 `test_soc_hvlinux` needs `test/hv/hv_dram.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
 The 4-wide counterparts are `test_w4_litmus_4hart`, `test_w4_linux_boot`,
