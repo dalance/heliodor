@@ -155,6 +155,17 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   start.S, link.ld; tohost at PA 0x80008000 → TOHOST_IDX 8192).
   `tb/test_bench.veryl` is the old (V14) core's bench, kept but `#[ignore]` and
   no longer tracked.
+- **SPEC CPU2006 (SimPoint)**: `test/spec/` (see its README; the suite, profiles
+  and checkpoints are local and gitignored, never committed or shared). The quick
+  set compares a change on 110 checkpoints in about an hour on four cores:
+  ```bash
+  python3 test/spec/gen_rtl.py --len 1000000 test/spec/out/ckpt_lite
+  VERYL_AOT_C_ASYNC=0 VERYL_BACKEND_DIAG=1 taskset -c 0-3 \
+    veryl test --ignored --test test_spec_ --format json > new.json
+  python3 test/spec/report.py --base old.json test/spec/out/lite_pts new.json
+  ```
+  Results are SimPoint-based estimates and must be labeled so. The full set
+  (`ckpt_full`, ~100 h) is not run without asking.
 - **Formatting**: `veryl fmt`. Note: bare `veryl fmt` reformats the ENTIRE repo;
   before a focused commit, format by hand in the surrounding style instead.
 - **Stale lock**: If a previous `veryl test` was killed, delete `.build/lock` before re-running: `rm -f .build/lock`

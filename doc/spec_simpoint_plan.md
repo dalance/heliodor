@@ -52,6 +52,7 @@ branch `spec/simpoint` (2026-11-29 開始、`phase16/perf` から分岐)。
    - `test/spec/README.md`: 前提 (SPEC のインストール元、toolchain、QEMU、spike、SimPoint)、データの再構築手順 (ビルド、BBV、SimPoint、日常セットの選択、チェックポイント、spike での検証、RTL テストの生成と実行、集計)、各段の所要時間と出力の置き場所、`test/spec/out/` の構成、外に出してはいけないもの (§5.4)。QEMU のゲスト条件 (§5.1) を変えると命令数が変わり、BBV から作り直しになることも書く。
    - book: verification か performance の章に、測り方の要約と日常セットの使い方 (最適化の前後比較、`report.py --base`) を書く。数値を載せる場合は SimPoint 区間による推定値と明記する。
    - CLAUDE.md: 日常セットの実行コマンドを Microbenchmarks の項に足す。
+   - 2026-12-03 に書いた。book は performance 章に「SPEC CPU2006」の節 (数値は載せない)。
 9. master へマージする (ユーザ判断)。
 
 ## 5. 決定事項と経過

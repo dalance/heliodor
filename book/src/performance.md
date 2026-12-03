@@ -66,6 +66,29 @@ The first two use the benchmark sources of the riscv-tests clone in
 and its makefile builds all four images. A CoreMark image rebuilt with a different compiler can differ from the committed
 one, and then its cycle count differs too.
 
+## SPEC CPU2006
+
+SPEC CPU2006 v1.2 runs on the RTL through SimPoint intervals: the ref workloads
+are profiled once under QEMU user mode, SimPoint 3.2 picks the representative
+intervals of ten million instructions, and a checkpoint of each interval (its
+pages, registers and syscall results) runs on the SoC after a warmup. A
+benchmark's CPI is the weighted CPI of its intervals. These figures are
+estimates, not results under the SPEC run rules. SPEC itself is licensed, so the
+repository holds only the scripts in `test/spec/`; `test/spec/README.md` covers
+installing the suite and rebuilding the profiles and checkpoints.
+
+The full set has 1,061 checkpoints and takes about a hundred hours on four
+cores. For comparing a change, a quick set of two points per workload (110
+checkpoints, one million instructions of warmup and of measurement each) runs in
+about an hour, and the report prints each benchmark's IPC change against an
+earlier run:
+
+```bash
+python3 test/spec/gen_rtl.py --len 1000000 test/spec/out/ckpt_lite
+veryl test --ignored --test test_spec_ --format json > new.json
+python3 test/spec/report.py --base old.json test/spec/out/lite_pts new.json
+```
+
 ## Linux boots and litmus
 
 Cycles to the SBI shutdown (`x3 == 0xAA`) of the boots in
