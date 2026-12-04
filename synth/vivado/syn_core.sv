@@ -7,23 +7,24 @@
 // HELIODOR_OBS define (the synthesis build) those outputs are 0 in the core
 // and the two settings come out the same.
 module syn_core #(
-    parameter bit W4  = 1'b1,
-    parameter bit OBS = 1'b0
+    parameter  bit W4  = 1'b1,
+    parameter  bit OBS = 1'b0,
+    localparam int MN  = W4 ? heliodor_cfg_w4::MSHR_N : heliodor_cfg_w2::MSHR_N
 ) (
     input  var logic          clk,
     input  var logic          rst,
     input  var logic          i_dc_rst,
     input  var logic [7:0]    i_hart_id,
     input  var logic [63:0]   i_reset_pc,
-    output var logic [63:0]   o_dmem_addr,
+    output var logic [63:0]   o_dmem_addr [MN],
     output var logic          o_dmem_ren,
-    output var logic          o_dmem_req,
-    output var logic          o_dmem_rfo,
+    output var logic          o_dmem_req [MN],
+    output var logic          o_dmem_rfo [MN],
     output var logic          o_dmem_dram,
     output var logic          o_dmem_cmo,
-    input  var logic          i_dmem_grant,
-    input  var logic [63:0]   i_dmem_rdata,
-    input  var logic          i_dmem_fill_excl,
+    input  var logic          i_dmem_grant [MN],
+    input  var logic [63:0]   i_dmem_rdata [MN],
+    input  var logic          i_dmem_fill_excl [MN],
     output var logic [63:0]   o_imemr_addr,
     output var logic          o_imemr_req,
     output var logic          o_imemr_dram,
