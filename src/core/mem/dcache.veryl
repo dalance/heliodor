@@ -215,16 +215,25 @@ pub module dcache::<CFG: core_cfg> #(
     const LK_N : u32 = MW + 1; // the ports, then the write side (WT or drain)
     const PW   : u32 = tag_pkg::idx_w(MW);
     const CL_W : u32 = $bits(MemClient);
+    const WAYS : u32 = CFG::DC_WAYS;
+    const WW   : u32 = $clog2(WAYS);
 
     function bank_of (
         o: input logic<3>,
     ) -> logic<BW> {
         return o[BW - 1:0];
     }
+    // The way the PLRU tree t points at (node n is bit WAYS - 1 - n, see
+    // dcache_tags); of ~t, the way accessed last.
     function plru_way (
-        t: input logic<3>,
-    ) -> logic<2> {
-        return {t[2], if t[2] ? t[0] : t[1]};
+        t: input logic<WAYS - 1>,
+    ) -> logic<WW> {
+        var n: logic<WW + 1>;
+        n = 1;
+        for _ in 0..WW {
+            n = {n[WW - 1:0], t[WAYS - 1 - n]};
+        }
+        return n[WW - 1:0];
     }
     function set_of (
         l: input pma_pkg::Line,
@@ -236,10 +245,10 @@ pub module dcache::<CFG: core_cfg> #(
     ) -> logic<TAG_W> {
         return l[pma_pkg::LINE_W - 1:INDEX_W];
     }
-    function enc4 (
-        h: input logic<4>,
-    ) -> logic<2> {
-        return tree_onehot_enc::<4, 2>(h);
+    function way_enc (
+        h: input logic<WAYS>,
+    ) -> logic<WW> {
+        return tree_onehot_enc::<WAYS, WW>(h);
     }
 
     // ---- line state ----
@@ -253,13 +262,13 @@ pub module dcache::<CFG: core_cfg> #(
     const TC_V    : u32                            = MW + 3;
     const TC_W    : u32                            = MW + 4;
     var   tc_ln   : pma_pkg::Line        [TC_N]   ;
-    var   tc_hv   : logic        <4>     [TC_N]   ;
-    var   tc_valid: logic        <4>     [TC_N]   ;
-    var   tc_excl : logic        <4>     [TC_N]   ;
-    var   tc_dirty: logic        <4>     [TC_N]   ;
-    var   tc_pf   : logic        <4>     [TC_N]   ;
-    var   tc_plru : logic        <3>     [TC_N]   ;
-    var   tc_tag  : logic        <TAG_W> [TC_N, 4];
+    var   tc_hv   : logic        <WAYS>     [TC_N]      ;
+    var   tc_valid: logic        <WAYS>     [TC_N]      ;
+    var   tc_excl : logic        <WAYS>     [TC_N]      ;
+    var   tc_dirty: logic        <WAYS>     [TC_N]      ;
+    var   tc_pf   : logic        <WAYS>     [TC_N]      ;
+    var   tc_plru : logic        <WAYS - 1> [TC_N]      ;
+    var   tc_tag  : logic        <TAG_W>    [TC_N, WAYS];
 
     var inst_v : logic;
     var inst_ok: logic;
@@ -267,7 +276,7 @@ pub module dcache::<CFG: core_cfg> #(
     var fill_v    : logic                 ;
     var fill_set  : logic        <INDEX_W>;
     var fill_line : pma_pkg::Line         ;
-    var fill_way  : logic        <2>      ;
+    var fill_way  : logic        <WW>     ;
     var fill_dw   : logic        <3>      ;
     var fill_last : logic                 ;
     var fill_abort: logic                 ;
@@ -370,13 +379,13 @@ pub module dcache::<CFG: core_cfg> #(
     }
 
     var a_hit : logic    [MW];
-    var a_way : logic<2> [MW];
+    var a_way : logic<WW> [MW];
     var a_excl: logic    [MW];
     always_comb {
         for p in 0..MW {
-            a_hit[p]  = tc_hv[p] != 4'd0;
-            a_way[p]  = enc4(tc_hv[p]);
-            a_excl[p] = (tc_hv[p] & tc_excl[p]) != 4'd0;
+            a_hit[p]  = tc_hv[p] != '0;
+            a_way[p]  = way_enc(tc_hv[p]);
+            a_excl[p] = (tc_hv[p] & tc_excl[p]) != '0;
         }
     }
 
@@ -437,10 +446,10 @@ pub module dcache::<CFG: core_cfg> #(
 
     let pin_live: logic = !pin_cnt_q[6];
     let pinned  : logic = pin_live && pin_line_q == pr_line && !pr_self;
-    let p_hv    : logic<4> = tc_hv[TC_P];
-    let p_any   : logic    = p_hv != 4'd0;
-    let p_way   : logic<2> = enc4(p_hv);
-    let p_dirty : logic    = (p_hv & tc_dirty[TC_P]) != 4'd0;
+    let p_hv    : logic<WAYS> = tc_hv[TC_P];
+    let p_any   : logic       = p_hv != '0;
+    let p_way   : logic<WW>   = way_enc(p_hv);
+    let p_dirty : logic       = (p_hv & tc_dirty[TC_P]) != '0;
     let p_wbw   : logic    = wb_v_q && wb_line_q == pr_line;
     let p_act   : logic    = pr_v && !p_wbw && !pinned;
     let p_cap   : logic    = p_act && p_dirty && !wb_v_q;
@@ -456,32 +465,32 @@ pub module dcache::<CFG: core_cfg> #(
 
     var mshr_lc_v   : logic                 ;
     var mshr_lc_line: pma_pkg::Line         ;
-    var mshr_lc_rsv : logic        <4>       ;
+    var mshr_lc_rsv : logic        <WAYS>    ;
     let ls          : logic        <INDEX_W> = set_of(mshr_lc_line);
-    let v_hv        : logic        <4>       = tc_hv[TC_V];
-    let v_inval     : logic        <4>       = ~tc_valid[TC_V] & ~mshr_lc_rsv;
-    let v_plru      : logic        <2>       = plru_way(tc_plru[TC_V]);
-    let v_mru       : logic        <2>       = plru_way(~tc_plru[TC_V]);
-    let v_spare     : logic        <4>       = ~mshr_lc_rsv & ~(4'd1 << v_mru);
-    let vic         : logic        <2>       = if v_hv != 4'd0 ?
-        enc4(v_hv)
-    : if v_inval != 4'd0 ?
-        enc4(tree_first::<4>(v_inval))
+    let v_hv        : logic        <WAYS>    = tc_hv[TC_V];
+    let v_inval     : logic        <WAYS>    = ~tc_valid[TC_V] & ~mshr_lc_rsv;
+    let v_plru      : logic        <WW>      = plru_way(tc_plru[TC_V]);
+    let v_mru       : logic        <WW>      = plru_way(~tc_plru[TC_V]);
+    let v_spare     : logic        <WAYS>    = ~mshr_lc_rsv & ~((1 as WAYS) << v_mru);
+    let vic         : logic        <WW>      = if v_hv != '0 ?
+        way_enc(v_hv)
+    : if v_inval != '0 ?
+        way_enc(tree_first::<WAYS>(v_inval))
     : if !mshr_lc_rsv[v_plru] ?
         v_plru
     :
-        enc4(tree_first::<4>(v_spare))
+        way_enc(tree_first::<WAYS>(v_spare))
     ;
     let v_valid     : logic                  = tc_valid[TC_V][vic];
     let v_dirty     : logic                  = v_valid && tc_dirty[TC_V][vic];
     let vic_line    : pma_pkg::Line          = {tc_tag[TC_V][vic], ls};
-    let v_inplace   : logic                  = v_hv != 4'd0;
-    let launch      : logic                  = mshr_lc_v && !p_act && !sl_unc && (v_hv != 4'd0 || mshr_lc_rsv != 4'd15)
+    let v_inplace   : logic                  = v_hv != '0;
+    let launch      : logic                  = mshr_lc_v && !p_act && !sl_unc && (v_hv != '0 || mshr_lc_rsv != '1)
         && !(wb_v_q && (v_dirty || wb_line_q == mshr_lc_line));
     let l_cap       : logic                  = launch && v_dirty;
     let cap_go      : logic                  = l_cap || p_cap;
     let cap_set     : logic        <INDEX_W> = if l_cap ? ls : set_of(pr_line);
-    let cap_way     : logic        <2>       = if l_cap ? vic : p_way;
+    let cap_way     : logic        <WW>      = if l_cap ? vic : p_way;
 
     // ---- read channel: the fill context, or the uncached read of the slot ----
 
@@ -549,10 +558,10 @@ pub module dcache::<CFG: core_cfg> #(
         tc_ln[TC_V]  = mshr_lc_line;
         tc_ln[TC_W]  = w_line;
     }
-    let w_hv   : logic        <4>         = tc_hv[TC_W];
-    let w_hit  : logic                    = w_hv != 4'd0;
-    let w_way  : logic        <2>         = enc4(w_hv);
-    let w_excl : logic                    = (w_hv & tc_excl[TC_W]) != 4'd0;
+    let w_hv   : logic        <WAYS>      = tc_hv[TC_W];
+    let w_hit  : logic                    = w_hv != '0;
+    let w_way  : logic        <WW>        = way_enc(w_hv);
+    let w_excl : logic                    = (w_hv & tc_excl[TC_W]) != '0;
     var lk_fid : FillId            [LK_N];
     var lk_wait: logic             [LK_N];
     var lk_cv  : logic             [LK_N];
@@ -656,7 +665,7 @@ pub module dcache::<CFG: core_cfg> #(
     var a_bok  : logic          [MW];
     var v_dat  : logic<128>     [MW];
     var v_dw   : logic<3>       [MW];
-    var v_way  : logic<2>       [MW];
+    var v_way  : logic<WW>      [MW];
     var cap_dat: logic<64>      [8] ;
     var d_wconf: logic              ;
     var d_share: logic              ;
@@ -717,7 +726,7 @@ pub module dcache::<CFG: core_cfg> #(
     var s1_np  : logic     [MW];
     var s1_q   : MemReq    [MW];
     var s1_hit : logic     [MW];
-    var s1_way : logic<2>  [MW];
+    var s1_way : logic<WW> [MW];
     var s1_excl: logic     [MW];
     var s1_bok : logic     [MW];
     var s1_pre : logic     [MW];
@@ -880,7 +889,7 @@ pub module dcache::<CFG: core_cfg> #(
     // PLRU: every HIT points its set away from the hit way.
     var pl_v  : logic          [MW];
     var pl_set: logic<INDEX_W> [MW];
-    var pl_way: logic<2>       [MW];
+    var pl_way: logic<WW>      [MW];
     always_comb {
         for p in 0..MW {
             pl_v[p]   = v_hitok[p] && s1_bok[p] && !s1_pre[p];
@@ -897,10 +906,10 @@ pub module dcache::<CFG: core_cfg> #(
     var lk_use : logic          [LK_N];
     var pfc_v  : logic          [MW]  ;
     var pfc_set: logic<INDEX_W> [MW]  ;
-    var pfc_way: logic<2>       [MW]  ;
+    var pfc_way: logic<WW>      [MW]  ;
     var pfc_vq : logic          [MW]  ;
     var pfc_sq : logic<INDEX_W> [MW]  ;
-    var pfc_wq : logic<2>       [MW]  ;
+    var pfc_wq : logic<WW>      [MW]  ;
     var v_late : logic<MW>;
     var v_pfh  : logic<MW>;
     var v_tr   : logic<MW>;
@@ -989,20 +998,20 @@ pub module dcache::<CFG: core_cfg> #(
     // and the drain merge.
     var clr_v  : logic          [5];
     var clr_set: logic<INDEX_W> [5];
-    var clr_way: logic<2>       [5];
+    var clr_way: logic<WW>      [5];
     var mrk_v  : logic          [2];
     var mrk_set: logic<INDEX_W> [2];
-    var mrk_way: logic<2>       [2];
+    var mrk_way: logic<WW>      [2];
     always_comb {
         clr_v[0]   = launch;
         clr_set[0] = ls;
         clr_way[0] = vic;
-        clr_v[1]   = i_inv_v && tc_hv[TC_I1] != 4'd0;
+        clr_v[1]   = i_inv_v && tc_hv[TC_I1] != '0;
         clr_set[1] = set_of(inv_line);
-        clr_way[1] = enc4(tc_hv[TC_I1]);
-        clr_v[2]   = i_inv2_v && tc_hv[TC_I2] != 4'd0;
+        clr_way[1] = way_enc(tc_hv[TC_I1]);
+        clr_v[2]   = i_inv2_v && tc_hv[TC_I2] != '0;
         clr_set[2] = set_of(inv2_line);
-        clr_way[2] = enc4(tc_hv[TC_I2]);
+        clr_way[2] = way_enc(tc_hv[TC_I2]);
         clr_v[3]   = p_drop;
         clr_set[3] = set_of(pr_line);
         clr_way[3] = p_way;
@@ -1023,6 +1032,7 @@ pub module dcache::<CFG: core_cfg> #(
         CLR_N  : 5      ,
         MRK_N  : 2      ,
         PL_N   : MW     ,
+        WAYS   : WAYS   ,
     ) (
         clk                         ,
         rst                         ,
@@ -1261,7 +1271,7 @@ pub module dcache::<CFG: core_cfg> #(
                 s1_ad[p]   = p == HEAD_PORT && (sx_v || h_nf);
                 s1_pf[p]   = a_pf[p];
                 s1_pfx[p]  = a_pf[p] && rfo_go;
-                s1_pfl[p]  = (tc_hv[p] & tc_pf[p]) != 4'd0;
+                s1_pfl[p]  = (tc_hv[p] & tc_pf[p]) != '0;
                 s1_ar[p]   = h_ar;
             }
         }
@@ -1338,7 +1348,7 @@ pub module dcache::<CFG: core_cfg> #(
         o_perf.pf_alloc    = pf_win && !pf_x;
         o_perf.pf_useful   = (v_late | v_pfh) != '0;
         o_perf.pf_late     = v_late != '0;
-        o_perf.pf_unused   = launch && v_valid && v_hv == 4'd0 && tc_pf[TC_V][vic];
+        o_perf.pf_unused   = launch && v_valid && v_hv == '0 && tc_pf[TC_V][vic];
         o_perf.pf_dlo      = pf_dlo;
         o_perf.pf_dhi      = pf_dhi;
         o_perf.pf_slow     = pf_slw;
