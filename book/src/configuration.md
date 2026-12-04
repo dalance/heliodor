@@ -66,7 +66,7 @@ modules, not by the configuration package. The L2 size is the SoC parameter
 
 The physical address width is not part of the core configuration either. It is
 the constant `PALEN` of `pma_pkg` (40 bits) and applies to every configuration;
-see [Synthesis](soc-integration.md#synthesis).
+see [Memory map and PMA](soc-integration.md#memory-map-and-pma).
 
 ## Execution ports and issue queues
 

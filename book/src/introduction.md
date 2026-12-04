@@ -44,8 +44,8 @@ This book is for three kinds of reader:
   a reference model without touching the RTL. The repository compares every
   retire record against the spike simulator and against the Sail model.
 - **Synthesizable.** The observation logic compiles out, leaving the functional
-  design. A Vivado flow synthesizes the SoC and the core; see
-  [Synthesis](soc-integration.md#synthesis).
+  design. A Vivado flow synthesizes the SoC and the core for an FPGA, and an
+  OpenROAD flow takes the core to GDS on IHP SG13G2; see [Synthesis](synthesis.md).
 
 ## Supported ISA
 

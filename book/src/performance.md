@@ -147,5 +147,5 @@ machine.
 
 ## Area
 
-[Synthesis](soc-integration.md#synthesis) has the logic size of the SoC and the
-core on a Xilinx UltraScale+ part.
+[Synthesis](synthesis.md) has the logic size of the SoC and the core on a
+Xilinx UltraScale+ part, and the area of the core on IHP SG13G2.

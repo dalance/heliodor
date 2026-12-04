@@ -145,7 +145,9 @@ whether the access goes to AXI or to a device) is made by one function,
 power-of-two block: an address hits when `(pa & mask) == base`. An address that
 hits no region is a hole: accessing it raises an access fault. Addresses and
 masks are `pma_pkg::Pa` values, `pma_pkg::PALEN` (40) bits wide, and an address
-with a bit set above `PALEN` is a hole too.
+with a bit set above `PALEN` is a hole too. `PALEN` sizes every physical address,
+line address, tag and AXI address in the design; change that one constant to use
+a different width, with PMA table values and a platform that agree with it.
 
 `pma_pkg::PmaRegion` is `{base, mask, attr}`, and `attr` holds:
 
@@ -365,52 +367,3 @@ with target `DEBUG` (see [Memory map and PMA](#memory-map-and-pma)).
 for the AXI port to go idle before it takes effect. `hartreset` resets one hart's
 core domain after the hart has quiesced; its L1 data cache is a coherence agent
 and keeps its contents.
-
-## Synthesis {#synthesis}
-
-The design is synthesizable. The scripts in `synth/vivado/` run Vivado
-out-of-context synthesis of the N=1 W2 SoC or of a core on its own, and they are a
-working example of a synthesis build for another tool.
-
-Three things matter for any synthesis build:
-
-- **No defines.** Do not define `HELIODOR_CHK` or `HELIODOR_OBS`. The checkers and
-  the logic that only feeds the observation ports then do not exist, which removes
-  a large part of the netlist; see [Observation ports](architecture.md#observation-ports).
-  Leave the observation outputs unconnected.
-- **Physical address width.** `pma_pkg::PALEN` (40) sizes every physical address,
-  line address, tag and AXI address in the design. Change that one constant to
-  use a different width; the PMA table values and the platform have to agree with
-  it.
-- **Memories.** The cache and L2 data arrays, the L2 tags and the branch
-  predictor tables are SRAMs, and each is an instance of `sram_1r1w` or
-  `sram_1r1w_wm`: one read port with a registered read, one write port (with a
-  write mask in `sram_1r1w_wm`), read-old when a row is read and written in the
-  same cycle, and no reset. Synthesis maps them to block RAM or URAM. For a
-  technology with SRAM macros, replace these two modules with macro wrappers of
-  the same names and ports. The D-cache data array is built from 64-bit wide
-  arrays (256 rows on the 2-wide core, 128 on the 4-wide), with the ways of a
-  set rotated across them, so that no array is wide and shallow. The L1 tags
-  and a few small arrays map to distributed RAM.
-
-```bash
-veryl build
-synth/vivado/run.sh soc_w2_l2 8     # the N=1 W2 SoC with the L2; the second argument is the thread count
-```
-
-`run.sh` takes the target as its first argument:
-
-| Target | Content |
-|---|---|
-| `soc_w2` | The N=1 W2 SoC with the L2 as a black box |
-| `soc_w2_l2` | The same SoC including the L2 |
-| `core_w2`, `core_w4` | One core with its functional ports only |
-| `core_w2_obs`, `core_w4_obs` | One core with the observation outputs kept alive, to cost a top that exports them |
-
-It needs Vivado and its license: set `VIVADO_BIN` and `SYN_PART` (default
-`xcku15p-ffve1517-2-e`) if yours differ from the defaults in the script. It reads `heliodor.f`, so run
-`veryl build` first, and it writes its reports to `synth/vivado/out/<target>/`.
-With Vivado 2021.2 on that part, the N=1 W2 SoC with the L2 comes to about 303,000
-LUTs, 108,000 flip-flops, 96 block RAM tiles, one URAM and 124 DSP blocks, and
-`synth_design` takes about 15 minutes. A 4-wide core alone is about 605,000 LUTs.
-These figures change as the design changes; use them as an order of magnitude.

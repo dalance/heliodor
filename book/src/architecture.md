@@ -165,6 +165,7 @@ synthesis build defines neither. In a Verilator build, pass them with
 | `sim/verilator/` | SystemVerilog wrappers for running the harnesses on Verilator |
 | `cosim/spike/` | The spike co-simulation component (a Veryl component crate) |
 | `synth/vivado/` | Vivado synthesis scripts and top-level wrappers |
+| `synth/orfs/` | OpenROAD-flow-scripts configuration for IHP SG13G2, and the SRAM macro wrappers |
 | `test/` | Test programs, hex images, compliance suites (`riscv-arch-test`, `act`), the Linux image build (`linux`), the hypervisor (`hv`), the random instruction generator (`gr`), the litmus runner (`glt`) |
 | `toolchain/` | Pinned cross toolchains, spike, OpenOCD, GDB and the book tools |
 | `book/` | This book |

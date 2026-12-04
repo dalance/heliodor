@@ -73,7 +73,7 @@ source follows, and the checks a change has to pass.
   observation ports (retire record fields, event wires) go under
   `#[ifdef(HELIODOR_OBS)]`, and checkers under `#[ifdef(HELIODOR_CHK)]`, each with
   an `#[ifndef]` branch that gives the port its constant value. A synthesis build
-  defines neither; see [Synthesis](soc-integration.md#synthesis).
+  defines neither; see [Synthesis](synthesis.md).
 - **Do not leave dead scaffolding:** arms guarded by a constant, counters nobody
   reads, reserved state that nothing uses.
 - **A module with tagged registers has an `i_kill` port.**
