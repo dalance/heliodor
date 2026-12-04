@@ -848,3 +848,15 @@ STLB に加えて DTLB を 32→64 (W2・W4 とも)。日常セット: 全体 +7
 ### 21.5 §21.3 の後の内訳
 
 ld_mem が大きいのは mcf 71 %、omnetpp 42 %、bwaves 39 %、xalancbmk 31 %、milc 28 %、zeusmp 25 %。DRAM 遅延のオラクルが +2.85 % だったので、大半は L2 ヒット (読み 1 本 11〜14 サイクル) と L1 ミスの数である。L1D は 16 KiB 4-way で、一般的なコア (32〜64 KiB) より小さい。VIPT を保つには set 数 64 のままウェイを増やす必要があり、dcache のウェイ数は 4 で固定されている。long (FP の長いレイテンシ) は gromacs 26 %、zeusmp 21 %、bwaves 17 %、lbm 15 %。cm_st は lbm 27 %、cactusADM 15 %。
+
+## 22. L1D を 32 KiB 8-way に (2026-12-05)
+
+§21.5 の ld_mem を減らすため、L1D を一般的なコアの大きさにする。VIPT を保つため set 数は 64 のままとし、ウェイ数を構成定数 `DC_WAYS` (4、8、16) にした。タグ配列 (`dcache_tagbank`)、データ配列の回転配置 (`dcache_data`、位置 k のウェイ w はサブバンク (k+w) mod `DC_WAYS`)、MSHR のウェイ、ウェイのマスクと PLRU がウェイ数に合わせて広がる。PLRU は任意の 2 のべき乗に対応したヒープ型の木 (節 n の子は 2n と 2n+1、ビット `WAYS-1-n`) で、4-way では従来の 3 ビットとビット単位で一致する。同じ set の MSHR 上限 3 本はそのまま。
+
+4-way のパラメータ化は前後でサイクル一致を確かめた: default 874/0、N=1 boot 10,301,299、lockstep 10,301,551 (hash 60e504ab77)。
+
+8-way で `test_lsu` の W2 の victim 書き戻し (`vic_wb`) が発火しなくなった。テストのキャッシュ可能領域が 8 ページで、1 set に 8 ラインしか来ないためである。領域を `2 * DC_WAYS` ページにした (4-way では従来どおり 8 ページ、出力は一致)。
+
+日常セット (`lite_stlb_d64` 比、SimPoint に基づく推定): 全体 +3.26 % (CINT +1.97 %、CFP +4.18 %)。bwaves +39.0、leslie3d +17.4、povray +6.3、mcf +4.9、namd +4.6、omnetpp +4.3、xalancbmk +3.7。下がったベンチはない。L1D の SRAM は 2 倍になる。
+
+軽いゲートと default (874/0) を全て通過した: N=1 boot 10,244,783 (−0.55 %)、lockstep 10,244,837 (hash 60e504ab77 不変)、litmus N=4 4,340,781、hvlinux 14,186,311。W4 も 8-way になるので、系列の最後の N=4 boot と W4 N=2 が必須である。ORFS の配置 (`synth/orfs/macro_place.tcl`、dcache は右辺の 1 列) と book の合成結果の表は 4-way のときのもので、取り直しが要る。

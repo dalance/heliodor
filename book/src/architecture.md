@@ -79,8 +79,8 @@ units follow one contract, so adding a unit does not change the scheduler.
 
 | Module | Role |
 |---|---|
-| `dcache` | L1 data cache: 16 KiB, 4-way, 64-byte lines, write-back, banked (`DC_NB` banks), non-blocking with `MSHR_N` miss entries. |
-| `tlb`, `ptw` | Translation lookaside buffers (instruction and data) and Sv39 page-table walkers, including the two-stage walk of the hypervisor extension. |
+| `dcache` | L1 data cache: 32 KiB, 8-way (`DC_WAYS`), 64-byte lines, write-back, banked (`DC_NB` banks), non-blocking with `MSHR_N` miss entries. |
+| `tlb`, `ptw`, `stlb` | Translation lookaside buffers (instruction and data) and Sv39 page-table walkers, including the two-stage walk of the hypervisor extension. Each walker has a second-level TLB of 4 KiB leaf entries that a walk looks up before reading memory. |
 | `pmp_check` | Physical memory protection. |
 | `pma_pkg` | Physical memory attribute table (`PMA_REGIONS`); every physical address decode in the core and the SoC goes through it. |
 | `l2cache` | Shared 512 KiB (by default), 4-way L2 with a coherence directory (sharer mask and owner per line). Its tag and directory words go through one pipelined tag port, and its data arrays are banks that read all four ways in parallel. |

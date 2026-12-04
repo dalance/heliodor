@@ -52,16 +52,19 @@ Each constant is read only by the module that owns it (and by `core_types`).
 | `FBQ_N` | `ifu` | 4 | 4 | Fetch buffer, in blocks |
 | `DQ_N` | `extract` | 8 | 16 | Decode queue, in operations |
 | `RQ_N` | `rename` | 4 | 8 | Rename input queue, in operations |
-| `DTLB_N`, `ITLB_N` | `tlb` | 32, 16 | 32, 16 | TLB entries |
+| `DTLB_N`, `ITLB_N` | `tlb` | 64, 16 | 64, 16 | TLB entries |
+| `STLB_D_N`, `STLB_I_N` | `ptw` | 512, 512 | 512, 512 | Second-level TLB entries of each walker (4-way); 0 leaves it out |
 | `PTW_D_QN`, `PTW_I_QN` | `ptw` | 4, 1 | 4, 1 | Page-walk request queue depths |
 | `REISSUE_W` | `lq` | 1 | 1 | Load-queue re-issues per cycle |
 | `DC_NB` | `dcache` | 2 | 4 | Data banks of the D-cache |
+| `DC_WAYS` | `dcache` | 8 | 8 | D-cache ways of 64 sets each: 4, 8 or 16 (16, 32 or 64 KiB) |
 | `MSHR_N` | `dcache` | 6 | 4 | D-cache miss-status entries |
 | `TRIG_N` | `trig_unit` | 2 | 4 | Sdtrig triggers |
 | `PRED_META_W`, `PRED_CKPT_W` | `bpu` | 17, 68 | 27, 69 | Widths of the opaque predictor metadata and checkpoint; `bpu` checks its layout against them |
 
-The L1 cache sizes (32 KiB instruction, 16 KiB data) are fixed by the cache
-modules, not by the configuration package. The L2 size is the SoC parameter
+The D-cache keeps 64 sets, so that its index stays within the page offset, and
+grows by ways. The L1 instruction cache size (32 KiB) is fixed by the cache
+module, not by the configuration package. The L2 size is the SoC parameter
 `L2_IDX_W`, log2 of its sets of four 64-byte ways (11, 512 KiB, by default).
 
 The physical address width is not part of the core configuration either. It is
@@ -116,7 +119,7 @@ A few that matter when reading the source:
 ## Constraints
 
 The sizes must satisfy structural constraints, for example `FETCH_W` is 1, 2 or
-4, `DC_NB` is 2, 4 or 8, every functional-unit kind appears on at least one port,
+4, `DC_NB` is 2, 4 or 8, `DC_WAYS` is 4, 8 or 16, every functional-unit kind appears on at least one port,
 exactly one port carries `SYS`, and every issue queue is at least `RENAME_W`
 entries deep. `core_types::<CFG>::CFG_ERR` has one bit per constraint and is 0
 for a legal configuration.
