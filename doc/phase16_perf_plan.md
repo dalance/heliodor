@@ -838,3 +838,5 @@ walker ごとに 4 KiB の葉 PTE (V=0) を持つ set 連想のキャッシュ `
 ### 21.3 DTLB を 64 に
 
 STLB に加えて DTLB を 32→64 (W2・W4 とも)。日常セット: 全体 +7.19 % (CINT +8.29 %、CFP +6.42 %)、上限 +7.49 % にほぼ届く。cactusADM +44.9、omnetpp +24.3、xalancbmk +23.5。
+
+軽いゲートと default (874/0) を全て通過した: N=1 boot 10,301,299、lockstep 10,301,551 (hash 60e504ab77 不変)、litmus N=4 4,340,781、hvlinux 14,265,973。W4 の構成も変わるので、系列の最後の N=4 boot と W4 N=2 が必須である。
