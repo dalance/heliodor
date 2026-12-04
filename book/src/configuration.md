@@ -46,8 +46,8 @@ Each constant is read only by the module that owns it (and by `core_types`).
 | `SQ_N` | `sq` | 16 | 32 | Store-queue entries (stores before commit) |
 | `SB_N` | `sb` | 8 | 16 | Committed-store buffer, in 64-byte lines |
 | `FTQ_N` | `ftq` | 32 | 32 | Fetch-target-queue entries |
-| `PRF_INT_N` | `prf` | 96 | 160 | Integer physical registers |
-| `PRF_FP_N` | `prf` | 64 | 96 | Floating-point physical registers |
+| `PRF_INT_N` | `prf` | 80 | 160 | Integer physical registers |
+| `PRF_FP_N` | `prf` | 80 | 96 | Floating-point physical registers |
 | `NUM_CKPT` | `rename` | 4 | 8 | Rename checkpoints; 0 recovers by walking only |
 | `FBQ_N` | `ifu` | 4 | 4 | Fetch buffer, in blocks |
 | `DQ_N` | `extract` | 8 | 16 | Decode queue, in operations |
@@ -56,7 +56,7 @@ Each constant is read only by the module that owns it (and by `core_types`).
 | `PTW_D_QN`, `PTW_I_QN` | `ptw` | 4, 1 | 4, 1 | Page-walk request queue depths |
 | `REISSUE_W` | `lq` | 1 | 1 | Load-queue re-issues per cycle |
 | `DC_NB` | `dcache` | 2 | 4 | Data banks of the D-cache |
-| `MSHR_N` | `dcache` | 2 | 2 | D-cache miss-status entries |
+| `MSHR_N` | `dcache` | 6 | 4 | D-cache miss-status entries |
 | `TRIG_N` | `trig_unit` | 2 | 4 | Sdtrig triggers |
 | `PRED_META_W`, `PRED_CKPT_W` | `bpu` | 17, 68 | 27, 69 | Widths of the opaque predictor metadata and checkpoint; `bpu` checks its layout against them |
 
@@ -154,7 +154,8 @@ These are fixed by the structure of the design:
   drain bandwidth.
 - Memory pipe 0 serves the page-table walkers, atomics, non-cacheable accesses
   and the vector unit; raising `MEM_W` does not add bandwidth for them.
-- There is one D-cache fill per hart toward `mem_ctrl`, whatever `MSHR_N` is.
+- The MSHR entries read their lines in parallel but share one fill context, so
+  lines are written into the D-cache one at a time.
 - At most one vector operation is renamed per cycle.
 - At most one kill and one commit-alone operation (an operation that must
   retire by itself, such as a CSR access) per cycle.
