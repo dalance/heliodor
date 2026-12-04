@@ -44,8 +44,20 @@ module lsu_harness::<CFG: core_cfg> #(
     const RW: u32 = ROB_IDX_W;
     const CMW: u32 = CFG::COMMIT_W;
     const DW: u32 = CFG::RENAME_W;
+    // Cacheable memory: twice as many 4 KiB pages as the dcache has ways, so
+    // the lines of one set evict each other.
+    const PG_W: u32 = $clog2(2 * CFG::DC_WAYS);
+    const AW  : u32 = 12 + PG_W;
+    const DN  : u32 = 1 << (AW - 3);
 
     // ---- program ----
+
+    // The offset of page x mod 2^PG_W.
+    function pg (
+        x: input logic<6>,
+    ) -> logic<64> {
+        return ({58'd0, x} & ((64'd1 << PG_W) - 64'd1)) << 12;
+    }
 
     function mix (
         x: input logic<64>,
@@ -98,7 +110,7 @@ module lsu_harness::<CFG: core_cfg> #(
             default: 3'b000,
         };
         off       = if h[18:16] == 3'd0 ? h[15:10] : {h[12:10], h[15:13] & am};
-        r.va      = 64'h8000_0000 | {49'd0, h[8:6], 12'd0} | {57'd0, h[9], 6'd0};
+        r.va      = 64'h8000_0000 | pg({h[22:20], h[8:6]}) | {57'd0, h[9], 6'd0};
         // a quarter of the accesses hit two hot dwords, for store-load overlap
         if h[24:23] == 2'd0 {
             off  = {2'd0, h[10], h[15:13] & am};
@@ -131,7 +143,7 @@ module lsu_harness::<CFG: core_cfg> #(
                 3'd3   : 6'b111000,
                 default: 6'b110000,
             };
-            r.va     = 64'h8000_0000 | {49'd0, g[15:13], 12'd0} | {57'd0, g[16], 6'd0};
+            r.va     = 64'h8000_0000 | pg({g[29:28], g[31], g[15:13]}) | {57'd0, g[16], 6'd0};
             if g[18:17] == 2'd0 {
                 r.va = 64'h8000_0000 | {57'd0, g[16], 6'd0};
             }
@@ -878,13 +890,13 @@ module lsu_harness::<CFG: core_cfg> #(
     // ---- memory model ----
 
     var lfsr: logic<64>;
-    var mem  : logic<64> [4096]; // 32 KiB at 0x8000_0000; mix(dword index) until written
-    var mem_w: logic     [4096];
+    var mem  : logic<64> [DN]; // at 0x8000_0000; mix(dword index) until written
+    var mem_w: logic     [DN];
 
     function mem_init (
-        d: input logic<12>,
+        d: input logic<AW - 3>,
     ) -> logic<64> {
-        return mix({52'd0, d} ^ 64'h5555);
+        return mix((d as 64) ^ 64'h5555);
     }
 
     function is_io (
@@ -919,7 +931,7 @@ module lsu_harness::<CFG: core_cfg> #(
         let unc: logic = k == 0 && mr_unc;
         assign mr_rdy[k]  = rs_q[k] == 2'd2;
         assign mr_gnt[k]  = (rs_q[k] == 2'd0 && mr_req[k] && lfsr[40 + k]) || (rs_q[k] == 2'd2 && mr_req[k]);
-        assign mr_data[k] = if unc ? unc_dat : if mem_w[mr_addr[k][14:3]] ? mem[mr_addr[k][14:3]] : mem_init(mr_addr[k][14:3]);
+        assign mr_data[k] = if unc ? unc_dat : if mem_w[mr_addr[k][AW - 1:3]] ? mem[mr_addr[k][AW - 1:3]] : mem_init(mr_addr[k][AW - 1:3]);
     }
     assign mw_gnt  = mw_req && lfsr[41:40] != 2'd0;
 
@@ -927,7 +939,7 @@ module lsu_harness::<CFG: core_cfg> #(
     var mw_new: logic<64> [8];
     always_comb {
         for l in 0..8 {
-            let d: logic<12> = {mw_addr[14:6], l as 3};
+            let d: logic<AW - 3> = {mw_addr[AW - 1:6], l as 3};
             var m: logic<64>;
             for b in 0..8 {
                 m[b * 8+:8] = {mw_strb[l][b] repeat 8};
@@ -947,8 +959,8 @@ module lsu_harness::<CFG: core_cfg> #(
 
     // The contended counter: a remote agent increments it, through a recall
     // of the line, at the edge the recall completes.
-    const CTR_D: logic<12> = CTR_VA[14:3];
-    let ctr_cur: logic<64> = if mw_wen && !mw_unc && mw_addr[14:6] == CTR_D[11:3] && mw_strb[CTR_D[2:0]] != 8'd0 ?
+    const CTR_D: logic<AW - 3> = CTR_VA[AW - 1:3];
+    let ctr_cur: logic<64> = if mw_wen && !mw_unc && mw_addr[AW - 1:6] == CTR_D[AW - 4:3] && mw_strb[CTR_D[2:0]] != 8'd0 ?
         mw_new[CTR_D[2:0]]
     : if mem_w[CTR_D] ?
         mem[CTR_D]
@@ -958,7 +970,7 @@ module lsu_harness::<CFG: core_cfg> #(
     var pr_inc_q: logic    ;
     var at_g_q  : logic<8> ; // the atomic's HEAD slot grant, delayed: [0] to the cycle before its request, [k] k cycles later
     var rcnt_q  : logic<32>; // remote increments done
-    var own_q   : logic [512]; // a line this hart may hold E or M
+    var own_q   : logic [1 << (AW - 6)]; // a line this hart may hold E or M
     // ---- driver state ----
 
     var r_pi   : logic        <32> [RN]       ;
@@ -1004,8 +1016,8 @@ module lsu_harness::<CFG: core_cfg> #(
     var head_q : RobTag   ;
     var tail_q : RobTag   ;
     var disp_q : logic<32>;
-    var gold   : logic<8> [32768]; // program-order byte image; mem_init until written
-    var gold_w : logic    [32768];
+    var gold   : logic<8> [1 << AW]; // program-order byte image; mem_init until written
+    var gold_w : logic    [1 << AW];
     var ok_q   : logic    ;
     var nret_q : logic<32>;
     var idle_q : logic<16>;
@@ -1213,8 +1225,8 @@ module lsu_harness::<CFG: core_cfg> #(
     var hraw: logic<128>;
     always_comb {
         for b in 0..16 {
-            let gi: logic<15> = hpo.va[14:0] + b;
-            let iv: logic<64> = mem_init(gi[14:3]);
+            let gi: logic<AW> = hpo.va[AW - 1:0] + b;
+            let iv: logic<64> = mem_init(gi[AW - 1:3]);
             hraw[b * 8+:8] = if gold_w[gi] ? gold[gi] : iv[gi[2:0] * 8+:8];
         }
     }
@@ -1358,15 +1370,15 @@ module lsu_harness::<CFG: core_cfg> #(
             var raw: logic<64>;
             var ex : logic<64>;
             for b in 0..8 {
-                let gi: logic<15> = po.va[14:0] + b;
-                let iv: logic<64> = mem_init(gi[14:3]);
+                let gi: logic<AW> = po.va[AW - 1:0] + b;
+                let iv: logic<64> = mem_init(gi[AW - 1:3]);
                 raw[b * 8+:8] = if gold_w[gi] ? gold[gi] : iv[gi[2:0] * 8+:8];
                 // older stores retiring in this cycle (earlier lanes)
                 for j in 0..l {
                     let ej: logic<RW> = ridx(head_q, j);
                     let pj: POp       = pop(r_pi[ej]);
-                    let dj: logic<15> = gi - pj.va[14:0];
-                    if (j as 32) <: c_ret && pj.kind == 3'd1 && dj <: ({11'd0, 4'd1} << pj.op.size) {
+                    let dj: logic<AW> = gi - pj.va[AW - 1:0];
+                    if (j as 32) <: c_ret && pj.kind == 3'd1 && dj <: ((1 as AW) << pj.op.size) {
                         raw[b * 8+:8] = pj.data[dj[2:0] * 8+:8];
                     }
                 }
@@ -1545,7 +1557,7 @@ module lsu_harness::<CFG: core_cfg> #(
             for i in 0..256 {
                 nc_gold[i] = 8'd0;
             }
-            for i in 0..512 {
+            for i in 0..(1 << (AW - 6)) {
                 own_q[i] = 1'b0;
             }
             for p in 0..MW {
@@ -1556,10 +1568,10 @@ module lsu_harness::<CFG: core_cfg> #(
                 r_iniq[e] = 1'b0;
                 r_done[e] = 1'b0;
             }
-            for d in 0..4096 {
+            for d in 0..DN {
                 mem_w[d] = 1'b0;
             }
-            for b in 0..32768 {
+            for b in 0..(1 << AW) {
                 gold_w[b] = 1'b0;
             }
         } else {
@@ -1584,7 +1596,7 @@ module lsu_harness::<CFG: core_cfg> #(
                         rs_q[k]    = 2'd1;
                         rw_q[k]    = {2'd0, lfsr[46 + 2 * k+:2]} + 4'd1;
                         fexcl_q[k] = mr_rfo[k] || lfsr[39 - k];
-                        own_q[mr_addr[k][14:6]] = mr_rfo[k] || lfsr[39 - k];
+                        own_q[mr_addr[k][AW - 1:6]] = mr_rfo[k] || lfsr[39 - k];
                     }
                     2'd1: {
                         rw_q[k] = rw_q[k] - 4'd1;
@@ -1616,8 +1628,8 @@ module lsu_harness::<CFG: core_cfg> #(
                         m[b * 8+:8] = {mw_strb[l][b] repeat 8};
                     }
                     if mw_strb[l] != 8'd0 {
-                        mem[{mw_addr[14:6], l as 3}]   = (mw_old[l] & ~m) | (mw_data[l] & m);
-                        mem_w[{mw_addr[14:6], l as 3}] = 1'b1;
+                        mem[{mw_addr[AW - 1:6], l as 3}]   = (mw_old[l] & ~m) | (mw_data[l] & m);
+                        mem_w[{mw_addr[AW - 1:6], l as 3}] = 1'b1;
                     }
                 }
             }
@@ -1647,13 +1659,13 @@ module lsu_harness::<CFG: core_cfg> #(
             } else if !pr_v_q && lfsr[55:49] <: 7'd2 {
                 pr_v_q   = 1'b1;
                 pr_inc_q = lfsr[31:30] == 2'd0;
-                pr_a_q   = if lfsr[31:30] == 2'd0 ? CTR_VA : 64'h8000_0000 | {49'd0, lfsr[12:10], 12'd0} | {56'd0, lfsr[14:13], 6'd0};
+                pr_a_q   = if lfsr[31:30] == 2'd0 ? CTR_VA : 64'h8000_0000 | pg({lfsr[59:57], lfsr[12:10]}) | {56'd0, lfsr[14:13], 6'd0};
             }
             // invalidates of lines this hart cannot hold E or M
             inv_q = 1'b0;
             if lfsr[47:42] == 6'd0 {
-                let la: logic<64> = 64'h8000_0000 | {49'd0, lfsr[12:10], 12'd0} | {56'd0, lfsr[14:13], 6'd0};
-                if !own_q[la[14:6]] {
+                let la: logic<64> = 64'h8000_0000 | pg({lfsr[59:57], lfsr[12:10]}) | {56'd0, lfsr[14:13], 6'd0};
+                if !own_q[la[AW - 1:6]] {
                     inv_q   = 1'b1;
                     inv_a_q = la;
                 }
@@ -1760,8 +1772,8 @@ module lsu_harness::<CFG: core_cfg> #(
                 if x_wr {
                     for b in 0..16 {
                         if (b as 5) <: x_nb {
-                            gold[(hpo.va[14:0] + b) as 15]   = x_nv[b * 8+:8];
-                            gold_w[(hpo.va[14:0] + b) as 15] = 1'b1;
+                            gold[(hpo.va[AW - 1:0] + b) as AW]   = x_nv[b * 8+:8];
+                            gold_w[(hpo.va[AW - 1:0] + b) as AW] = 1'b1;
                         }
                     }
                 }
@@ -1806,8 +1818,8 @@ module lsu_harness::<CFG: core_cfg> #(
                         let bi: logic<3>  = b;
                         let sz: logic<4>  = 4'd1 << po.op.size;
                         if (bi as 4) <: sz {
-                            gold[(po.va[14:0] + b) as 15]   = po.data[b * 8+:8];
-                            gold_w[(po.va[14:0] + b) as 15] = 1'b1;
+                            gold[(po.va[AW - 1:0] + b) as AW]   = po.data[b * 8+:8];
+                            gold_w[(po.va[AW - 1:0] + b) as AW] = 1'b1;
                         }
                     }
                 }
