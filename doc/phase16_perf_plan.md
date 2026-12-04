@@ -840,3 +840,11 @@ walker ごとに 4 KiB の葉 PTE (V=0) を持つ set 連想のキャッシュ `
 STLB に加えて DTLB を 32→64 (W2・W4 とも)。日常セット: 全体 +7.19 % (CINT +8.29 %、CFP +6.42 %)、上限 +7.49 % にほぼ届く。cactusADM +44.9、omnetpp +24.3、xalancbmk +23.5。
 
 軽いゲートと default (874/0) を全て通過した: N=1 boot 10,301,299、lockstep 10,301,551 (hash 60e504ab77 不変)、litmus N=4 4,340,781、hvlinux 14,265,973。W4 の構成も変わるので、系列の最後の N=4 boot と W4 N=2 が必須である。
+
+### 21.4 TAGE の容量 (上限)
+
+`DIR_ROWS` 1024→4096 で全体 +0.30 % (CINT +0.68 %、gobmk +4.2、sjeng +2.4)、16384 で +0.44 % (gobmk +5.8、sjeng +3.1、astar +2.3)。基準は §21.3。1M 命令の区間では大きな表は温まりきらないので低めに出るが、採らない。
+
+### 21.5 §21.3 の後の内訳
+
+ld_mem が大きいのは mcf 71 %、omnetpp 42 %、bwaves 39 %、xalancbmk 31 %、milc 28 %、zeusmp 25 %。DRAM 遅延のオラクルが +2.85 % だったので、大半は L2 ヒット (読み 1 本 11〜14 サイクル) と L1 ミスの数である。L1D は 16 KiB 4-way で、一般的なコア (32〜64 KiB) より小さい。VIPT を保つには set 数 64 のままウェイを増やす必要があり、dcache のウェイ数は 4 で固定されている。long (FP の長いレイテンシ) は gromacs 26 %、zeusmp 21 %、bwaves 17 %、lbm 15 %。cm_st は lbm 27 %、cactusADM 15 %。
