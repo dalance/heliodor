@@ -808,3 +808,33 @@ bwaves の遅さは L2 128 KB の容量不足だった (bwaves_0_14219 は L1 MP
 日常セット (`lite_set3` 比): 全体 +5.01 % (CFP +7.35 %、CINT +1.77 %)。bwaves +136 %、zeusmp +11 %、mcf +9.0 %、dealII +8.2 %、astar +3.7 %。下がったベンチはない。
 
 軽いゲートと default (874/0) を全て通過した: N=1 boot 10.31M、lockstep 10,304,441 (hash 60e504ab77 不変)、litmus N=4 4,340,781、N=2 13,816,097、hvlinux 14,275,012。系列の最後の N=4 boot と W4 N=2 が必須である。
+
+## 21. 一般的なコアとの差と TLB (2026-12-04)
+
+### 21.1 上限の測定
+
+一般的な OoO コアと比べて足りない機構を並べ、日常セット (`lite_l2512` 比、SimPoint に基づく推定) で上限を測ってから順序を決めた。
+
+| 実験 | 全体 | 主なベンチ |
+|---|---|---|
+| RAS 8→32 段 × FETCH_W | −0.17 % | 採らない |
+| DRAM の r_lat 17→1 (オラクル) | +2.85 % | milc +12.8、omnetpp +8.5、gcc +7.5。mcf・bwaves はほぼ 0 |
+| DTLB=ITLB=512 全連想 | +7.49 % | cactusADM +45、omnetpp +29、xalancbmk +27、gamess +26、mcf +15、povray +14、perlbench +9.8 |
+| DTLB だけ 512 | +6.58 % | I 側の上乗せは約 0.9 % |
+| DTLB 64 / ITLB 32 | +4.23 % | cactusADM と gamess はここで上限、mcf +1.8 |
+
+フロントエンドの内訳: I キャッシュ待ちは小さい (gobmk 6.4 %、perlbench 2.7 %)。間接分岐の外れは perlbench 5.54 MPKI、sjeng 3.89、povray 2.69。リターンの外れは omnetpp 2.7、povray 2.15、xalancbmk 1.98。条件分岐は astar 21.9、gobmk 15.5、hmmer 12.2、sjeng 10.6 MPKI。
+
+順序: STLB → (L2 ストリーマ、上限は小さい) → ITTAGE → TAGE の容量 → move 除去・融合 → FDIP。
+
+### 21.2 STLB
+
+walker ごとに 4 KiB の葉 PTE (V=0) を持つ set 連想のキャッシュ `stlb` (512 エントリ 4-way、`STLB_D_N`/`STLB_I_N`)。walk の開始で 1 サイクル (`LOOK`) 引き、当たれば葉を読んだのと同じ状態 (`w_pte_q`、`w_lvl_q=0`) から完了するので、完了時の検査はすべてそのまま効く。A=1 で、ストア・AMO なら D=1 のときだけ近道する。超ページと NAPOT は入れないので、アドレス付きの SFENCE.VMA はその set だけを消せばよい。それ以外の無効化は全部消す。ゲストの変換 (two-stage) は入れない。
+
+日常セット: 全体 +5.88 % (CINT +7.66 %、CFP +4.64 %)。xalancbmk +22.2、omnetpp +21.8、gamess +25.3、mcf +14.2、povray +12.4、zeusmp +11.8、cactusADM +13.0。上限との差はほぼ cactusADM で、L1 の容量で決まっている。
+
+軽いゲートと default (874/0) を全て通過した: N=1 boot 10,306,524、lockstep 10,309,271 (hash 60e504ab77 不変)、litmus N=4 4,340,781、hvlinux 14,275,012 (ゲストは V=1 なので不変)。
+
+### 21.3 DTLB を 64 に
+
+STLB に加えて DTLB を 32→64 (W2・W4 とも)。日常セット: 全体 +7.19 % (CINT +8.29 %、CFP +6.42 %)、上限 +7.49 % にほぼ届く。cactusADM +44.9、omnetpp +24.3、xalancbmk +23.5。
