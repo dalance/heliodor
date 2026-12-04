@@ -47,6 +47,7 @@
 /// - requesters send no VA without a key (xlate_pkg::noncanon, gpa_big)
 pub module ptw::<CFG: core_cfg> #(
     param QN     : u32                        = 4               ,
+    param STLB_N : u32                        = 0               , // second-level TLB entries, 0 for none
     param MEM_LAT: u32                        = fu_pkg::RESP_LAT, // accept to response
     param PMA_N  : u32                        = 1               ,
     param PMA_TBL: pma_pkg::PmaRegion [PMA_N] = '{
@@ -158,6 +159,7 @@ pub module ptw::<CFG: core_cfg> #(
         PARK, // a fill event before the read is presented again
         RES, // a guest leaf is final: resume the other stage or complete
         DONE, // completion: install, answer, broadcast
+        LOOK, // the second-level TLB answers the walk's VPN
     }
 
     // The walk position after a G-stage walk of gpa is started; fin: for the
@@ -302,6 +304,7 @@ pub module ptw::<CFG: core_cfg> #(
     var w_any_q  : logic           ; // PARK waits for the end of any fill
     var w_id_q   : logic      <IDW>;
     var w_side_q : logic           ; // an IFU walk
+    var w_sh_q   : logic           ; // the leaf came from the second-level TLB
 
     let in_key : PtwKey = key_of(i_req, i_ctx.virt);
     let in_gone: logic  = gone(i_kill, i_owner_drop, i_req.tag.rob_v, i_req.tag.rob);
@@ -348,6 +351,8 @@ pub module ptw::<CFG: core_cfg> #(
     let s_own : logic        = own_n[pick_i];
     let s_x   : XEff         = xeff(i_ctx, s_req.hlv);
     let s_go  : Go           = go_init(s_req.va, s_x);
+    // A V = 0 walk first looks its VPN up in the second-level TLB.
+    let s_look: logic        = STLB_N != 0 && !s_x.two && s_go.st == WSt::REQ;
 
     always_ff {
         if_reset {
@@ -695,6 +700,38 @@ pub module ptw::<CFG: core_cfg> #(
     assign o_resp = resp_q;
     assign o_evt  = evt_q;
 
+    // ---- second-level TLB ----
+
+    // A hit completes the walk from the cached leaf when no A/D update could
+    // be due: A is set, and D is set or the access does not write.
+    var l_hit: logic    ;
+    var l_pte: logic<64>;
+    if STLB_N != 0 :gen_stlb {
+        var sh: logic;
+        inst u_stlb: stlb #(
+            SETS: STLB_N / 4,
+            WAYS: 4         ,
+        ) (
+            clk                                                                         ,
+            rst                                                                         ,
+            i_rd     : start && s_look                                                  ,
+            i_rd_vpn : vpn_of(s_req.va)                                                 ,
+            i_rd_asid: s_x.asid                                                         ,
+            o_hit    : sh                                                               ,
+            o_pte    : l_pte                                                            ,
+            i_wr     : install && !x.two && w_lvl_q == 2'd0 && !w_pte_q[63] && !w_sh_q,
+            i_wr_vpn : vpn_of(va)                                                       ,
+            i_wr_asid: x.asid                                                           ,
+            i_wr_pte : w_pte_q                                                          ,
+            i_inv                                                                       ,
+        );
+        let wr_acc: logic = w_req_q.acc == AccKind::STORE || w_req_q.acc == AccKind::AMO;
+        assign l_hit = sh && l_pte[6] && (l_pte[7] || !wr_acc);
+    } else {
+        assign l_hit = 1'b0;
+        assign l_pte = '0;
+    }
+
     // ---- the walk: state ----
 
     always_ff {
@@ -720,7 +757,7 @@ pub module ptw::<CFG: core_cfg> #(
             case w_st_q {
                 WSt::IDLE: {
                     if start {
-                        w_st_q    = s_go.st;
+                        w_st_q    = if s_look ? WSt::LOOK : s_go.st;
                         w_own_q   = s_own;
                         w_stale_q = epoch_mv;
                         w_wr_q    = 1'b0;
@@ -788,6 +825,9 @@ pub module ptw::<CFG: core_cfg> #(
                         w_st_q = WSt::REQ;
                     }
                 }
+                WSt::LOOK: {
+                    w_st_q = if l_hit ? WSt::DONE : WSt::REQ;
+                }
                 WSt::RES: {
                     w_adr_q = 1'b0;
                     w_wr_q  = 1'b0;
@@ -805,6 +845,7 @@ pub module ptw::<CFG: core_cfg> #(
             w_lvl_q  = 2'd2;
             w_flt_q  = Flt::NONE;
             w_side_q = s_req.tag.client == MemClient::IFU;
+            w_sh_q   = 1'b0;
             w_seta_q = 1'b0;
             w_setd_q = 1'b0;
             w_vsw_q  = 1'b0;
@@ -891,6 +932,10 @@ pub module ptw::<CFG: core_cfg> #(
                 w_big_q = g_big;
                 w_g_q   = 1'b0;
             }
+        } else if w_st_q == WSt::LOOK && l_hit {
+            w_pte_q = l_pte;
+            w_lvl_q = 2'd0;
+            w_sh_q  = 1'b1;
         } else if r_my {
             w_fid_q = rs.fill_id;
             w_any_q = rs.kind != RespKind::MISS;
@@ -924,6 +969,8 @@ pub module ptw::<CFG: core_cfg> #(
         o_perf.gfault   = done && gf_end;
         o_perf.vs_ad    = mem_acc && w_wr_q && x.two && !w_g_q;
         o_perf.vsw      = r_hit && !ad_diff && !p_fault && p_leaf && vs_gchk;
+        o_perf.stlb_hit = w_st_q == WSt::LOOK && l_hit;
+        o_perf.stlb_mis = w_st_q == WSt::LOOK && !l_hit;
     }
 
     #[ifdef(HELIODOR_CHK)]

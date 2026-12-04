@@ -1,0 +1,140 @@
+/// Second-level TLB of one walker: a set-associative cache of Sv39 4 KiB
+/// leaf PTEs (V = 0), SETS sets of WAYS ways, looked up when a walk starts
+///
+/// # Owns
+///
+/// - a hit returns a leaf PTE that was a faultless walk's leaf for the same
+///   VPN, and the same ASID unless the PTE is global, and that no
+///   invalidation covered since it was written
+/// - a way written in the cycle of a lookup's read does not hit that lookup
+///
+/// # Rationale
+///
+/// - 4 KiB leaves only: an SFENCE.VMA with an address then clears the one
+///   set the address indexes. A superpage or NAPOT leaf would be cached as
+///   slices under other VPNs that such a fence does not reach; the L1 TLB
+///   holds those, and one of its entries covers the whole page
+/// - the PTE is kept whole, so the walker resumes from it as if it had read
+///   the leaf, and every check of the completion applies unchanged
+/// - valid bits live in flops so that an invalidation clears them in one
+///   cycle; the rows are SRAM (sram_1r1w, one per way) without reset
+/// - an invalidation other than an SFENCE.VMA with an address clears every
+///   entry: guest fences and ASID-only fences are rare, and the cache holds
+///   no guest translations to keep
+pub module stlb #(
+    param SETS: u32 = 128,
+    param WAYS: u32 = 4  ,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    /// Read the set of i_rd_vpn; o_hit and o_pte answer in the
+    /// next cycle for this key
+    i_rd     : input  logic    ,
+    /// See i_rd.
+    i_rd_vpn : input  logic<29>,
+    /// See i_rd.
+    i_rd_asid: input  logic<16>,
+    /// The cycle after i_rd
+    o_hit    : output logic    ,
+    /// See o_hit.
+    o_pte    : output logic<64>,
+
+    /// Written on this edge into the set's victim; dropped in a
+    /// cycle of i_inv
+    i_wr     : input logic    ,
+    /// See i_wr.
+    i_wr_vpn : input logic<29>,
+    /// See i_wr.
+    i_wr_asid: input logic<16>,
+    /// See i_wr.
+    i_wr_pte : input logic<64>,
+
+    /// Applied on this edge
+    i_inv: input xlate_pkg::TlbInv,
+) {
+    const IW : u32 = tag_pkg::idx_w(SETS);
+    const WW : u32 = tag_pkg::idx_w(WAYS);
+    const TW : u32 = 29 - IW;
+    const ROW: u32 = TW + 16 + 64;
+
+    var v_q : logic<WAYS> [SETS];
+    var rr_q: logic<WW>   [SETS];
+
+    let r_set: logic<IW> = i_rd_vpn[IW - 1:0];
+    let w_set: logic<IW> = i_wr_vpn[IW - 1:0];
+
+    var k_vpn_q : logic<29>  ;
+    var k_asid_q: logic<16>  ;
+    var k_mask_q: logic<WAYS>; // ways written in the read cycle
+
+    // The victim: the first invalid way, else the set's round-robin way.
+    var w_way: logic<WAYS>;
+    always_comb {
+        let inv_w: logic<WAYS> = ~v_q[w_set];
+        w_way = if inv_w != '0 ? tree_first::<WAYS>(inv_w) : (1 as WAYS) << rr_q[w_set];
+    }
+    let wr: logic = i_wr && !i_inv.valid;
+
+    var rows: logic<ROW> [WAYS];
+    for w in 0..WAYS :gen_way {
+        inst u_row: sram_1r1w #(
+            DEPTH: SETS,
+            WIDTH: ROW ,
+        ) (
+            clk                                                      ,
+            i_re   : i_rd                                            ,
+            i_raddr: r_set                                           ,
+            o_rdata: rows[w]                                         ,
+            i_we   : wr && w_way[w]                                  ,
+            i_waddr: w_set                                           ,
+            i_wdata: {i_wr_vpn[28:IW], i_wr_asid, i_wr_pte} as ROW,
+        );
+    }
+
+    var hit_w: logic<WAYS>;
+    always_comb {
+        for w in 0..WAYS {
+            let tag : logic<TW> = rows[w][ROW - 1:16 + 64];
+            let asid: logic<16> = rows[w][16 + 63:64];
+            let glb : logic     = rows[w][5];
+            hit_w[w] = v_q[k_vpn_q[IW - 1:0]][w] && !k_mask_q[w] && tag == k_vpn_q[28:IW] && (glb || asid == k_asid_q);
+        }
+    }
+    assign o_hit = hit_w != '0;
+    always_comb {
+        o_pte = '0;
+        for w in 0..WAYS {
+            if hit_w[w] {
+                o_pte = rows[w][63:0];
+            }
+        }
+    }
+
+    always_ff {
+        if i_rd {
+            k_vpn_q  = i_rd_vpn;
+            k_asid_q = i_rd_asid;
+            k_mask_q = if wr && w_set == r_set ? w_way : '0;
+        }
+    }
+
+    let inv_set: logic = i_inv.kind == xlate_pkg::InvKind::SFENCE && !i_inv.all_va;
+    let i_set  : logic<IW> = i_inv.va[12 + IW - 1:12];
+
+    always_ff {
+        if_reset {
+            v_q  = '{default: '0};
+            rr_q = '{default: '0};
+        } else if i_inv.valid {
+            if inv_set {
+                v_q[i_set] = '0;
+            } else {
+                v_q = '{default: '0};
+            }
+        } else if wr {
+            v_q[w_set]  = v_q[w_set] | w_way;
+            rr_q[w_set] = rr_q[w_set] + 1;
+        }
+    }
+}
