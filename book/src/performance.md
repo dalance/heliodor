@@ -88,26 +88,26 @@ These are from the quick set, not the full set of SimPoint points, so they are a
 rough excerpt: a SimPoint-based estimate with two intervals per workload and one
 million measured instructions after one million of warmup. The core is the
 2-wide configuration with the default 512 KiB L2, and memory is the harness's
-fixed-latency model. The geomean of IPC is 0.959 over the 12 integer
-benchmarks, 1.100 over the 17 floating-point benchmarks and 1.039 over all 29.
+fixed-latency model. The geomean of IPC is 1.059 over the 12 integer
+benchmarks, 1.219 over the 17 floating-point benchmarks and 1.150 over all 29.
 
 | Benchmark | IPC | Benchmark | IPC |
 |---|---|---|---|
-| 400.perlbench | 1.086 | 453.povray | 0.943 |
-| 401.bzip2 | 1.246 | 454.calculix | 1.599 |
-| 403.gcc | 0.943 | 456.hmmer | 1.318 |
-| 410.bwaves | 0.773 | 458.sjeng | 1.126 |
-| 416.gamess | 1.311 | 459.GemsFDTD | 1.506 |
-| 429.mcf | 0.334 | 462.libquantum | 1.652 |
-| 433.milc | 1.230 | 464.h264ref | 1.439 |
-| 434.zeusmp | 0.655 | 465.tonto | 1.075 |
-| 435.gromacs | 0.866 | 470.lbm | 0.858 |
-| 436.cactusADM | 0.831 | 471.omnetpp | 0.607 |
-| 437.leslie3d | 1.112 | 473.astar | 0.838 |
-| 444.namd | 1.305 | 481.wrf | 0.952 |
-| 445.gobmk | 0.982 | 482.sphinx3 | 1.785 |
-| 447.dealII | 1.583 | 483.xalancbmk | 0.803 |
-| 450.soplex | 1.048 |  | |
+| 400.perlbench | 1.186 | 453.povray | 1.136 |
+| 401.bzip2 | 1.357 | 454.calculix | 1.625 |
+| 403.gcc | 1.025 | 456.hmmer | 1.344 |
+| 410.bwaves | 1.079 | 458.sjeng | 1.197 |
+| 416.gamess | 1.665 | 459.GemsFDTD | 1.532 |
+| 429.mcf | 0.402 | 462.libquantum | 1.654 |
+| 433.milc | 1.231 | 464.h264ref | 1.497 |
+| 434.zeusmp | 0.745 | 465.tonto | 1.092 |
+| 435.gromacs | 0.961 | 470.lbm | 0.870 |
+| 436.cactusADM | 1.215 | 471.omnetpp | 0.786 |
+| 437.leslie3d | 1.337 | 473.astar | 0.906 |
+| 444.namd | 1.389 | 481.wrf | 0.953 |
+| 445.gobmk | 1.027 | 482.sphinx3 | 1.794 |
+| 447.dealII | 1.618 | 483.xalancbmk | 1.027 |
+| 450.soplex | 1.095 |  | |
 
 ## Linux boots and litmus
 
@@ -121,15 +121,15 @@ at the default time base).
 
 | Test | Harts | 2-wide | 4-wide |
 |---|---|---|---|
-| Linux 5.15 | 1 | 10,305,641 | 8,817,127 |
-| Linux 5.15 | 2 | 13,816,097 | 12,229,964 |
-| Linux 5.15 | 4 | 19,332,976 | 16,916,118 |
-| Linux 6.6 | 1 | 17,238,981 | 15,007,819 |
-| Linux 6.6 | 2 | 42,316,733 | 56,856,247 |
-| Linux 7.1 | 1 | 14,737,183 | 12,676,686 |
-| Linux 7.1 | 2 | 26,257,995 | 32,625,117 |
-| Linux 7.1 with vector | 1 | 16,058,172 | 13,681,805 |
-| Guest Linux under the hypervisor | 1 | 14,275,012 | 12,225,525 |
+| Linux 5.15 | 1 | 10,244,783 | 8,742,097 |
+| Linux 5.15 | 2 | 13,793,079 | 12,171,147 |
+| Linux 5.15 | 4 | 18,883,732 | 16,862,517 |
+| Linux 6.6 | 1 | 17,209,761 | 14,903,723 |
+| Linux 6.6 | 2 | 42,210,922 | 56,777,832 |
+| Linux 7.1 | 1 | 14,617,252 | 12,554,544 |
+| Linux 7.1 | 2 | 26,151,337 | 32,409,829 |
+| Linux 7.1 with vector | 1 | 15,904,089 | 13,530,206 |
+| Guest Linux under the hypervisor | 1 | 14,186,311 | 12,167,835 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
 
 The 4-wide core is faster on the single-hart boots. On the 6.6 and 7.1 two-hart

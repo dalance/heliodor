@@ -128,17 +128,17 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      (`test_w2_litmus_2hart`) already runs in step 1. Any forbidden-outcome hit is a
      memory-model bug; see `test/litmus/litmus.S` for the tohost encoding.
   3. `veryl test --ignored --test test_soc_smp_linux_boot_2hart` — N=2 SMP Linux boot
-     (**13,816,097 cycles**, ~30 min). N=1 single-hart is `--ignored --test
-     test_soc_linux_boot` (**10,305,641 cycles**, ~7 min). The N=1 boot in golden
+     (**13,793,079 cycles**, ~30 min). N=1 single-hart is `--ignored --test
+     test_soc_linux_boot` (**10,244,783 cycles**, ~7 min). The N=1 boot in golden
      lockstep (retire-count mtime, trace hash checked against the old-core golden) is
-     `--ignored --test test_w2_linux_boot_lockstep` (10,304,441 cycles, ~7 min); run it
+     `--ignored --test test_w2_linux_boot_lockstep` (10,244,837 cycles, ~7 min); run it
      after any change that can alter the retire stream.
   4. `veryl test --ignored --test test_soc_smp_linux_boot_4hart`: N=4 SMP Linux boot
-     (**19,332,976 cycles**, ~2.6 h at ~2.7k cy/s). W4 is `test_w4_smp_linux_boot_4hart` (16,916,118
+     (**18,883,732 cycles**, ~2.6 h at ~2.7k cy/s). W4 is `test_w4_smp_linux_boot_4hart` (16,862,517
      cycles, ~3.5 h at ~1.35k cy/s). The Verilator wrappers give identical cycle counts
      and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_soc_hvlinux`: guest Linux under the type-1
-     hypervisor (**14,275,012 cycles**, ~10 min; the guest runs 2,048 CBOs, the
+     hypervisor (**14,186,311 cycles**, ~10 min; the guest runs 2,048 CBOs, the
      5.15 boots none, 6.6 4,096 and 7.1 2,048). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
