@@ -113,6 +113,27 @@ Smaia/Ssaia の CSR を全て持つ。値の範囲を絞るもの:
 - 読み: DRAM のラインフィルと uncached の読みで RRESP が OKAY でなければ、要求した load や fetch を access fault にする。ラインフィルなら、そのラインはキャッシュに入れない。投機的な load は、例外の情報を LQ に載せて retire 時に上げる (今の page fault と同じ経路)。
 - 書き込み: SB と L2 の書き戻し、uncached の store の BRESP エラーは命令に結べないので、APLIC (PLIC) の専用ソースに割込みとして出す。記録のレジスタは M3 の RERI でまとめて作り、M1 では sticky ビットを MMIO から読めるようにするだけにとどめる。
 
+### 4.8.1 手順 1 の設計 (2026-12-06)
+
+調べた現状:
+
+- 内蔵の装置 (CLINT、UART、PLIC、debug memory) の読みは、hart の D slot の単発の要求が memory_bus の読みの許可を得たサイクルに、装置が組合せで値を返す (mem_ctrl はこの許可をそのまま `o_hgrant` として通す)。書きは memory_bus の書きの許可のサイクルに装置に入る。外部の装置は応答に何サイクルもかかるので、この形に乗らない。
+- 非キャッシュの load と store は `io_unit` が head で 1 つずつ実行する。load は先行する store がすべて見えて (`i_ordering_empty`) から出る。store の完了は「メモリ側が受け付けた」時点 (書きの許可) である。
+- mem_ctrl の書き込みバッファは AWID 0 の FIFO で、B が順に返る前提で作られている。2 本目の AXI ポートを中に入れると、この前提が崩れる。
+
+設計:
+
+- PMA の `Target` に `EXT` を足す (`logic<2>` → `logic<3>`、`PMA_ATTR_W` 13 → 14)。外部 MMIO の窓は PMA 表に `EXT` の領域として載せ、SoC は番地ではなく PMA で判定する。既定の表には載せない (開発中の既定は今の挙動)。
+- SoC に AXI4 マスタのモジュール `mmio_axi` を足す。DRAM のポートとも mem_ctrl とも独立で、転送は全体で同時に 1 本 (64 ビット、ARLEN/AWLEN 0、ID 0) とする。MMIO の性能は問わない。
+  - 読み: hart の D slot の単発の要求で、PMA が `EXT` のものは memory_bus へ出さず、`mmio_axi` が受ける (hart 間はラウンドロビン)。R が来たサイクルに、その hart の D slot の許可とデータを `mmio_axi` が出す。
+  - 書き: memory_bus の書きの許可のサイクルに `mmio_axi` が取り込む。`mmio_axi` が転送中なら、`EXT` への書きの許可を止める (今の「書き込みバッファが満杯なら止める」と同じ位置)。B を待ってから次の転送を受ける。
+  - 順序: 転送が全体で 1 本なので、`EXT` への書きの後の `EXT` からの読みは、書きの B の後に出る。
+- エラー:
+  - 読み: RRESP が OKAY でなければ、D slot の許可と一緒にエラーをコアへ返す。dcache は `UNC_DONE` の事象にエラーのビットを載せ、`io_unit` は load を load access fault (cause 5、tval は VA) で完了させる。`IoOp` に VA を足す。mem_ctrl の DRAM と ROM の非キャッシュの単発の読み (`ST_UNCD`) も同じ経路でエラーを返す。
+  - 書き: store は受け付けた時点で完了しているので、BRESP のエラーは sticky のビット (`o_mmio_err`) にする。割込みのソースへの接続は APLIC と一緒に行う (§4.6)。
+  - キャッシュのラインフィル (dcache、icache、PTW) の読みのエラーは、MSHR と fill の経路に手が入るので手順 1 の後半に分ける。
+- 検証: テストベンチに外部 MMIO の AXI スレーブのモデル (遅延と、番地で選ぶ SLVERR/DECERR) を置き、bare-metal の directed テストで、読み書き、書きの後の読みの順序、読みのエラーによる access fault、書きのエラーの sticky ビットを確かめる。既存のゲートは PMA 表に `EXT` が無いので、サイクル数が変わらないことを確かめる。
+
 ### 4.9 ファームウェアと DTB
 
 - `test/linux/fw/linux_boot_fw.S` に AIA の初期化を足す: mstateen0 の AIA、IMSIC、CSRIND を立てる、APLIC M ドメインで全ソースを S ドメインへ委譲し `smsiaddrcfg` を設定して lock する。IPI は今の SBI (CLINT の msip) のまま動く。Linux 7.1 は IMSIC があると IPI に IMSIC を使う。
