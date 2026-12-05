@@ -1,0 +1,156 @@
+# Phase 17 計画: 割込み、I/O、RAS
+
+## 1. 目的
+
+Heliodor を SoC に組み込むときに求められる周辺の機構を、一般的なアプリケーションコアの水準まで揃える。Phase 17 は次の 3 段階からなる (2026-12-05、ユーザ決定)。
+
+| 段階 | 内容 |
+|---|---|
+| M1 AIA | Smaia/Ssaia、IMSIC (ゲスト用のファイルを含む)、APLIC、外部 MMIO ポート、バスエラーの報告 |
+| M2 I/O 経路と IOMMU | I/O coherent ポート、検証用の DMA エンジン、RISC-V IOMMU (必要なら CBQRI) |
+| M3 RAS | パリティと SECDED、毒の伝搬、RERI のエラー記録、Smrnmi、Smdbltrp/Ssdbltrp |
+
+Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaffolding を持たない、RAM の分類規則) はそのまま守る。
+
+【決定】(2026-12-05、ユーザ) 各機構は構成定数で入れ、開発中の既定は今の挙動とする。各段階の完了時に既定を on にし、サイクル数の基準とドキュメントを取り直す (Phase 16 の L1D 8-way と同じ)。M3 の ECC を既定にする時期は、合成と配置の作業と合わせる。
+
+## 2. 現状 (2026-12-05、master `1d856365`)
+
+- 周辺は CLINT (`0x0200_0000`)、PLIC (`0x0C00_0000`、31 ソース、hart あたり M と S の 2 context)、UART (`0x1000_0000`)、Debug Module だけで、どれも SoC の中にある。SoC から外へ出るのは DRAM と ROM 向けの AXI4 マスタ 1 本で、外部の周辺へ出る MMIO ポートも、外部からメモリへ入るポートも無い。
+- 外部割込みの入力は PLIC に足す `i_ext_irq_src` だけである。
+- H 拡張は GEILEN = 0 である (M5 の決定)。hgeie、hgeip、hstatus.VGEIN は 0 固定で、ゲストへの外部割込みは hypervisor が hvip.VSEIP で注入する。
+- Smaia/Ssaia の CSR は無い。mstateen0 の AIA、IMSIC ビットは 0 固定で、CSRIND (Sscsrind) は実装済みである (Smcdeleg の sireg/sireg2 で使っている)。
+- AXI の RRESP/BRESP が OKAY でないとき、`mem_ctrl` は SoC の端子に sticky のビットを立てるだけで、コアには知らせない。
+- 参照モデル: spike (`toolchain/versions.env` の `b86c9bba`) は IMSIC (M、S、VS のファイル、GEILEN) と APLIC を持ち、番地は QEMU virt と同じ (IMSIC M `0x2400_0000`、S `0x2800_0000`、APLIC M `0x0C00_0000`、S `0x0D00_0000`)。IMSIC の番号の数は 2047 で固定である。Sail は AIA を持たず、ACT には AIA のテストが無い (テスト計画の文書 `docs/ctp/src/aia.adoc` だけ)。
+- Linux: AIA のドライバ (`irq-riscv-imsic`、`irq-riscv-aplic`) は 6.10 で入った。手元の 7.1 の設定は `RISCV_APLIC`、`RISCV_APLIC_MSI`、`RISCV_IMSIC` を有効にしている。5.15 と 6.6 は AIA を使えない。hypervisor のゲスト (`test/hv/Image`) は 7.1 である。
+
+## 3. 段階と完了条件
+
+### M1 AIA
+
+1. 外部 MMIO ポートとバスエラー (§4.7、§4.8)。AIA と独立に入れられるので先に行う。
+2. コア側の CSR と IMSIC (§4.3〜§4.5)。GEILEN = 0 で S と M のファイルだけを先に動かす。
+3. APLIC (§4.6) とファームウェア、DTB (§4.9)。7.1 の N=1、N=2 boot が AIA で通ることを確かめる。
+4. ゲスト用のファイル (GEILEN ≥ 1)。hypervisor のテストに guest file 経由の割込みを足す。
+5. 既定を AIA にし、5.15 と 6.6 のゲートを PLIC 構成に固定する (§4.10)。
+
+完了条件: §5 のゲートを全て通し、AIA を既定にした構成で基準を取り直す。
+
+### M2 I/O 経路と IOMMU
+
+§6。I/O coherent ポートと DMA エンジンを先に作り、IOMMU は性能を測る手段と一緒に入れる。
+
+### M3 RAS
+
+§7。
+
+## 4. M1 AIA の設計
+
+### 4.1 構成定数
+
+| 定数 | 値 | 既定 (開発中 → 完了時) | 意味 |
+|---|---|---|---|
+| `IRQ_ARCH` | PLIC、AIA | PLIC → AIA | 外部割込みの方式。SoC の構成 |
+| `IMSIC_IDS` | 63、127、…、2047 (64 の倍数 − 1) | 255 | 割込みファイル 1 つの番号の数 |
+| `GEILEN` | 0〜63 | 0 → 1 | hart あたりのゲスト用ファイルの数 |
+| `APLIC_SRCS` | 1〜1023 | 31 | APLIC の割込みソースの数 (今の PLIC と同じ) |
+| `EXT_MMIO_*` | 番地と大きさ | 無し → 有り | 外部 MMIO の窓 (§4.7) |
+
+コア側の CSR は `IRQ_ARCH` が AIA のときだけ存在し、PLIC 構成では今と同じく不正命令になる。
+
+### 4.2 メモリマップ
+
+spike と QEMU virt の番地に合わせる。cosim の参照と DTB をそのまま共有できる。
+
+| 装置 | 番地 | 大きさ |
+|---|---|---|
+| APLIC M ドメイン | `0x0C00_0000` | 32 KiB (PLIC 構成では PLIC がここに入る) |
+| APLIC S ドメイン | `0x0D00_0000` | 32 KiB |
+| IMSIC M ファイル | `0x2400_0000` + 4 KiB × hart | hart あたり 4 KiB |
+| IMSIC S とゲストのファイル | `0x2800_0000` + (1 + GEILEN) × 4 KiB × hart (2 のべき乗に切り上げ) | hart あたり (1 + GEILEN) × 4 KiB |
+
+### 4.3 IMSIC の置き場所と書き込みの経路
+
+- 割込みファイルは hart ごとに持ち、コアの中 (`heliodor_core` の下の 1 モジュール) に置く。CSR (`*ireg`、`*topei`) からの読み書きを短い経路で済ませるためである。
+- MMIO から見える IMSIC のレジスタは `seteipnum_le` (offset 0) だけで、書き込み専用である (`seteipnum_be` は持たない、読みは 0)。SoC の MMIO の復号で IMSIC の窓を hart と file の番号に分け、該当するコアへ 1 本の書き込みを届ける。今の MMIO は単一の DRAM 許可で直列化されている (`heliodor_soc_smp` のヘッダ) ので、同じサイクルに 2 つの書き込みが届くことは無い。
+- 送り手は 3 種類ある。他の hart の store (Linux の IPI)、APLIC の MSI、M2 以降の DMA と IOMMU。M2 で I/O 側から来る MSI も同じ入口に入れる。
+- 番号の範囲外 (`IMSIC_IDS` より大きい、または 0) の書き込みは捨てる。
+
+### 4.4 CSR
+
+Smaia/Ssaia の CSR を全て持つ。値の範囲を絞るもの:
+
+- 主要割込みの優先度 (`iprio0`〜`iprio15`、`*iselect` 0x30〜0x3F) と `hviprio1/2` は read-only zero (仕様が許す)。優先度は既定の順になる。
+- `mvien`/`mvip` は SSIP (1)、SEIP (9)、LCOFI (13) を持つ。13 番より上の局所割込みは無い。
+- `hvien`/`hvip` の 13 番より上と `hvictl` は仕様の必須の範囲で持つ。`hvictl.IID` が 9 以外を表せるかは実装定義で、今回は最小の範囲にとどめる。
+- `hstatus.VGEIN`、`hgeie`、`hgeip` は GEILEN ビットを持つ。SGEIP (12) が立つようになる。
+- `*iselect` 0x70 (`eidelivery`)、0x72 (`eithreshold`)、0x80〜0xBF (`eip`)、0xC0〜0xFF (`eie`) は該当するファイルを読み書きする。RV64 では奇数番の `eip`/`eie` は存在しない。`IMSIC_IDS` を超える部分は read-only zero。
+- `vsiselect`/`vsireg`/`vstopei` は hstatus.VGEIN で選んだゲスト用のファイルを指す。VGEIN が無効なら仕様どおり不正命令か仮想命令になる。
+- mstateen0 の AIA (59)、IMSIC (58) ビットと hstateen0 の同じビットが意味を持つようになる。
+
+### 4.5 topei の計算
+
+`*topei` は pending かつ enable の番号のうち最小のもの (eithreshold 未満に限る) である。`IMSIC_IDS` = 255 で 1 ファイル 255 ビットの優先度エンコーダになる。逐次の反復で書くと CP を握るので、64 ビットの語ごとの先頭検出を木で組み、語の間をもう一段の木で選ぶ。
+
+topei をレジスタに置くか組合せで出すかは、CSR の claim (`csrrw stopei` が読んだ番号の pending を落とす) と次の読みの間に何サイクル空くかで決める。CSR 命令の実行の間隔を測ってから決める (未決)。
+
+### 4.6 APLIC
+
+- M ドメイン (root) と S ドメインの 2 つ。PLIC と同じく SoC に 1 つ置く。
+- 配送は MSI モードだけを実装する (IMSIC がある構成では仕様が直接配送を必須にしない)。target レジスタの hart、guest、EIID から IMSIC への MSI 書き込みを作り、§4.3 の入口へ送る。
+- ソースのモードは Inactive、Detached、Edge1/0、Level1/0 を持つ。`genmsi` を持つ。
+- `mmsiaddrcfg`/`smsiaddrcfg` は M ドメインからだけ書ける。ファームウェアが設定して lock する。
+
+### 4.7 外部 MMIO ポート
+
+- PMA の device 領域の一部を SoC の外へ出す AXI4 マスタを足す (DRAM のポートとは別)。uncached で、1 回の転送は 8 バイト以下。
+- 窓の番地は構成定数とし、既定を `0x4000_0000`〜`0x7FFF_FFFF` (1 GiB) とする案 (未決、QEMU virt では PCIe の MMIO の位置)。
+- 外部の割込みは APLIC (PLIC 構成では PLIC) のソースへ入れる。
+
+### 4.8 バスエラー
+
+- 読み: DRAM のラインフィルと uncached の読みで RRESP が OKAY でなければ、要求した load や fetch を access fault にする。ラインフィルなら、そのラインはキャッシュに入れない。投機的な load は、例外の情報を LQ に載せて retire 時に上げる (今の page fault と同じ経路)。
+- 書き込み: SB と L2 の書き戻し、uncached の store の BRESP エラーは命令に結べないので、APLIC (PLIC) の専用ソースに割込みとして出す。記録のレジスタは M3 の RERI でまとめて作り、M1 では sticky ビットを MMIO から読めるようにするだけにとどめる。
+
+### 4.9 ファームウェアと DTB
+
+- `test/linux/fw/linux_boot_fw.S` に AIA の初期化を足す: mstateen0 の AIA、IMSIC、CSRIND を立てる、APLIC M ドメインで全ソースを S ドメインへ委譲し `smsiaddrcfg` を設定して lock する。IPI は今の SBI (CLINT の msip) のまま動く。Linux 7.1 は IMSIC があると IPI に IMSIC を使う。
+- 7.1 の DTB に IMSIC (`riscv,imsics`) と APLIC (`riscv,aplic`) のノードを足した AIA 版を作る。5.15 と 6.6 の DTB は変えない。
+- hypervisor (`test/hv/hv.c`) は、ゲスト用ファイルのページをゲストの G-stage に写し、hstatus.VGEIN を設定する。ゲストの DTB に IMSIC のノードを足す。
+
+### 4.10 既定を切り替えた後のゲート
+
+【決定】(2026-12-05、ユーザ、案 (b)) 既定の SoC は AIA にして PLIC を置かない。Linux 5.15 のゲート (N=1、2、4 boot、golden lockstep) は PLIC 構成に固定する。6.6 も AIA のドライバを持たないので同じく PLIC 構成に固定する。AIA の動作は 7.1 の boot ゲートで確かめる。lockstep の golden (旧コア、5.15) はそのまま使える。
+
+## 5. M1 の検証
+
+- 単体: IMSIC と APLIC のモジュールテスト (番号の範囲、threshold、claim、edge と level、委譲、MSI の生成)。
+- directed: M、S、VS の各ファイルで外部割込みを受けて claim する bare-metal のテスト。stateen、VGEIN の不正値、`*iselect` の範囲外を含む。
+- spike cosim: spike は IMSIC と APLIC を持つので、DUT の IMSIC が受けた MSI を spike の対応するファイルにも pend させる shim を足す (`cosim/spike/src/shim.cc`)。DTB の番号の数は `IMSIC_IDS` に合わせ、ソフトウェアは範囲外を触らない。
+- Linux: 7.1 の N=1、N=2 boot (W2、W4) を AIA 構成で通す。N=2 で IMSIC の IPI と hart 間の MMIO 書き込みが動く。hvlinux はゲスト用ファイルを使う版を足す。
+- 既存のゲートは開発中は今の既定 (PLIC) で回し、サイクル数は変わらないこと (CSR を足しただけでは retire の列は変わらない) を確かめる。
+- ACT には AIA のテストが無いので、`heliodor.yaml` に Smaia/Ssaia を宣言しても機械検証は増えない。
+
+## 6. M2 I/O 経路と IOMMU (概要)
+
+- I/O coherent なスレーブポート (AXI4) を L2 に入れる。I/O 側はキャッシュを持たないので、L2 ディレクトリは大きくならない。書き込みは L1 のコピーを無効化してから L2 に入れる。メモリ系の変更なので、各段階で N=4 boot を回す。
+- 検証用の DMA エンジン: ディスクリプタで連続、ストライド、ランダムのアクセスを作り、帯域と遅延を数える。Linux から使うためのドライバをどう用意するかは M2 の初めに決める (未決)。
+- IOMMU: RISC-V IOMMU 仕様に従う。デバイスコンテキスト (DDT) と プロセスコンテキスト (PDT) の表引き、2 段の変換、IOTLB、コマンドキューと fault キュー、MSI の変換 (IMSIC へ)、性能カウンタ (`iohpmcycles`、`iohpmctr`)。ATS と page request は持たない。
+- 【決定】(2026-12-05、ユーザ) リセット時のモードは Bare (素通し) とし、IOMMU のドライバを持たないソフトウェアでも DMA が動くようにする。
+- 性能: 2 段変換のミスは入れ子の表引きで最大 15 回ほどの読みになる。最初は機能と性能カウンタを作り、DMA エンジンの負荷で素通しと変換ありを比べてから、page walk cache、ミス中のヒット、複数のウォーカーなどを足す。資源量の調整はしない (Phase 16 と同じ方針)。
+- Linux の RISC-V IOMMU のドライバは 7.1 にある。7.1 の設定は今 `IOMMU_SUPPORT` を無効にしている。
+
+## 7. M3 RAS (概要)
+
+- 保護の方式: L1I、ITLB、DTLB、STLB、BTB はパリティ (誤りなら無効化して取り直す)。L1D のタグは複製が 6 つあるのでパリティ。L1D のデータと L2 (タグ、データ、ディレクトリ) は SECDED。訂正は普段の読みの経路に入れず、誤りを見つけたときだけ再実行する。
+- 毒: 訂正できない dirty なデータに毒を付け、使った命令だけを precise な例外にする。dcache、L2、MSHR、LSU、DMA の経路に伝える。
+- RERI: hart、L2、メモリ制御にエラー記録のバンクを置き、訂正できた誤りは APLIC、訂正できない誤りは RNMI で知らせる。誤りの注入レジスタを持つ。
+- Smrnmi (`mnscratch`、`mnepc`、`mncause`、`mnstatus`、`mnret`) と Smdbltrp/Ssdbltrp。
+- 面積の見積もり (未測定): コアの SRAM が 1 割弱増え、L2 のデータが 12.5 % 増える。SRAM の幅が変わるので、合成と配置の作業と時期を合わせる。
+
+## 8. 未決
+
+1. topei をレジスタに置くか (§4.5)。
+2. 外部 MMIO の窓の既定の番地 (§4.7)。
+3. GEILEN の既定値 (1 を案とする)。
+4. M2 の DMA エンジンを Linux から使う方法 (§6)。
