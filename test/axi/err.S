@@ -1,8 +1,9 @@
 /* AXI directed test of the error observation (design U46): reads and a
  * write of DRAM addresses the PMA backs but the slave does not (the harness
  * gives the slave 2 MiB of the 4 MiB DRAM region), so the slave answers
- * DECERR on R and B. The core sees no fault; the harness requires both
- * sticky error flags of the SoC. Same mappings as i1.S.
+ * DECERR on R and B. The uncached read takes a load access fault with mtval
+ * its address; the line read and the write take none. The harness requires
+ * both sticky error flags of the SoC. Same mappings as i1.S.
  *
  * tohost = 1 at the end; a trap writes (mcause << 8) | 0xE0.
  */
@@ -13,7 +14,7 @@
 .section .text.init
 .globl _start
 _start:
-    la   t0, trap_handler
+    la   t0, fault_handler
     csrw mtvec, t0
 
     li   t0, -1
@@ -46,7 +47,20 @@ s_main:
     li   t1, 0x5a5a
     sd   t1, 64(a1)         /* NC write: DECERR B */
     fence rw, rw
-    ld   t2, 64(a1)         /* NC read: DECERR */
+    addi a2, a1, 64
+    ld   t2, 0(a2)          /* NC read: DECERR, load access fault */
+    li   t0, 0x5E0          /* returned: no fault */
+    la   t1, tohost
+    sw   t0, 0(t1)
+1:  j    1b
+
+/* The NC read's load access fault ends the test; any other trap fails. */
+fault_handler:
+    csrr t0, mcause
+    li   t1, 5
+    bne  t0, t1, trap_handler
+    csrr t0, mtval
+    bne  t0, a2, trap_handler
     li   t0, 1
     la   t1, tohost
     sw   t0, 0(t1)

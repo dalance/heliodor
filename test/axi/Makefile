@@ -1,13 +1,13 @@
 # AXI4 directed tests: i1.S (a read after a write the slave has not
-# finished), i4.S (a write into a line being gathered, two harts) and
-# err.S (DECERR responses).
+# finished), i4.S (a write into a line being gathered, two harts),
+# err.S (DECERR responses) and ext.S (the external MMIO port).
 # Same flat layout as ../coh/ad.ld.
 CC      = riscv64-unknown-elf-gcc
 OBJCOPY = riscv64-unknown-elf-objcopy
 CFLAGS  = -march=rv64ima_zicsr -mabi=lp64 -nostdlib -nostartfiles -ffreestanding
 ELF2HEX = python3 ../c/bin2hex.py
 
-all: i1.hex i4.hex err.hex
+all: i1.hex i4.hex err.hex ext.hex
 
 i1.elf: i1.S ../coh/ad.ld
 	$(CC) $(CFLAGS) -T ../coh/ad.ld -o $@ i1.S
@@ -29,6 +29,13 @@ err.elf: err.S ../coh/ad.ld
 err.hex: err.elf
 	$(OBJCOPY) -O binary $< err.bin
 	$(ELF2HEX) err.bin $@
+
+ext.elf: ext.S ../coh/ad.ld
+	$(CC) $(CFLAGS) -T ../coh/ad.ld -o $@ ext.S
+
+ext.hex: ext.elf
+	$(OBJCOPY) -O binary $< ext.bin
+	$(ELF2HEX) ext.bin $@
 
 clean:
 	rm -f *.elf *.bin *.hex

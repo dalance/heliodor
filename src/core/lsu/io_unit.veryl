@@ -41,6 +41,9 @@ pub module io_unit::<CFG: core_cfg> (
     i_atomic_empty  : input logic,
     /// Lane 0 of commit retired: the op this unit holds
     i_head_retired  : input logic,
+    /// The data translation context: whether a load's tval is a guest
+    /// virtual address
+    i_ctx           : input xlate_pkg::XlateCtx,
 
     /// Registered HEAD slot request; i_head_gnt (t) answers it,
     /// i_head_slot (t + 2) is A
@@ -105,6 +108,7 @@ pub module io_unit::<CFG: core_cfg> (
     var pid_q    : FillId;
     var done_q   : logic ;
     var data_q   : logic<64>;
+    var err_q    : logic ; // the load's read was answered with a bus error
 
     let busy  : logic = ph_q != Ph::IDLE;
     let ld_ok : logic = i_ld.valid && i_tok.valid && i_tok.tag == i_ld.tag.rob;
@@ -143,7 +147,8 @@ pub module io_unit::<CFG: core_cfg> (
     let r_cmo  : logic = rsp && cmo_q && i_resp.kind == RespKind::HIT;
     let r_again: logic = rsp && !r_pend && !r_cmo;
     let pid    : FillId = if ph_q == Ph::PEND ? pid_q : i_resp.fill_id;
-    let ev_done: logic = i_evt.valid && i_evt.fill_id == pid && (i_evt.kind == (if st_q && !home_q ? EvKind::WT_DONE : EvKind::UNC_DONE));
+    let ev_err : logic = i_evt.kind == EvKind::UNC_ERR && !st_q;
+    let ev_done: logic = i_evt.valid && i_evt.fill_id == pid && (ev_err || i_evt.kind == (if st_q && !home_q ? EvKind::WT_DONE : EvKind::UNC_DONE));
     let fin    : logic = (ph_q == Ph::PEND || r_pend) && ev_done;
 
     always_ff {
@@ -155,10 +160,12 @@ pub module io_unit::<CFG: core_cfg> (
             started_q = 1'b0;
             pid_q     = '0;
             done_q    = 1'b0;
+            err_q     = 1'b0;
         } else {
             done_q = fin;
             if fin {
                 data_q = i_evt.data;
+                err_q  = ev_err;
             }
             if dead {
                 ph_q      = Ph::IDLE;
@@ -217,6 +224,7 @@ pub module io_unit::<CFG: core_cfg> (
     assign o_st_done = done_q && st_q;
     assign o_done_id = op_q.id;
 
+    var sh_wb: WbPacket;
     inst u_wb: fu_blocking_shell::<CFG> (
         clk                                                          ,
         rst                                                          ,
@@ -232,9 +240,22 @@ pub module io_unit::<CFG: core_cfg> (
         o_hf_req                                                     ,
         o_hf_tag     : _                                             ,
         i_wb_grant                                                   ,
-        o_wb                                                         ,
+        o_wb         : sh_wb                                         ,
         o_wake                                                       ,
     );
+
+    // A bus error completes the load with a load access fault.
+    let ld_x : xlate_pkg::XEff = xlate_pkg::xeff(i_ctx, op_q.op.hlv);
+    always_comb {
+        o_wb = sh_wb;
+        if err_q {
+            o_wb.exc.valid = 1'b1;
+            o_wb.exc.cause = 6'd5;
+            o_wb.exc.tsel  = exc_pkg::TvSel::VAL;
+            o_wb.exc.gva   = ld_x.two;
+            o_wb.tval      = op_q.va;
+        }
+    }
 
     always_comb {
         o_perf.load     = present && !cmo_q && !st_q;
@@ -265,7 +286,7 @@ pub module io_unit::<CFG: core_cfg> (
             i_tok_ok   : tok_ok                        ,
             i_started  : started_q                     ,
             i_wait_resp: ph_q == Ph::RESP || ph_q == Ph::PEND,
-            i_kill_st  : dead && started_q             ,
+            i_kill_st  : dead && started_q && !err_q   , // a bus error's trap kills its load
             i_forbid   : present && after_q            ,
             o_chk                                      ,
         );

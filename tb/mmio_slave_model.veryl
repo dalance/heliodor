@@ -1,0 +1,153 @@
+// mmio_slave_model: an AXI4 slave behind the SoC's external MMIO port, for
+// the directed tests of that port.
+//
+// A 4 KiB register page, repeated over the whole window (offset = addr[11:0]):
+//   0x000-0xdff  read/write storage, byte strobed
+//   0xe00-0xeff  writes answer SLVERR (the storage is not written)
+//   0xf00-0xff7  reads answer SLVERR (data 0)
+//   0xff8        read: the number of reads accepted before this one, so a
+//                program can check that no read was repeated
+// Each R and B comes LAT cycles after its request. One read and one write may
+// be outstanding at once, as the port allows at most one transaction.
+//
+// o_bad flags a protocol fault of the master: a transfer that is not
+// naturally aligned to its size, a write strobe outside the bytes its
+// address and size name, a burst, or a second AR or AW while one is pending.
+module mmio_slave_model #(
+    param LAT: u32 = 3,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    i_arvalid: input  logic          ,
+    o_arready: output logic          ,
+    i_araddr : input  pma_pkg::Pa    ,
+    i_arsize : input  logic      <3> ,
+    o_rvalid : output logic          ,
+    i_rready : input  logic          ,
+    o_rdata  : output logic      <64>,
+    o_rresp  : output logic      <2> ,
+    i_awvalid: input  logic          ,
+    o_awready: output logic          ,
+    i_awaddr : input  pma_pkg::Pa    ,
+    i_awsize : input  logic      <3> ,
+    i_wvalid : input  logic          ,
+    o_wready : output logic          ,
+    i_wdata  : input  logic      <64>,
+    i_wstrb  : input  logic      <8> ,
+    o_bvalid : output logic          ,
+    i_bready : input  logic          ,
+    o_bresp  : output logic      <2> ,
+
+    o_bad: output logic,
+) {
+    var mem   : logic<64> [512];
+    var rd_n  : logic<32>      ;
+    var r_cnt : logic<32>      ; // LAT countdown of the pending read; 0 = none
+    var r_addr: pma_pkg::Pa    ;
+    var w_cnt : logic<32>      ;
+    var aw_q  : logic          ; // AW taken, W awaited or B counting
+    var w_q   : logic          ;
+    var aw_a  : pma_pkg::Pa    ;
+    var aw_sz : logic<3>       ;
+    var w_d   : logic<64>      ;
+    var w_s   : logic<8>       ;
+    var bad_q : logic          ;
+
+    function size_mask (
+        a : input logic<3>,
+        sz: input logic<3>,
+    ) -> logic<8> {
+        let n: logic<8> = if sz == 3'd0 ? 8'h01 : if sz == 3'd1 ? 8'h03 : if sz == 3'd2 ? 8'h0f : 8'hff;
+        return n << a;
+    }
+    function misal (
+        a : input logic<3>,
+        sz: input logic<3>,
+    ) -> logic {
+        return (sz == 3'd1 && a[0]) || (sz == 3'd2 && a[1:0] != 2'd0) || (sz == 3'd3 && a != 3'd0) || sz >: 3'd3;
+    }
+
+    let r_off: logic<12> = r_addr[11:0];
+    let w_off: logic<12> = aw_a[11:0];
+    let r_err: logic     = r_off >= 12'hf00 && r_off <: 12'hff8;
+    let w_err: logic     = w_off >= 12'he00 && w_off <: 12'hf00;
+
+    // The storage has no reset; a write lands when its AW and W are both in.
+    let w_land: logic = aw_q && w_q && w_cnt == 0 && !w_err;
+    always_ff (clk) {
+        if w_land {
+            for b in 0..8 {
+                if w_s[b] {
+                    mem[w_off[11:3]][b * 8+:8] = w_d[b * 8+:8];
+                }
+            }
+        }
+    }
+
+    assign o_arready = r_cnt == 0;
+    assign o_rvalid  = r_cnt == 1;
+    assign o_rdata   = if r_err ? 64'd0 : if r_off == 12'hff8 ? {32'd0, rd_n - 32'd1} : mem[r_off[11:3]];
+    assign o_rresp   = if r_err ? 2'b10 : 2'b00;
+    assign o_awready = !aw_q;
+    assign o_wready  = !w_q;
+    assign o_bvalid  = aw_q && w_q && w_cnt == 1;
+    assign o_bresp   = if w_err ? 2'b10 : 2'b00;
+    assign o_bad     = bad_q;
+
+    always_ff {
+        if_reset {
+            rd_n   = 32'd0;
+            r_cnt  = 32'd0;
+            r_addr = '0;
+            w_cnt  = 32'd0;
+            aw_q   = 1'b0;
+            w_q    = 1'b0;
+            aw_a   = '0;
+            aw_sz  = 3'd0;
+            w_d    = 64'd0;
+            w_s    = 8'd0;
+            bad_q  = 1'b0;
+        } else {
+            if i_arvalid && o_arready {
+                r_addr = i_araddr;
+                r_cnt  = LAT + 1;
+                rd_n   = rd_n + 32'd1;
+                if misal(i_araddr[2:0], i_arsize) {
+                    bad_q = 1'b1;
+                }
+            } else if r_cnt >: 1 {
+                r_cnt = r_cnt - 1;
+            } else if r_cnt == 1 && i_rready {
+                r_cnt = 32'd0;
+            }
+            if i_awvalid && o_awready {
+                aw_q  = 1'b1;
+                aw_a  = i_awaddr;
+                aw_sz = i_awsize;
+                if misal(i_awaddr[2:0], i_awsize) {
+                    bad_q = 1'b1;
+                }
+            }
+            if i_wvalid && o_wready {
+                w_q = 1'b1;
+                w_d = i_wdata;
+                w_s = i_wstrb;
+            }
+            if aw_q && w_q {
+                if w_cnt == 0 {
+                    w_cnt = LAT;
+                    if (w_s & ~size_mask(aw_a[2:0], aw_sz)) != 8'd0 {
+                        bad_q = 1'b1;
+                    }
+                } else if w_cnt >: 1 {
+                    w_cnt = w_cnt - 1;
+                } else if i_bready {
+                    w_cnt = 32'd0;
+                    aw_q  = 1'b0;
+                    w_q   = 1'b0;
+                }
+            }
+        }
+    }
+}

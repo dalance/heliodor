@@ -1,0 +1,216 @@
+/// The SoC's external MMIO port: an AXI4 master for the devices behind the
+/// PMA regions of target EXT.
+///
+/// # Owns
+///
+/// - one transaction at a time over the whole port: a read or a write is
+///   accepted only while the port is idle, and the next one waits for the R
+///   or the B of the last, so a read never passes an earlier write
+/// - every AXI valid and payload comes from registers and holds until its
+///   ready; RREADY and BREADY are always 1
+/// - a transfer has the size of the access: ARSIZE/AWSIZE and the byte
+///   offset come from the strobes, so a device sees no neighbouring bytes
+///
+/// # Rationale
+///
+/// - a read is the D slot's single beat of one hart. The hart holds its
+///   request until o_rgnt, the cycle after the R, and drops it in the next
+///   cycle, so a granted request is never accepted twice
+/// - a write is taken in the cycle the SoC grants it, which the SoC allows
+///   only while o_wready. A write has priority over a read in the same cycle
+/// - the store completed for the hart when it was granted, so a write error
+///   has no instruction to fault: it sets o_err[1]. A read error returns with
+///   the grant and o_err[0] records it too
+/// - accesses to an EXT region are naturally aligned (the region is not
+///   misaligned_ok), so the strobes are one aligned power-of-two run
+pub module mmio_axi #(
+    param N_HARTS: u32 = 1,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    // Per-hart single-beat read: the address and byte strobes within the
+    // dword. o_rgnt is a one-cycle pulse with o_rdata and o_rerr.
+    i_rreq : input  logic      <N_HARTS>         ,
+    i_raddr: input  pma_pkg::Pa          [N_HARTS],
+    i_rstrb: input  logic      <8>       [N_HARTS],
+    o_rgnt : output logic      <N_HARTS>         ,
+    o_rdata: output logic      <64>              ,
+    o_rerr : output logic                        ,
+
+    // The granted write of this cycle: its dword lane and strobes.
+    o_wready: output logic        ,
+    i_wvalid: input  logic        ,
+    i_waddr : input  pma_pkg::Pa  ,
+    i_wdata : input  logic     <64>,
+    i_wstrb : input  logic     <8> ,
+
+    // Sticky errors: bit 0 RRESP, bit 1 BRESP != OKAY.
+    o_err: output logic<2>,
+
+    // AXI4 master, 64-bit data, single transfers, no ID.
+    o_arvalid: output logic          ,
+    i_arready: input  logic          ,
+    o_araddr : output pma_pkg::Pa    ,
+    o_arsize : output logic      <3> ,
+    i_rvalid : input  logic          ,
+    o_rready : output logic          ,
+    i_rdata  : input  logic      <64>,
+    i_rresp  : input  logic      <2> ,
+    o_awvalid: output logic          ,
+    i_awready: input  logic          ,
+    o_awaddr : output pma_pkg::Pa    ,
+    o_awsize : output logic      <3> ,
+    o_wvalid : output logic          ,
+    i_wready : input  logic          ,
+    o_wdata  : output logic      <64>,
+    o_wstrb  : output logic      <8> ,
+    i_bvalid : input  logic          ,
+    o_bready : output logic          ,
+    i_bresp  : input  logic      <2> ,
+) {
+    const HW: u32 = if N_HARTS >= 2 ? $clog2(N_HARTS) : 1;
+
+    enum St: logic<2> {
+        IDLE,
+        RD, // AR presented or R awaited
+        GNT, // R arrived: the hart is granted this cycle
+        WR, // AW/W presented or B awaited
+    }
+
+    // The byte offset and AxSIZE of an aligned run of strobes.
+    function strb_off (
+        s: input logic<8>,
+    ) -> logic<3> {
+        var o: logic<3>;
+        o = 3'd0;
+        for b in 0..8 {
+            if s[7 - b] {
+                o = (7 - b) as 3;
+            }
+        }
+        return o;
+    }
+    function strb_size (
+        s: input logic<8>,
+    ) -> logic<3> {
+        return if s == 8'hff ? 3'd3 : if s == 8'h0f || s == 8'hf0 ? 3'd2 : if s == 8'h03 || s == 8'h0c || s == 8'h30 || s == 8'hc0 ? 3'd1 : 3'd0;
+    }
+
+    var st_q  : St             ;
+    var hart_q: logic<HW>      ;
+    var rr_q  : logic<HW>      ; // the hart a read search starts from
+    var addr_q: pma_pkg::Pa    ;
+    var size_q: logic     <3>  ;
+    var data_q: logic     <64> ;
+    var strb_q: logic     <8>  ;
+    var rerr_q: logic          ;
+    var ar_q  : logic          ;
+    var aw_q  : logic          ;
+    var w_q   : logic          ;
+    var err_q : logic     <2>  ;
+
+    // The first requesting hart from rr_q.
+    var r_any: logic    ;
+    var r_sel: logic<HW>;
+    always_comb {
+        r_any = 1'b0;
+        r_sel = '0;
+        for k in 0..N_HARTS {
+            let h: logic<HW> = if rr_q + k >= N_HARTS ? rr_q + k - N_HARTS : rr_q + k;
+            if !r_any && i_rreq[h] {
+                r_any = 1'b1;
+                r_sel = h;
+            }
+        }
+    }
+
+    let idle   : logic = st_q == St::IDLE;
+    let w_take : logic = idle && i_wvalid;
+    let r_take : logic = idle && !i_wvalid && r_any;
+
+    assign o_wready = idle;
+    for h in 0..N_HARTS :g_gnt {
+        assign o_rgnt[h] = st_q == St::GNT && hart_q == h && i_rreq[h];
+    }
+    assign o_rdata = data_q;
+    assign o_rerr  = rerr_q;
+    assign o_err   = err_q;
+
+    assign o_arvalid = ar_q;
+    assign o_araddr  = addr_q;
+    assign o_arsize  = size_q;
+    assign o_rready  = 1'b1;
+    assign o_awvalid = aw_q;
+    assign o_awaddr  = addr_q;
+    assign o_awsize  = size_q;
+    assign o_wvalid  = w_q;
+    assign o_wdata   = data_q;
+    assign o_wstrb   = strb_q;
+    assign o_bready  = 1'b1;
+
+    always_ff {
+        if_reset {
+            st_q   = St::IDLE;
+            hart_q = '0;
+            rr_q   = '0;
+            addr_q = '0;
+            size_q = 3'd0;
+            data_q = '0;
+            strb_q = 8'd0;
+            rerr_q = 1'b0;
+            ar_q   = 1'b0;
+            aw_q   = 1'b0;
+            w_q    = 1'b0;
+            err_q  = 2'd0;
+        } else {
+            case st_q {
+                St::IDLE: if w_take {
+                    addr_q = {i_waddr[pma_pkg::PALEN - 1:3], strb_off(i_wstrb)};
+                    size_q = strb_size(i_wstrb);
+                    data_q = i_wdata;
+                    strb_q = i_wstrb;
+                    aw_q   = 1'b1;
+                    w_q    = 1'b1;
+                    st_q   = St::WR;
+                } else if r_take {
+                    hart_q = r_sel;
+                    rr_q   = if r_sel == (N_HARTS - 1) as HW ? '0 : r_sel + 1;
+                    addr_q = {i_raddr[r_sel][pma_pkg::PALEN - 1:3], strb_off(i_rstrb[r_sel])};
+                    size_q = strb_size(i_rstrb[r_sel]);
+                    ar_q   = 1'b1;
+                    st_q   = St::RD;
+                }
+                St::RD: {
+                    if ar_q && i_arready {
+                        ar_q = 1'b0;
+                    }
+                    if i_rvalid {
+                        data_q = i_rdata;
+                        rerr_q = i_rresp != 2'b00;
+                        if i_rresp != 2'b00 {
+                            err_q[0] = 1'b1;
+                        }
+                        st_q = St::GNT;
+                    }
+                }
+                St::GNT: st_q = St::IDLE;
+                St::WR : {
+                    if aw_q && i_awready {
+                        aw_q = 1'b0;
+                    }
+                    if w_q && i_wready {
+                        w_q = 1'b0;
+                    }
+                    if i_bvalid {
+                        if i_bresp != 2'b00 {
+                            err_q[1] = 1'b1;
+                        }
+                        st_q = St::IDLE;
+                    }
+                }
+                default: {}
+            }
+        }
+    }
+}

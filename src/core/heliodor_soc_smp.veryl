@@ -102,6 +102,33 @@ pub module heliodor_soc_smp #(
     // Sticky AXI errors: bit 0 RRESP, bit 1 BRESP != OKAY, bit 2
     // a slave protocol fault (unexpected R beat, RLAST misplaced, BID != 0).
     o_axi_err    : output logic<3>       ,
+    // External MMIO port (PMA target EXT): AXI4 master, 64-bit data, one
+    // single transfer at a time, sized by the access, no ID. RREADY and
+    // BREADY are 1.
+    o_mmio_arvalid: output logic                 ,
+    i_mmio_arready: input  logic       = 1'b0    ,
+    o_mmio_araddr : output pma_pkg::Pa           ,
+    o_mmio_arsize : output logic      <3>        ,
+    o_mmio_arprot : output logic      <3>        ,
+    i_mmio_rvalid : input  logic       = 1'b0    ,
+    o_mmio_rready : output logic                 ,
+    i_mmio_rdata  : input  logic      <64> = 0   ,
+    i_mmio_rresp  : input  logic      <2>  = 0   ,
+    o_mmio_awvalid: output logic                 ,
+    i_mmio_awready: input  logic       = 1'b0    ,
+    o_mmio_awaddr : output pma_pkg::Pa           ,
+    o_mmio_awsize : output logic      <3>        ,
+    o_mmio_awprot : output logic      <3>        ,
+    o_mmio_wvalid : output logic                 ,
+    i_mmio_wready : input  logic       = 1'b0    ,
+    o_mmio_wdata  : output logic      <64>       ,
+    o_mmio_wstrb  : output logic      <8>        ,
+    i_mmio_bvalid : input  logic       = 1'b0    ,
+    o_mmio_bready : output logic                 ,
+    i_mmio_bresp  : input  logic      <2>  = 0   ,
+    // Sticky external MMIO errors: bit 0 RRESP, bit 1 BRESP != OKAY. A read
+    // error also faults its load; a write error has no instruction to fault.
+    o_mmio_err    : output logic<2>       ,
     // UART TX observation (shared)
     o_uart_tx_valid: output logic   ,
     o_uart_tx_data : output logic<8>,
@@ -185,6 +212,8 @@ pub module heliodor_soc_smp #(
     const IS   : u32 = N_HARTS * D_SPH;
 
     // Per-hart MMIO address decode.
+    var in_io   : logic [N_HARTS]; // the D slot's address is an internal device
+    var in_ext  : logic [N_HARTS]; // the D slot's address is behind the external MMIO port
     var in_clint: logic [N_HARTS];
     var in_uart : logic [N_HARTS];
     var in_plic : logic [N_HARTS];
@@ -193,19 +222,25 @@ pub module heliodor_soc_smp #(
     var in_uart_w : logic [N_HARTS];
     var in_plic_w : logic [N_HARTS];
     var in_dm_w: logic [N_HARTS];
+    var in_io_w : logic [N_HARTS]; // an internal device (target IO)
+    var in_ext_w: logic [N_HARTS]; // a device behind the external MMIO port
     for h in 0..N_HARTS :gen_wdec {
         let w_attr: pma_pkg::PmaAttr = pma_check::<PMA_N>(c_dmemw_addr[h][pma_pkg::PALEN - 1:0], PMA_REGIONS);
         assign in_dram_w[h] = w_attr.backed && (w_attr.target == pma_pkg::Target::DRAM);
         assign in_dm_w[h]   = w_attr.backed && (w_attr.target == pma_pkg::Target::DEBUG);
+        assign in_io_w[h]   = w_attr.backed && (w_attr.target == pma_pkg::Target::IO);
+        assign in_ext_w[h]  = w_attr.backed && (w_attr.target == pma_pkg::Target::EXT);
     }
     for h in 0..N_HARTS :gen_dec {
-        assign in_clint[h]   = c_dmem_addr[h][31:24] == 8'h02;
-        assign in_uart[h]    = c_dmem_addr[h][31:28] == 4'h1;
-        assign in_plic[h]    = c_dmem_addr[h][31:24] == 8'h0c; // P9.5: PLIC
+        // The device windows split the target IO only, so an EXT region
+        // never aliases a device.
+        assign in_clint[h]   = in_io[h] && c_dmem_addr[h][31:24] == 8'h02;
+        assign in_uart[h]    = in_io[h] && c_dmem_addr[h][31:28] == 4'h1;
+        assign in_plic[h]    = in_io[h] && c_dmem_addr[h][31:24] == 8'h0c; // P9.5: PLIC
         // S23: the write channel carries its own address.
-        assign in_clint_w[h] = c_dmemw_addr[h][31:24] == 8'h02;
-        assign in_uart_w[h]  = c_dmemw_addr[h][31:28] == 4'h1;
-        assign in_plic_w[h]  = c_dmemw_addr[h][31:24] == 8'h0c;
+        assign in_clint_w[h] = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h02;
+        assign in_uart_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:28] == 4'h1;
+        assign in_plic_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h0c;
     }
 
     // Per-hart DRAM request bundle into the memory_bus arbiter. wen/ren/wstrb are
@@ -226,6 +261,7 @@ pub module heliodor_soc_smp #(
     var ctrl_hgrant  : logic     [MC_N];
     var ctrl_hrdy    : logic     [MC_N];
     var ctrl_hrdata  : logic<64> [MC_N];
+    var ctrl_herr    : logic     [MC_N];
     var l2_t_addr    : logic<64>          ;
     var l2_cren      : logic              ;
     var l2_cdata     : logic<64> [8]      ;
@@ -291,7 +327,17 @@ pub module heliodor_soc_smp #(
         assign d_rom[h]    = d_attr.target == pma_pkg::Target::ROM;
         assign i_rom[h]    = i_attr.target == pma_pkg::Target::ROM;
         assign in_dm[h]    = d_attr.backed && (d_attr.target == pma_pkg::Target::DEBUG);
+        assign in_io[h]    = d_attr.backed && (d_attr.target == pma_pkg::Target::IO);
+        assign in_ext[h]   = d_attr.backed && (d_attr.target == pma_pkg::Target::EXT);
         assign in_dm_i[h]  = i_attr.backed && (i_attr.target == pma_pkg::Target::DEBUG);
+    }
+
+    // The D slot's single beat to the external MMIO port: mmio_axi takes it
+    // instead of the bus read channel and grants it after the R.
+    var c_dmem_rstrb: logic<8> [N_HARTS];
+    var ext_rreq    : logic<N_HARTS>    ;
+    for h in 0..N_HARTS :gen_ext_rd {
+        assign ext_rreq[h] = c_dmem_req[h] && !c_dmem_line[h] && !c_dmem_cmo[h] && in_ext[h];
     }
 
     // memory_bus DRAM arbiter outputs (S23: per-channel downstream → L2),
@@ -347,7 +393,7 @@ pub module heliodor_soc_smp #(
         assign bus_in_raddr[h] = if !d_single && i_single ? c_imemr_addr[h] : c_dmem_addr[h];
         assign bus_in_ren[h]   = (c_dmem_ren[h] && !c_dmem_line[h] && !d_on_axi[h] && !c_dmem_cmo[h])
             || (i_single && ctrl_hgrant[IS + h]);
-        assign bus_in_rreq[h]  = ctrl_bus_rreq[h] && !sba_iocyc;
+        assign bus_in_rreq[h]  = ctrl_bus_rreq[h] && !sba_iocyc && !ext_rreq[h];
         assign bus_in_waddr[h] = c_dmemw_addr[h];
         for l in 0..8 :gen_busin_lane {
             assign bus_in_wdata[h * 8 + l] = c_dmem_wdata[h * 8 + l];
@@ -441,9 +487,18 @@ pub module heliodor_soc_smp #(
     }
     let wv_line: pma_pkg::Line = bus_dramw_addr[pma_pkg::PALEN - 1:6];
 
+    // External MMIO port wires (u_mmio below).
+    var mmio_wready: logic         ;
+    var mmio_rgnt  : logic<N_HARTS>;
+    var mmio_rdata : logic<64>     ;
+    var mmio_rerr  : logic         ;
+    // A write to the external MMIO port waits while the port is busy.
+    let w_sel_attr: pma_pkg::PmaAttr = pma_check::<PMA_N>(bus_dramw_addr[pma_pkg::PALEN - 1:0], PMA_REGIONS);
+    let w_sel_ext : logic            = w_sel_attr.backed && w_sel_attr.target == pma_pkg::Target::EXT;
     let wgrant_ok: logic = !ctrl_wb_full && !w_veto && (!w_req_on || mc_wt_ok)
         && !(clint_ren_w && w_in_clint) && !(uart_ren_w && w_in_uart)
-        && !(plic_ren_w && w_in_plic) && !sba_wsel && !sba_iocyc && !sys_drain;
+        && !(plic_ren_w && w_in_plic) && !sba_wsel && !sba_iocyc && !sys_drain
+        && !(w_sel_ext && !mmio_wready);
     let sba_wfire: logic = sba_wsel && !ctrl_wb_full && !sys_drain && mc_wt_ok;
     assign bus_dram_wen = bus_o_wen || sba_wfire;
     assign bus_dramw_wb = bus_o_wb && !sba_wown;
@@ -574,6 +629,7 @@ pub module heliodor_soc_smp #(
         i_hrom        : mc_rom                              ,
         i_hcmo        : mc_cmo                              ,
         o_hexcl       : ctrl_hexcl                          , // P9.2: grant state to the L1
+        o_herr        : ctrl_herr                           ,
         i_sba_wr      : sba_req.write                       ,
         o_sba_wok     : sba_wok                             ,
         o_bus_rreq    : ctrl_bus_rreq                       ,
@@ -871,6 +927,66 @@ pub module heliodor_soc_smp #(
         o_irq_s: plic_irq_s       ,
     );
 
+    // The external MMIO port. The granted write is the granted hart's (the
+    // enables are hart-exclusive); its strobes come from the hart because
+    // the bus zeroes them outside DRAM.
+    var ext_wen : logic   ;
+    var ext_wstrb: logic<8>;
+    always_comb {
+        ext_wen   = 1'b0;
+        ext_wstrb = 8'd0;
+        for h in 0..N_HARTS {
+            if c_dmem_wen[h] && in_ext_w[h] {
+                ext_wen   = 1'b1;
+                ext_wstrb = ext_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
+            }
+        }
+    }
+    var ext_raddr: pma_pkg::Pa [N_HARTS];
+    for h in 0..N_HARTS :gen_ext_ra {
+        assign ext_raddr[h] = c_dmem_addr[h][pma_pkg::PALEN - 1:0];
+    }
+    inst u_mmio: mmio_axi #(
+        N_HARTS: N_HARTS,
+    ) (
+        clk                                                          ,
+        rst      : sys_rst                                           ,
+        i_rreq   : ext_rreq                                          ,
+        i_raddr  : ext_raddr                                         ,
+        i_rstrb  : c_dmem_rstrb                                      ,
+        o_rgnt   : mmio_rgnt                                         ,
+        o_rdata  : mmio_rdata                                        ,
+        o_rerr   : mmio_rerr                                         ,
+        o_wready : mmio_wready                                       ,
+        i_wvalid : ext_wen                                           ,
+        i_waddr  : bus_dramw_addr[pma_pkg::PALEN - 1:0]              ,
+        i_wdata  : bus_dram_wdata[bus_dramw_addr[5:3]]               ,
+        i_wstrb  : ext_wstrb                                         ,
+        o_err    : o_mmio_err                                        ,
+        o_arvalid: o_mmio_arvalid                                    ,
+        i_arready: i_mmio_arready                                    ,
+        o_araddr : o_mmio_araddr                                     ,
+        o_arsize : o_mmio_arsize                                     ,
+        i_rvalid : i_mmio_rvalid                                     ,
+        o_rready : o_mmio_rready                                     ,
+        i_rdata  : i_mmio_rdata                                      ,
+        i_rresp  : i_mmio_rresp                                      ,
+        o_awvalid: o_mmio_awvalid                                    ,
+        i_awready: i_mmio_awready                                    ,
+        o_awaddr : o_mmio_awaddr                                     ,
+        o_awsize : o_mmio_awsize                                     ,
+        o_wvalid : o_mmio_wvalid                                     ,
+        i_wready : i_mmio_wready                                     ,
+        o_wdata  : o_mmio_wdata                                      ,
+        o_wstrb  : o_mmio_wstrb                                      ,
+        i_bvalid : i_mmio_bvalid                                     ,
+        o_bready : o_mmio_bready                                     ,
+        i_bresp  : i_mmio_bresp                                      ,
+    );
+    // Data, unprivileged, secure: the port carries no privilege today.
+    assign o_mmio_arprot = 3'd0;
+    assign o_mmio_awprot = 3'd0;
+
     var uart_wr_n: logic<32>;
     always_ff (clk, sys_rst) {
         if_reset {
@@ -1066,6 +1182,8 @@ pub module heliodor_soc_smp #(
             plic_rdata
         : if in_dm[h] ?
             dm_rdata
+        : if in_ext[h] ?
+            mmio_rdata
         :
             ctrl_hrdata[h]
         ;
@@ -1092,14 +1210,16 @@ pub module heliodor_soc_smp #(
         var d_gnt  : logic     [D_SPH];
         var d_rdata: logic<64> [D_SPH];
         var d_excl : logic     [D_SPH];
+        var d_err  : logic<D_SPH>      ;
         assign c_dmem_addr[h] = d_addr[0];
         assign c_dmem_req[h]  = d_req[0];
         assign c_dmem_rfo[h]  = d_rfo[0];
         assign d_rdata[0]     = core_dmem_rdata[h];
         for k in 0..D_SPH :gen_dslot {
             assign d_rdy[k]  = ctrl_hrdy[k * N_HARTS + h];
-            assign d_gnt[k]  = ctrl_hgrant[k * N_HARTS + h];
+            assign d_gnt[k]  = ctrl_hgrant[k * N_HARTS + h] || (k == 0 && mmio_rgnt[h]);
             assign d_excl[k] = ctrl_hexcl[k * N_HARTS + h];
+            assign d_err[k]  = if k == 0 && in_ext[h] ? mmio_rerr : ctrl_herr[k * N_HARTS + h];
             if k >: 0 :gen_line {
                 assign d_rdata[k]                    = ctrl_hrdata[k * N_HARTS + h];
                 assign mc_req[k * N_HARTS + h]       = d_req[k];
@@ -1141,6 +1261,8 @@ pub module heliodor_soc_smp #(
                 i_dmem_rdy           : d_rdy                   ,
                 i_dmem_grant         : d_gnt                   ,
                 i_dmem_rdata         : d_rdata                 ,
+                i_dmem_err           : d_err                   ,
+                o_dmem_rstrb         : c_dmem_rstrb[h]         ,
                 i_dmem_fill_excl     : d_excl                  ,
                 o_imemr_addr         : c_imemr_addr[h]         ,
                 o_imemr_req          : c_imemr_req[h]          ,
@@ -1218,6 +1340,8 @@ pub module heliodor_soc_smp #(
                 i_dmem_rdy           : d_rdy                   ,
                 i_dmem_grant         : d_gnt                   ,
                 i_dmem_rdata         : d_rdata                 ,
+                i_dmem_err           : d_err                   ,
+                o_dmem_rstrb         : c_dmem_rstrb[h]         ,
                 i_dmem_fill_excl     : d_excl                  ,
                 o_imemr_addr         : c_imemr_addr[h]         ,
                 o_imemr_req          : c_imemr_req[h]          ,
