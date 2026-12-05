@@ -1,13 +1,14 @@
-# Place the SRAM macros along the core edges, at most two deep, each with
-# its pin edge (the bottom in R0) facing the core or a gap open to it:
+# Place the SRAM macros along the core edges, each with its pin edge (the
+# bottom in R0) facing the core or a gap open to it:
 #
-#   top     the icache arrays in two strips, pins down
-#   left    the BTB in one column, pins down into the gap below each macro
-#   bottom  the direction predictor in two strips from the left corner, pins up
-#   right   the dcache in one column, like the BTB
+#   top     the icache arrays in strips, pins down
+#   left    the BTB in columns, pins down into the gap below each macro
+#   bottom  the direction predictor in strips from the left corner, pins up
+#   right   the dcache in columns, like the BTB
 #
 # The front end's macros so line the top and the left, and the dcache keeps
-# the right side for the back end.
+# the right side for the back end. Each group takes as few strips or columns
+# as fit its edge.
 #
 # Macros in a strip abut. Strips, columns and the macros in a column keep
 # HELIODOR_SRAM_GAP (um) apart, wide enough for a TopMetal1 power stripe.
@@ -94,18 +95,67 @@ proc strip {insts lo hi at y align orient} {
 }
 
 # A column of macros stacked along y with gap between them, centered
-# between lo and hi, against the left or the right core edge.
-proc column {insts lo hi side} {
+# between lo and hi, off by d from the left or the right core edge.
+proc column {insts lo hi side d} {
     global gap rh cy0 cx0 cx1 sw
-    set len [expr {[sum $insts h] + ([llength $insts] - 1) * ($gap + $rh)}]
-    if {$len > $hi - $lo} {
-        error "macro column of [llength $insts] needs [expr {$len / 1000.0}] um, has [expr {($hi - $lo) / 1000.0}]"
-    }
-    set y [snap [expr {$lo + ($hi - $lo - $len) / 2}] $cy0 $rh 1]
+    set y [snap [expr {$lo + ($hi - $lo - [clen $insts]) / 2}] $cy0 $rh 1]
     foreach i $insts {
-        set x [expr {$side eq "left" ? $cx0 : [snap [expr {$cx1 - [w $i]}] $cx0 $sw -1]}]
+        set x [expr {$side eq "left" ? [snap [expr {$cx0 + $d}] $cx0 $sw 1]
+                                     : [snap [expr {$cx1 - $d - [w $i]}] $cx0 $sw -1]}]
         put $i $x $y R0
         set y [snap [expr {$y + [h $i] + $gap}] $cy0 $rh 1]
+    }
+}
+proc clen {insts} {
+    global gap rh
+    expr {[sum $insts h] + ([llength $insts] - 1) * ($gap + $rh)}
+}
+
+# insts in order, cut into n runs of about equal size f.
+proc cut {insts n f} {
+    set total [sum $insts $f]
+    set runs {}
+    set run {}
+    set acc 0
+    foreach i $insts {
+        if {[llength $run] && [llength $runs] < $n - 1
+            && $acc + [$f $i] / 2.0 > $total * ([llength $runs] + 1) / double($n)} {
+            lappend runs $run
+            set run {}
+        }
+        lappend run $i
+        incr acc [$f $i]
+    }
+    lappend runs $run
+}
+
+# The fewest strips that fit insts across the core; returns them.
+proc strips {insts} {
+    global sw cx0 cx1
+    for {set n 1} {$n <= [llength $insts]} {incr n} {
+        set runs [cut $insts $n w]
+        set ok 1
+        foreach r $runs {
+            if {[sum $r w] + [llength $r] * $sw > $cx1 - $cx0} { set ok 0 }
+        }
+        if {$ok} { return $runs }
+    }
+}
+
+# The fewest columns that fit insts between lo and hi; places them.
+proc columns {insts lo hi side} {
+    global gap
+    for {set n 1} {$n <= [llength $insts]} {incr n} {
+        set runs [cut $insts $n h]
+        if {[tcl::mathfunc::max {*}[lmap r $runs { clen $r }]] <= $hi - $lo} break
+    }
+    if {$n > [llength $insts]} {
+        error "no room for [llength $insts] macros between [expr {$lo / 1000.0}] and [expr {$hi / 1000.0}] um"
+    }
+    set d 0
+    foreach r $runs {
+        column $r $lo $hi $side $d
+        incr d [expr {[maxof $r w] + $gap}]
     }
 }
 
@@ -114,27 +164,21 @@ set dir [srams *u_bpu/u_dir*]
 set btb [srams *u_bpu/u_btb*]
 set dc  [srams *u_dc/u_data*]
 
-set half [expr {[llength $ic] / 2}]
-set ic_o [lrange $ic 0 [expr {$half - 1}]]
-set ic_i [lrange $ic $half end]
-set half [expr {[llength $dir] / 2}]
-set dir_o [lrange $dir 0 [expr {$half - 1}]]
-set dir_i [lrange $dir $half end]
+set y $cy1
+foreach r [strips $ic] {
+    strip $r $cx0 $cx1 center $y top R0
+    set y [expr {$y - [maxof $r h] - $gap}]
+}
+set hi $y
+set y $cy0
+foreach r [strips $dir] {
+    strip $r $cx0 $cx1 start $y bottom MX
+    set y [expr {$y + [maxof $r h] + $gap}]
+}
+set lo $y
 
-set top_o [maxof $ic_o h]
-set bot_o [maxof $dir_o h]
-set top   [expr {$top_o + $gap + [maxof $ic_i h]}]
-set bot   [expr {$bot_o + $gap + [maxof $dir_i h]}]
-
-strip $ic_o  $cx0 $cx1 center $cy1                          top    R0
-strip $ic_i  $cx0 $cx1 center [expr {$cy1 - $top_o - $gap}] top    R0
-strip $dir_o $cx0 $cx1 start  $cy0                          bottom MX
-strip $dir_i $cx0 $cx1 start  [expr {$cy0 + $bot_o + $gap}] bottom MX
-
-set lo [expr {$cy0 + $bot + $gap}]
-set hi [expr {$cy1 - $top - $gap}]
-column $btb $lo $hi left
-column $dc  $lo $hi right
+columns $btb $lo $hi left
+columns $dc  $lo $hi right
 
 set all [llength [srams *]]
 if {$placed != $all} {

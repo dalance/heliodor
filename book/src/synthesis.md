@@ -79,9 +79,10 @@ modules in lockstep with the generated ones on random traffic.
 
 ![Floorplan of the 2-wide core](img/floorplan.svg)
 
-The macros are placed by hand along the core edges, at most two deep, each with
-its pin edge facing the logic: the I-cache arrays at the top, the BTB on the left,
-the direction predictor at the bottom and the D-cache data on the right. The gaps
+The macros are placed by hand along the core edges, each with its pin edge
+facing the logic: the I-cache arrays at the top, the BTB on the left,
+the direction predictor at the bottom and the D-cache data on the right. Each
+group takes as few rows or columns as fit its edge. The gaps
 between macros are wide enough for a power stripe, so the standard cell rows in
 them are powered. The figure colors each tile of the core by the unit with the
 most cell area in it, with the colors of the [block diagram](architecture.md);
@@ -90,8 +91,8 @@ the paler a tile, the fewer cells it holds.
 The flow configuration in `synth/orfs/config.mk` keeps the design routable
 rather than small:
 
-- The core is sized for 30% utilization, and the placer spreads the cells to a
-  density of 0.35.
+- The core is sized for 45% utilization, and the placer spreads the cells to a
+  density of 0.55.
 - Routing goes up to TopMetal1, the only vertical layer that crosses the
   macros freely.
 - The clock period is 30 ns (`constraint.sdc`).
@@ -102,16 +103,17 @@ For the 2-wide core:
 
 | | |
 |---|---|
-| Die | 11.9 mm × 11.9 mm |
-| Standard cell area | 28.5 mm² |
+| Die | 9.8 mm × 9.8 mm |
+| Standard cell area | 29.9 mm² |
 | SRAM macro area | 11.3 mm² (91 macros) |
-| Utilization | 28% |
-| Minimum clock period | 33.6 ns (setup slack −3.5 ns at 30 ns) |
-| Power | 0.96 W (OpenROAD estimate) |
-| Worst IR drop | 5 mV (0.42%) |
+| Utilization | 43% |
+| Minimum clock period | 36.2 ns (setup slack −6.2 ns at 30 ns) |
+| Power | 1.03 W (OpenROAD estimate) |
+| Worst IR drop | 16 mV (1.3%) |
 | Detailed routing violations | 0 |
 
-The run takes about 21 hours on four threads, half of it in detailed routing.
+The run takes about 30 hours on four threads: about 10 hours in the timing
+repair after global routing and 7 in detailed routing.
 Timing does not close at 30 ns, and a few antenna, hold, slew and capacitance
 violations remain. These figures change as the design changes; use them as an order
 of magnitude.

@@ -30,10 +30,8 @@ export FASTROUTE_TCL     = $(HELIODOR_STAGE)/fastroute.tcl
 # Metal4; the detailed router resolves them.
 export GLOBAL_ROUTE_ARGS = -congestion_report_iter_step 5 -verbose -allow_congestion
 
-export CORE_UTILIZATION    = 30
-# Spread the cells over the core: packed denser, they saturate Metal2-3 and
-# the detailed router does not converge.
-export PLACE_DENSITY       = 0.35
+export CORE_UTILIZATION    = 45
+export PLACE_DENSITY       = 0.55
 export PRE_MACRO_PLACE_TCL = $(HELIODOR_STAGE)/macro_halo.tcl
 # The macros are placed by hand; the halo (um, x y) keeps cells off them.
 # A gap between macros must take a TopMetal1 power stripe (75.6 um pitch),
