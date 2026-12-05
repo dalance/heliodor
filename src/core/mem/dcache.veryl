@@ -49,7 +49,8 @@
 ///   launched fills of its set write; a dirty victim goes to the writeback
 ///   buffer in that cycle; a clean departure raises ev1
 /// - the drain merges into an owned line, writes a full line through and
-///   drops the own copy, or allocates a read for ownership
+///   drops the own copy, or allocates a read for ownership; a partial line
+///   whose read for ownership ended with FILL_ERR is acked without a write
 /// - a waiter is bound to its fill when it is answered MISS(id) (at the
 ///   allocation or by the line of a live entry); every event and the
 ///   critical dword come from the entry's registers, and only a request of
@@ -178,7 +179,7 @@ pub module dcache::<CFG: core_cfg> #(
     i_memr_grant: input  logic     [CFG::MSHR_N],
     i_mem_rdata : input  logic<64> [CFG::MSHR_N],
     /// The bus answered the granted beat of slot e with an error
-    /// (bit e; only slot 0's single beat is consumed)
+    /// (bit e)
     i_mem_err   : input  logic     <CFG::MSHR_N> = 0,
     /// Byte strobes of slot 0's single-beat read within its dword, so
     /// a device sees the access size
@@ -502,6 +503,8 @@ pub module dcache::<CFG: core_cfg> #(
 
     const RN: u32 = CFG::MSHR_N;
     var own_unc_q  : logic               ;
+    var derr_v_q   : logic               ; // derr_line_q: a read for ownership of it ended with FILL_ERR
+    var derr_line_q: pma_pkg::Line       ;
     var mshr_rd_req: logic          [RN] ;
     var mshr_rd_adr: logic<64>      [RN] ;
     var mshr_rd_rfo: logic          [RN] ;
@@ -646,10 +649,14 @@ pub module dcache::<CFG: core_cfg> #(
     }
     let d_conf : logic = (d_bk & (fbank | wtf_bk | sxp_bk)) != '0;
     let d_merge: logic = dv && d_own && !d_pcl && !d_conf && !(launch && ls == set_of(d_line));
-    assign o_drain_ack = d_merge || dwt_fire;
+    // A committed store cannot fault: a partial drain of a line whose read
+    // for ownership ended with a bus error is taken without a write (the
+    // error is in mem_ctrl's sticky flags), else it would read forever.
+    let d_drop: logic = dv && !d_full && !d_own && !d_pcl && !lk_hit[MW] && derr_v_q && d_line == derr_line_q;
+    assign o_drain_ack = d_merge || dwt_fire || d_drop;
 
     // The drain needs ownership of a partial line it does not own.
-    let d_rfo: logic = dv && !d_full && !d_own && !d_pcl;
+    let d_rfo: logic = dv && !d_full && !d_own && !d_pcl && !d_drop;
 
     // ---- departures ----
 
@@ -1074,6 +1081,7 @@ pub module dcache::<CFG: core_cfg> #(
     // ---- MSHR ----
 
     var mshr_ev      : MemEvent        ;
+    var mshr_ev_rfo  : logic           ;
     var mshr_pin_v   : logic           ;
     var mshr_pin_line: pma_pkg::Line   ;
     var mshr_chk     : logic        <2>;
@@ -1119,6 +1127,7 @@ pub module dcache::<CFG: core_cfg> #(
         i_rdy       : i_memr_rdy     ,
         i_grant     : mshr_grant     ,
         i_mem_rdata                  ,
+        i_mem_err                    ,
         o_rd_busy   : mshr_busy      ,
         o_fill_v    : fill_v         ,
         o_fill_set  : fill_set       ,
@@ -1138,6 +1147,7 @@ pub module dcache::<CFG: core_cfg> #(
         i_pab_line  : pr_line        ,
         o_pab_hit   : p_fhit         ,
         o_ev        : mshr_ev        ,
+        o_ev_rfo    : mshr_ev_rfo    ,
         o_pin_v     : mshr_pin_v     ,
         o_pin_line  : mshr_pin_line  ,
         o_chk       : mshr_chk       ,
@@ -1190,6 +1200,8 @@ pub module dcache::<CFG: core_cfg> #(
             wb_line_q  = '0;
             cap_q      = 1'b0;
             own_unc_q  = 1'b0;
+            derr_v_q   = 1'b0;
+            derr_line_q = '0;
             sk_q.valid  = 1'b0;
             evt_q.valid = 1'b0;
             for l in 0..8 {
@@ -1253,6 +1265,14 @@ pub module dcache::<CFG: core_cfg> #(
                 }
             } else if sl_unc && !mshr_busy && !launch {
                 own_unc_q = 1'b1;
+            }
+
+            if d_drop {
+                derr_v_q = 1'b0;
+            }
+            if mshr_ev.valid && mshr_ev.kind == EvKind::FILL_ERR && mshr_ev_rfo {
+                derr_v_q    = 1'b1;
+                derr_line_q = mshr_ev.line;
             }
 
             // Events.

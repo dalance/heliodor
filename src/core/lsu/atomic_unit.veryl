@@ -19,6 +19,8 @@
 ///   its retire flushes, so no younger op keeps the old rd+1
 /// - every op sends exactly one completing packet, its rd packet;
 ///   amocas.q's rd+1 packet before it is a pair packet
+/// - a read whose fill ends with FILL_ERR completes the op with an access
+///   fault (cause 5 LR, 7 otherwise) before any write
 ///
 /// # Rationale
 ///
@@ -246,6 +248,7 @@ pub module atomic_unit::<CFG: core_cfg> (
     var cas_k_q  : logic      <2>                ; // operand read step
     var lf_q     : logic                         ; // the WB shell's leaf result is due
     var pass_q   : logic                         ; // a write passed
+    var err_q    : logic                         ; // the read's fill ended with a bus error
     var rsv_v_q  : logic                         ;
     var rsv_pa_q : pma_pkg::Pa                   ;
     var lfsr_q   : logic      <16>               ;
@@ -323,9 +326,14 @@ pub module atomic_unit::<CFG: core_cfg> (
     let restart : logic   = h_again || (r_fail && !is_sc) || (slot_a && wr_q && !is_sc && watch_q);
     let sc_none : logic   = (ph_q == Ph::WAIT && is_sc && !rsv_hit) || (slot_a && wr_q && is_sc && !rsv_hit);
 
-    let ev_end : logic = i_evt.valid && (i_evt.kind == EvKind::FILL_DONE || i_evt.kind == EvKind::FILL_ABORT);
+    let ev_end : logic = i_evt.valid && (i_evt.kind == EvKind::FILL_DONE || i_evt.kind == EvKind::FILL_ABORT || i_evt.kind == EvKind::FILL_ERR);
     let wake   : logic = ev_end && (pany_q || i_evt.fill_id == fid_q);
     let wake_rs: logic = ev_end && (r_busy || i_evt.fill_id == i_resp.fill_id);
+    // The fill of the op's own read ended with a bus error: reading again
+    // would repeat it, so the op completes with an access fault.
+    let ev_err : logic = i_evt.valid && i_evt.kind == EvKind::FILL_ERR;
+    let err_pk : logic = ev_err && !pany_q && i_evt.fill_id == fid_q;
+    let err_rs : logic = ev_err && r_miss && i_evt.fill_id == i_resp.fill_id;
 
     let hid    : logic<16> = i_hart_id[15:0] ^ i_hart_id[31:16] ^ i_hart_id[47:32] ^ i_hart_id[63:48];
     let bo_rnd : logic<16> = lfsr_q ^ hid;
@@ -365,6 +373,7 @@ pub module atomic_unit::<CFG: core_cfg> (
             cas_k_q   = '0;
             lf_q      = 1'b0;
             pass_q    = 1'b0;
+            err_q     = 1'b0;
         } else {
             if r_pass {
                 pass_q = 1'b1;
@@ -390,6 +399,7 @@ pub module atomic_unit::<CFG: core_cfg> (
                 ph_q      = Ph::IDLE;
                 started_q = 1'b0;
                 lf_q      = 1'b0;
+                err_q     = 1'b0;
             } else {
                 case ph_q {
                     Ph::IDLE: if accept {
@@ -401,6 +411,7 @@ pub module atomic_unit::<CFG: core_cfg> (
                         src_hi_q = '0;
                         cas_k_q  = 2'd0;
                         pass_q   = 1'b0;
+                        err_q    = 1'b0;
                         ph_q     = if i_op.xmiss ? Ph::XLATE : if i_op.amo.op == AmoOp::CAS ? Ph::CAS : Ph::WAIT;
                     }
                     Ph::XLATE: if pa_in {
@@ -468,6 +479,9 @@ pub module atomic_unit::<CFG: core_cfg> (
                         } else if restart {
                             wr_q = 1'b0;
                             ph_q = Ph::BACK;
+                        } else if err_rs {
+                            err_q = 1'b1;
+                            ph_q  = Ph::DONE;
                         } else if r_retry || ((r_miss || r_busy) && wake_rs) {
                             ph_q = Ph::REQ;
                         } else if r_miss || r_busy {
@@ -476,7 +490,10 @@ pub module atomic_unit::<CFG: core_cfg> (
                             ph_q   = Ph::PARK;
                         }
                     }
-                    Ph::PARK: if wake {
+                    Ph::PARK: if err_pk {
+                        err_q = 1'b1;
+                        ph_q  = Ph::DONE;
+                    } else if wake {
                         ph_q = Ph::REQ;
                     }
                     Ph::HI: {
@@ -557,8 +574,15 @@ pub module atomic_unit::<CFG: core_cfg> (
     always_comb {
         o_wb      = sh_wb;
         o_wb.pair = ph_q == Ph::HI_WB;
+        if err_q {
+            o_wb.exc.valid = 1'b1;
+            o_wb.exc.cause = if is_lr ? 6'd5 : 6'd7;
+            o_wb.exc.tsel  = exc_pkg::TvSel::VAL;
+            o_wb.exc.gva   = op_q.gva;
+            o_wb.tval      = op_q.va;
+        }
     }
-    assign o_done  = o_wb.valid && ph_q == Ph::DONE_WB && !is_lr;
+    assign o_done  = o_wb.valid && ph_q == Ph::DONE_WB && !is_lr && !err_q;
     assign o_wrote = pass_q;
     assign o_wdata = res_q.wdat;
     assign o_rd2_valid = ph_q == Ph::RET && is_q && rd_hi != 5'd0;
@@ -592,7 +616,7 @@ pub module atomic_unit::<CFG: core_cfg> (
             i_tok_ok   : tok_ok                                   ,
             i_started  : started_q                                ,
             i_wait_resp: ph_q == Ph::RESP                         ,
-            i_kill_st  : dead && started_q                        ,
+            i_kill_st  : dead && started_q && !err_q              , // a bus error's trap kills its op
             i_forbid   : present && wr_q && !is_sc && watch_q     ,
             o_chk                                                 ,
         );

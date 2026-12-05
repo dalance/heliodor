@@ -134,6 +134,30 @@ Smaia/Ssaia の CSR を全て持つ。値の範囲を絞るもの:
   - キャッシュのラインフィル (dcache、icache、PTW) の読みのエラーは、MSHR と fill の経路に手が入るので手順 1 の後半に分ける。
 - 検証: テストベンチに外部 MMIO の AXI スレーブのモデル (遅延と、番地で選ぶ SLVERR/DECERR) を置き、bare-metal の directed テストで、読み書き、書きの後の読みの順序、読みのエラーによる access fault、書きのエラーの sticky ビットを確かめる。既存のゲートは PMA 表に `EXT` が無いので、サイクル数が変わらないことを確かめる。
 
+### 4.8.2 手順 1 後半の設計: ラインフィルの読みエラー (2026-12-06)
+
+調べた現状:
+
+- mem_ctrl は L2 ミスのラインを AXI のバースト 1 本で読み、全ビートが揃ってから L2 に install (IN op) し、L1 へ流す。D のラインは揃う前のビートを L1 へ先に渡す。I のラインは L2 に入れずに流す。今は R のエラーを sticky の `o_axi_err` に記録するだけで、データはそのまま使っている。
+- 既に「install しない」経路がある: ライン読みの最中に同じラインへの書きが許可されると `iok` が落ち、IN op は L2 に入れずに要求元へ無効化を出す。L1 の MSHR はその無効化で fill を abort し、待っていた要求は FILL_ABORT で起きて要求し直す。
+- 待ち手は fill id で fill に結び付いている: LQ の load (PARK FILL)、PTW の PTE 読みと A/D 更新の読み、atomic_unit (LR、AMO)、VU の load 要素。store の drain は fill id を持たず、毎サイクル出し直す。
+
+設計:
+
+- mem_ctrl: ライン読みのビートが OKAY 以外なら、そのスロットの `uerr` を立て、`iok` を落とす。L2 には入らず、要求元は既存の無効化で外れる (ディレクトリにも載らない)。`uerr` は要求元へ流すビートと一緒に `o_herr` で出る。最後のビートでは必ず全ビートの結果を含む。
+- dcache の MSHR: 受けたビートに `i_mem_err` が付いていれば、その entry をエラーにする。エラーの fill は install せず (abort と同じ)、critical dword も渡さず、最後の事象を新しい `EvKind::FILL_ERR` にする。エラーより前に渡した critical dword は OKAY のビートなのでそのまま正しい。
+- 待ち手は自分の fill id の FILL_ERR で precise な例外にする。要求し直すと同じエラーを繰り返すだけなので、要求し直さない。
+  - LQ: entry に load access fault (cause 5) を記録し、次の再発行がそれを持って完了する (walk の fault と同じ経路)。tval は VA。
+  - PTW: walk を access fault で終える (元のアクセスの種類の access fault、PTE の PMA/PMP 違反と同じ)。
+  - atomic_unit: LR は cause 5、AMO と amocas は cause 7。
+  - VU: load 要素の access fault (cause 5)。
+  - 他の fill の FILL_ERR で起きた待ち手 (FILL_BUSY で待っていたもの) は、今と同じく要求し直す。
+- store の drain: commit 済みの store なので precise にできない。drain の読み (RFO) がエラーで終わったら、dcache はそのラインを 1 つ覚え、次に来たそのラインの部分的な drain を書かずに受け取る (捨てる)。エラーは mem_ctrl の sticky (`o_axi_err`) に残っている。書きのエラーを sticky にする手順 1 の方針と同じ扱いである。ライン全体の drain は今と同じく write-through する。
+- icache: フィルのビートか、uncached の命令読みのビートにエラーが付いたら、ラインを install せず、uncached のバッファも使わず、事象を新しい `IcEvKind::ERR` にする。IFU はそのラインを 1 つ覚え、次にそのラインを取りに行くときに f0 で instruction access fault (cause 1) にする (walk の fault を覚えるのと同じ形)。覚えたラインは flush で消える。
+- prefetch のフィルのエラーは誰も待っていないので、install しないだけになる。
+
+検証: `test_axi_err` の DECERR の領域 (スレーブの無い DRAM) で、キャッシュ可能な load、PTE の読み、AMO、命令フェッチ、部分的な store がそれぞれ想定の例外になる (store は例外なしで sticky が立つ) ことを directed テストで確かめる。既存のゲートはエラーが起きないので、サイクル数が変わらないことを確かめる。
+
 ### 4.9 ファームウェアと DTB
 
 - `test/linux/fw/linux_boot_fw.S` に AIA の初期化を足す: mstateen0 の AIA、IMSIC、CSRIND を立てる、APLIC M ドメインで全ソースを S ドメインへ委譲し `smsiaddrcfg` を設定して lock する。IPI は今の SBI (CLINT の msip) のまま動く。Linux 7.1 は IMSIC があると IPI に IMSIC を使う。

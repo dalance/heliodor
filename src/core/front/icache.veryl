@@ -47,7 +47,8 @@ pub module icache::<CFG: core_cfg> #(
     o_resp        : output core_types::<CFG>::IcResp     ,
     /// Registered; FILL_DONE / FILL_ABORT the cycle after the
     /// last beat of a fill, UNC_DONE the cycle after the
-    /// last uncached beat
+    /// last uncached beat; ERR instead when a beat of either
+    /// came with a bus error (nothing is kept)
     o_ev          : output core_types::<CFG>::IcEvent    ,
     /// Front-end flush; drops a fill request not yet
     /// accepted, the uncached read in progress and the
@@ -65,6 +66,8 @@ pub module icache::<CFG: core_cfg> #(
     o_unc_addr    : output pma_pkg::Pa                   ,
     i_unc_beat    : input  logic                         ,
     i_rdata       : input  logic                     <64>,
+    /// With a fill or uncached beat: a bus error
+    i_rerr        : input  logic                         ,
     /// Event wire, a cacheable lookup missed;
     o_ev_miss     : output logic                         ,
     /// And could not start a fill
@@ -110,6 +113,7 @@ pub module icache::<CFG: core_cfg> #(
         i_fill_line   : freq_l_q  ,
         i_fill_beat               ,
         i_fill_data   : i_rdata   ,
+        i_fill_err    : i_rerr    ,
         o_filling     : a_filling ,
         o_fill_line   : a_line    ,
         o_fill_last   : a_last    ,
@@ -141,6 +145,8 @@ pub module icache::<CFG: core_cfg> #(
     var unc_pa_q : pma_pkg::Pa            ;
     var unc_cnt_q: logic      <DW_W>      ;
     var ubuf_v_q : logic                  ;
+    var uerr_q   : logic                  ; // an uncached beat came with a bus error
+    var ferr_q   : logic                  ; // a fill beat came with a bus error
     var ubuf_q   : logic      <64>   [NDW];
     let ubuf_hit : logic                   = uncach && ubuf_v_q && unc_pa_q == i_req.pa;
 
@@ -149,6 +155,8 @@ pub module icache::<CFG: core_cfg> #(
     let start_fill: logic = cach && !a_hit && fill_free;
     let start_unc : logic = uncach && !ubuf_hit && !unc_v_q;
     let unc_last  : logic = unc_v_q && i_unc_beat && unc_cnt_q == (NDW - 1) as DW_W;
+    let u_err     : logic = uerr_q || (i_unc_beat && i_rerr);
+    let f_err     : logic = ferr_q || (i_fill_beat && i_rerr);
 
     var ubuf_flat: logic<FBW>;
     always_comb {
@@ -173,6 +181,8 @@ pub module icache::<CFG: core_cfg> #(
             unc_pa_q  = 0;
             unc_cnt_q = 0;
             ubuf_v_q  = 1'b0;
+            uerr_q    = 1'b0;
+            ferr_q    = 1'b0;
         } else {
             resp_q.valid = acc;
             resp_q.id    = i_req.id;
@@ -183,7 +193,18 @@ pub module icache::<CFG: core_cfg> #(
 
             ev_q.valid = a_last || unc_last;
             ev_q.line  = if a_last ? a_line : unc_pa_q[pma_pkg::PALEN - 1:6];
-            ev_q.kind  = if a_last ? (if a_abort ? IcEvKind::FILL_ABORT : IcEvKind::FILL_DONE) : IcEvKind::UNC_DONE;
+            ev_q.kind  = if a_last ?
+                (if f_err ? IcEvKind::ERR : if a_abort ? IcEvKind::FILL_ABORT : IcEvKind::FILL_DONE)
+            : if u_err ?
+                IcEvKind::ERR
+            :
+                IcEvKind::UNC_DONE
+            ;
+            if i_fill_acc {
+                ferr_q = 1'b0;
+            } else if i_fill_beat && i_rerr {
+                ferr_q = 1'b1;
+            }
 
             if i_fill_acc {
                 freq_v_q = 1'b0;
@@ -208,12 +229,16 @@ pub module icache::<CFG: core_cfg> #(
                 }
                 if unc_last {
                     unc_v_q  = 1'b0;
-                    ubuf_v_q = !unc_inv_q && !i_inval_all;
+                    ubuf_v_q = !unc_inv_q && !i_inval_all && !u_err;
                 } else if unc_v_q && i_unc_beat {
                     unc_cnt_q = unc_cnt_q + 1;
+                    if i_rerr {
+                        uerr_q = 1'b1;
+                    }
                 } else if start_unc {
                     unc_v_q   = 1'b1;
                     unc_inv_q = 1'b0;
+                    uerr_q    = 1'b0;
                     unc_pa_q  = i_req.pa;
                     unc_cnt_q = 0;
                     ubuf_v_q  = 1'b0;

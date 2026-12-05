@@ -11,8 +11,10 @@
 /// - at most one beat per cycle, and a slot is granted only while its entry
 ///   is the one selected
 /// - every field of an event comes from the entry's own registers
-/// - every allocated entry ends with FILL_DONE or FILL_ABORT of its id, and
-///   leaves DONE only once that event is sent
+/// - every allocated entry ends with FILL_DONE, FILL_ABORT or FILL_ERR of its
+///   id, and leaves DONE only once that event is sent
+/// - a fill with a beat that came with a bus error is not installed and
+///   passes no critical dword after that beat
 ///
 /// # Rationale
 ///
@@ -125,6 +127,8 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     i_rdy      : input  logic           [CFG::MSHR_N],
     i_grant    : input  logic           [CFG::MSHR_N],
     i_mem_rdata: input  logic<64>       [CFG::MSHR_N],
+    /// With a beat: the read came with a bus error
+    i_mem_err  : input  logic<CFG::MSHR_N>           ,
     o_rd_busy  : output logic                        , // an entry is in WAIT_GRANT, FILL or DONE
 
     /// The selected FILL entry, whose beat arrives this cycle:
@@ -146,7 +150,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_fill_dw   : output logic        <3>      ,
     /// See o_fill_v.
     o_fill_last : output logic                 ,
-    /// See o_fill_v.
+    /// See o_fill_v; also a fill with a bus error
     o_fill_abort: output logic                 ,
     /// See o_fill_v.
     o_fill_data : output logic        <64>     ,
@@ -164,9 +168,11 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     o_pab_hit  : output logic       , // a FILL entry holds i_pab_line
 
     /// The fill event of this cycle: FILL_CRIT once the
-    /// critical dword has arrived intact, FILL_DONE or
-    /// FILL_ABORT in DONE
-    o_ev: output core_types::<CFG>::MemEvent,
+    /// critical dword has arrived intact, FILL_DONE,
+    /// FILL_ABORT or FILL_ERR in DONE
+    o_ev    : output core_types::<CFG>::MemEvent,
+    /// The entry of o_ev is a read for ownership
+    o_ev_rfo: output logic                      ,
 
     /// DONE of an intact read for ownership that an
     /// exclusive read waits for
@@ -204,6 +210,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     var way_q  : logic        <WW>         [N];
     var gen_q  : logic        <FILL_GEN_W> [N];
     var abort_q: logic                     [N];
+    var err_q  : logic                     [N]; // a beat came with a bus error
     var cnt_q  : logic        <3>          [N]; // beats received
     var cv_q   : logic                     [N]; // the critical dword is in cdat_q
     var cs_q   : logic                     [N]; // FILL_CRIT was sent
@@ -244,7 +251,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     var cdws: logic<3> [N];
     always_comb {
         for e in 0..N {
-            cvs[e]  = (fl[e] || dn[e]) && cv_q[e] && !abort_q[e];
+            cvs[e]  = (fl[e] || dn[e]) && cv_q[e] && !abort_q[e] && !err_q[e];
             cdws[e] = crit_q[e];
         }
     }
@@ -353,6 +360,8 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     var ways: logic<WW> [N];
     var last: logic    [N];
     var abn : logic    [N]; // aborted, counting this cycle
+    var be  : logic    [N]; // this cycle's beat came with a bus error
+    var nok : logic    [N]; // not to be installed
     always_comb {
         for e in 0..N {
             woff[e] = crit_q[e] + cnt_q[e];
@@ -360,6 +369,8 @@ pub module dcache_mshr::<CFG: core_cfg> #(
             ways[e] = way_q[e];
             last[e] = cnt_q[e] == 3'd7;
             abn[e]  = abort_q[e] || inv_e[e];
+            be[e]   = sel[e] && i_grant[e] && i_mem_err[e];
+            nok[e]  = abn[e] || err_q[e] || be[e];
         }
     }
     for e in 0..N :g_rd {
@@ -374,7 +385,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     assign o_fill_way   = tree_onehot_mux::<N, WW>(sel, ways);
     assign o_fill_dw    = tree_onehot_mux::<N, 3>(sel, woff);
     assign o_fill_last  = tree_onehot_mux::<N, 1>(sel, last);
-    assign o_fill_abort = tree_onehot_mux::<N, 1>(sel, abn);
+    assign o_fill_abort = tree_onehot_mux::<N, 1>(sel, nok);
     assign o_fill_data  = tree_onehot_mux::<N, 64>(sel, i_mem_rdata);
     assign o_fill_sel   = sel;
     assign o_fill_pf    = (sel & pfs & ~used) != '0;
@@ -394,10 +405,12 @@ pub module dcache_mshr::<CFG: core_cfg> #(
     var crits: logic<3> [N];
     always_comb {
         for e in 0..N {
-            ev_c[e]  = fl[e] && cv_q[e] && !cs_q[e] && !abn[e];
+            ev_c[e]  = fl[e] && cv_q[e] && !cs_q[e] && !abn[e] && !err_q[e];
             crits[e] = crit_q[e];
             ev_k[e]  = if ev_c[e] ?
                 EvKind::FILL_CRIT
+            : if err_q[e] ?
+                EvKind::FILL_ERR
             : if abort_q[e] ?
                 EvKind::FILL_ABORT
             :
@@ -414,11 +427,18 @@ pub module dcache_mshr::<CFG: core_cfg> #(
         o_ev.data    = tree_onehot_mux::<N, 64>(ev_v, cdat_q);
         o_ev.kind    = tree_onehot_mux::<N, 3>(ev_v, ev_k) as EvKind;
     }
+    var ev_rfo: logic<N>;
+    always_comb {
+        for e in 0..N {
+            ev_rfo[e] = ev_v[e] && rfo_q[e];
+        }
+    }
+    assign o_ev_rfo = ev_rfo != '0;
 
     var pins: logic<N>;
     always_comb {
         for e in 0..N {
-            pins[e] = dn[e] && ev_v[e] && rfo_q[e] && xl_q[e] && !abort_q[e];
+            pins[e] = dn[e] && ev_v[e] && rfo_q[e] && xl_q[e] && !abort_q[e] && !err_q[e];
         }
     }
     assign o_pin_v    = pins != '0;
@@ -438,6 +458,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                 way_q[e]  = '0;
                 gen_q[e]  = '0;
                 abort_q[e] = 1'b0;
+                err_q[e]  = 1'b0;
                 cnt_q[e]  = '0;
                 cv_q[e]   = 1'b0;
                 cs_q[e]   = 1'b0;
@@ -455,6 +476,7 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                     pf_q[e]    = i_alloc_pf;
                     gen_q[e]   = gen_q[e] + 1;
                     abort_q[e] = 1'b0;
+                    err_q[e]   = 1'b0;
                     cnt_q[e]   = '0;
                     cv_q[e]    = 1'b0;
                     cs_q[e]    = 1'b0;
@@ -481,10 +503,13 @@ pub module dcache_mshr::<CFG: core_cfg> #(
                     if ev_v[e] {
                         cs_q[e] = 1'b1;
                     }
+                    if be[e] {
+                        err_q[e] = 1'b1;
+                    }
                     if sel[e] && i_grant[e] {
                         if cnt_q[e] == 3'd0 {
                             cdat_q[e] = i_mem_rdata[e];
-                            cv_q[e]   = 1'b1;
+                            cv_q[e]   = !i_mem_err[e];
                         }
                         cnt_q[e] = cnt_q[e] + 1;
                         if last[e] {
