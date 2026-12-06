@@ -4,7 +4,7 @@ A gate list (test/gates/<milestone>.list) holds one test per line:
 
     <suite>/<name> [budget=<cycles>] [hex=<path>] [tohost=<word index>]
                    [mtime=off|instret] [lockstep=1|0] [irq=<mask>] [dmi=<path>]
-                   [harts=<n>]
+                   [harts=<n>] [plic=1]
 
 `#` starts a comment. The defaults follow the riscv-tests layout: the image is
 test/riscv-arch-test/build/<suite>/<name>.hex, tohost is word 1024 (PA
@@ -20,6 +20,9 @@ plays that DMI script hex on the Debug Module (new core only, lockstep=0); the
 test then passes once the script has ended and the program has written
 tohost = 1. harts=<n> runs the image on an n-hart SoC (boot_soc_harness under
 the riscv-tests map, pass = hart 0's tohost; lockstep=0, no mtime or irq).
+The single-hart tests run on the default SoC (AIA) unless they are lockstep
+(the golden core has no AIA) or use irq; plic=1 puts a pass/fail test that
+checks the behaviour without AIA on the PLIC as well.
 """
 
 import re
@@ -45,6 +48,7 @@ class Entry:
     irq: int = 0
     dmi: str = ""
     harts: int = 1
+    plic: bool = False
 
     @property
     def key(self) -> str:
@@ -78,7 +82,7 @@ def parse(path) -> list:
             if "=" not in f:
                 raise ValueError(f"{where}: expected key=value, got {f!r}")
             k, v = f.split("=", 1)
-            if k not in ("budget", "hex", "tohost", "mtime", "lockstep", "irq", "dmi", "harts"):
+            if k not in ("budget", "hex", "tohost", "mtime", "lockstep", "irq", "dmi", "harts", "plic"):
                 raise ValueError(f"{where}: unknown option {k!r}")
             opts[k] = v
         if opts.get("mtime", "off") not in ("off", "instret"):
@@ -99,6 +103,7 @@ def parse(path) -> list:
             irq=int(opts.get("irq", "0"), 0),
             dmi=opts.get("dmi", ""),
             harts=int(opts.get("harts", "1")),
+            plic=opts.get("plic", "0") == "1",
         )
         if e.irq and e.lockstep:
             raise ValueError(f"{where}: irq needs lockstep=0")

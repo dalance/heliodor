@@ -144,6 +144,12 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
      and still deadlock here. Needs `test/hv/hv_dram.hex` (gitignored; see the
      Verilator table for its `make -C test/hv` line).
+  6. AIA, the default interrupt architecture of the SoC: `--ignored --test
+     test_soc_71a_smp_linux_boot_2hart` (Linux 7.1 on the APLIC and IMSICs,
+     **26,537,727 cycles**) and `--ignored --test test_soc_hvlinux_aia` (the
+     guest's IMSIC on a guest interrupt file, **14,821,653 cycles**; `make -C
+     test/hv aia GUEST=Image` first). The gates above stay on the PLIC: their
+     images describe a PLIC, and the lockstep golden has no AIA.
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
   default core, `test_cbench_w2_{dhrystone,coremark}` and the
   `test_cbench_w4_*` counterparts, that print cycles + retired instructions

@@ -12,7 +12,8 @@ lockstep mismatch into o_pass/o_fail, so the wrapper only asserts o_pass.
 
 Entries with lockstep=0 are always pass/fail; mtime=instret selects the
 retire-count mtime; irq=<mask> pulses those PLIC sources; dmi=<path> plays a
-DMI script on the Debug Module; harts=<n> runs an n-hart SoC through
+DMI script on the Debug Module; plic=1 runs on the PLIC (see
+test/gates/gatelist.py); harts=<n> runs an n-hart SoC through
 boot_soc_harness. --ignored marks
 every test `#[ignore]` (suites too long for the default run, e.g. ACT4: see
 test/gates/run_act.py).
@@ -52,6 +53,8 @@ def params(e, core, lockstep):
         p += [("EXT_IRQ_SRC", f"32'h{e.irq:08x}")]
     if e.dmi:
         p += [("DMI_EN", "1'b1"), ("DMI_FILE", f'"{e.dmi}"')]
+    if e.plic:
+        p += [("IRQ_ARCH", "soc_pkg::IrqArch::PLIC")]
     if lockstep:
         p += [("CK_EN", "1"), ("CK_FILE", f'"{e.ck_file}"')]
     kw = max(len(k) for k, _ in p)
@@ -193,6 +196,8 @@ def gen_cosim_module(e, core):
         p += [("MTIME_SRC", "soc_pkg::MTIME_INSTRET"), ("MTIME_DIV", "10")]
     if e.irq:
         p += [("EXT_IRQ_SRC", f"32'h{e.irq:08x}")]
+    if e.plic:
+        p += [("IRQ_ARCH", "soc_pkg::IrqArch::PLIC")]
     kw = max(len(k) for k, _ in p)
     vw = max(len(v) for _, v in p)
     hp = "\n".join(f"        {k.ljust(kw)}: {v.ljust(vw)}," for k, v in p)

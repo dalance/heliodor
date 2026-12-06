@@ -262,6 +262,17 @@ cosim: AIA の map では spike の GEILEN を 1 にする。spike は processor
 
 【決定】(2026-12-05、ユーザ、案 (b)) 既定の SoC は AIA にして PLIC を置かない。Linux 5.15 のゲート (N=1、2、4 boot、golden lockstep) は PLIC 構成に固定する。6.6 も AIA のドライバを持たないので同じく PLIC 構成に固定する。AIA の動作は 7.1 の boot ゲートで確かめる。lockstep の golden (旧コア、5.15) はそのまま使える。
 
+#### 4.10.1 手順 5 の設計 (2026-12-06)
+
+- `heliodor_soc_smp` の `IRQ_ARCH` の既定を AIA にする。SoC を組み込む側が何も指定しなければ AIA の構成になる。
+- ベアメタルのプログラムを走らせる harness (`arch_soc_harness`、`axi_dir_harness`、`spec_soc_harness`) は SoC の既定に従う。`arch_soc_harness` は `IRQ_ARCH` を引数に持ち、PMA の表は常に `MAP_AIA` を使う。PLIC 構成では AIA の窓に装置が無く、触れればバスエラーになるが、PLIC を前提とするテストはそこを触らない。表を構成ごとに分けないのは、表の大きさが違う配列の引数を構成で選べないためである。
+- 次のテストは PLIC で走らせる。harness の `IRQ_ARCH` の既定値がこの規則を持つので、生成済みのテストは作り直さない。
+  - golden lockstep (`CK_EN`): golden は AIA を持たない旧コアである。AIA で GEILEN ≥ 1 だと `mideleg`.SGEIP が read-only 1 になり、trace に載る CSR の書き込み後の値が golden と違う (rv64si の env が `mideleg` を書く)。
+  - PLIC のソースに割込みを入れるもの (`EXT_IRQ_SRC`、`IRQ_SRC`)。
+  - AIA を持たないコアの CSR を確かめる probe (`mi_csr_warl`、`mi_csrind`)。gate list の `plic=1` で指定する。
+- ビルド済みのイメージを走らせる harness (`boot_soc_harness`、`gdb_soc_harness`) は既定を PLIC のままにする。イメージの DTB が割込みコントローラを決めており、5.15、6.6、7.1 の各イメージは PLIC を記述している。AIA のイメージ (7.1 AIA、hvlinux の AIA 版) は今どおり `IRQ_ARCH: AIA` と `MAP_BOOT_AIA` を渡す。
+- 回帰の手順に 7.1 AIA の N=2 boot と hvlinux の AIA 版を足す。5.15 のゲートと hvlinux (PLIC) の基準は変わらない。
+
 ## 5. M1 の検証
 
 - 単体: IMSIC と APLIC のモジュールテスト (番号の範囲、threshold、claim、edge と level、委譲、MSI の生成)。
