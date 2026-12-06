@@ -1,0 +1,460 @@
+// io_axi_master: a scripted AXI4 master for the SoC's I/O slave port.
+//
+// Runs the ops of OPS in order (io_tb_pkg::IoOp) and checks every response:
+//   RD   : an AR; each beat's RID, RRESP and RLAST, and with chk the bytes
+//          of the beat's lanes against the pattern {tag, dword address}
+//   WR   : an AW and its W beats, the data {tag, dword address} (or val
+//          when val != 0) on the lanes of each beat ANDed with strb; BID
+//          and BRESP
+//   POLL : single-beat reads of addr, 16 cycles apart, until the data is val
+//   MONO : val rounds of a single-beat read of addr, whose low word must
+//          not decrease nor pass limit (tag), then a single-beat write of
+//          the round number (from 1) to addr + 8
+//   WAIT : val idle cycles; FENCE: until every R and B has arrived
+// A RD or WR with nowait goes on once its address is accepted (the
+// responses are checked in issue order, which the slave keeps); without it
+// the op waits for its responses. RREADY, BREADY and WVALID are randomly
+// low (LFSR) when JITTER; a WVALID, once up, holds until WREADY.
+//
+// o_done: the END op is reached with nothing outstanding. o_fail: sticky,
+// any mismatch or a POLL that has not matched in POLL_MAX tries.
+package io_tb_pkg {
+    enum OpKind: logic<3> {
+        END,
+        RD,
+        WR,
+        POLL,
+        MONO,
+        WAIT,
+        FENCE,
+    }
+
+    struct IoOp {
+        kind  : OpKind   ,
+        id    : logic<4> ,
+        addr  : logic<40>,
+        len   : logic<8> ,
+        size  : logic<3> ,
+        burst : logic<2> ,
+        strb  : logic<8> ,
+        tag   : logic<32>,
+        val   : logic<64>,
+        resp  : logic<2> ,
+        chk   : logic    ,
+        nowait: logic    ,
+    }
+
+    const OP_END: IoOp = IoOp'{kind: OpKind::END, id: 0, addr: 0, len: 0, size: 0, burst: 0, strb: 0, tag: 0, val: 0, resp: 0, chk: 0, nowait: 0};
+
+    function rd (
+        id  : input logic<4> ,
+        addr: input logic<40>,
+        len : input logic<8> ,
+        size: input logic<3> ,
+        bst : input logic<2> ,
+        tag : input logic<32>,
+        resp: input logic<2> ,
+        chk : input logic    ,
+    ) -> IoOp {
+        return IoOp'{kind: OpKind::RD, id: id, addr: addr, len: len, size: size, burst: bst, strb: 8'hff, tag: tag, val: 0, resp: resp, chk: chk, nowait: 1};
+    }
+
+    function wr (
+        id  : input logic<4> ,
+        addr: input logic<40>,
+        len : input logic<8> ,
+        size: input logic<3> ,
+        bst : input logic<2> ,
+        strb: input logic<8> ,
+        tag : input logic<32>,
+        val : input logic<64>,
+        resp: input logic<2> ,
+    ) -> IoOp {
+        return IoOp'{kind: OpKind::WR, id: id, addr: addr, len: len, size: size, burst: bst, strb: strb, tag: tag, val: val, resp: resp, chk: 0, nowait: 1};
+    }
+
+    function poll (
+        addr: input logic<40>,
+        val : input logic<64>,
+    ) -> IoOp {
+        return IoOp'{kind: OpKind::POLL, id: 4'd15, addr: addr, len: 0, size: 3, burst: 1, strb: 8'hff, tag: 0, val: val, resp: 0, chk: 0, nowait: 0};
+    }
+
+    function mono (
+        addr : input logic<40>,
+        n    : input logic<64>,
+        limit: input logic<32>,
+    ) -> IoOp {
+        return IoOp'{kind: OpKind::MONO, id: 4'd14, addr: addr, len: 0, size: 3, burst: 1, strb: 8'hff, tag: limit, val: n, resp: 0, chk: 0, nowait: 0};
+    }
+
+    function fence () -> IoOp {
+        return IoOp'{kind: OpKind::FENCE, id: 0, addr: 0, len: 0, size: 0, burst: 0, strb: 0, tag: 0, val: 0, resp: 0, chk: 0, nowait: 0};
+    }
+
+    // The beat after the one at a (INCR, WRAP; FIXED stays).
+    function nxt (
+        a    : input logic<40>,
+        len  : input logic<8> ,
+        size : input logic<3> ,
+        burst: input logic<2> ,
+    ) -> logic<40> {
+        var bm: logic<40>;
+        var wm: logic<40>;
+        var n : logic<40>;
+        bm = (40'd1 << size[1:0]) - 40'd1;
+        wm = (({32'd0, len} + 40'd1) << size[1:0]) - 40'd1;
+        n  = (a & ~bm) + bm + 40'd1;
+        return if burst == 2'b10 ? (a & ~wm) | (n & wm) : if burst == 2'b00 ? a : n;
+    }
+
+    // The byte lanes of the beat at a.
+    function lanes (
+        a   : input logic<40>,
+        size: input logic<3> ,
+    ) -> logic<8> {
+        var bm: logic<3>;
+        var m : logic<8>;
+        bm = (3'd1 << size[1:0]) - 3'd1;
+        m  = if size >= 3'd3 ? 8'hff : ((8'd1 << (4'd1 << size[1:0])) - 8'd1) << (a[2:0] & ~bm);
+        return m & (8'hff << a[2:0]);
+    }
+}
+
+module io_axi_master #(
+    param N       : u32                      = 1                         ,
+    param OPS     : io_tb_pkg::IoOp     [N]  = '{default: io_tb_pkg::OP_END},
+    param ID_W    : u32                      = 4                         ,
+    param UW      : u32                      = 17                        ,
+    param JITTER  : bit                      = 1'b1                      ,
+    param POLL_MAX: u32                      = 100000                    ,
+) (
+    clk      : input  clock          ,
+    rst      : input  reset          ,
+    o_awvalid: output logic          ,
+    i_awready: input  logic          ,
+    o_awid   : output logic<ID_W>    ,
+    o_awaddr : output logic<40>      ,
+    o_awlen  : output logic<8>       ,
+    o_awsize : output logic<3>       ,
+    o_awburst: output logic<2>       ,
+    o_awuser : output logic<UW>      ,
+    o_wvalid : output logic          ,
+    i_wready : input  logic          ,
+    o_wdata  : output logic<64>      ,
+    o_wstrb  : output logic<8>       ,
+    o_wlast  : output logic          ,
+    i_bvalid : input  logic          ,
+    o_bready : output logic          ,
+    i_bid    : input  logic<ID_W>    ,
+    i_bresp  : input  logic<2>       ,
+    o_arvalid: output logic          ,
+    i_arready: input  logic          ,
+    o_arid   : output logic<ID_W>    ,
+    o_araddr : output logic<40>      ,
+    o_arlen  : output logic<8>       ,
+    o_arsize : output logic<3>       ,
+    o_arburst: output logic<2>       ,
+    o_aruser : output logic<UW>      ,
+    i_rvalid : input  logic          ,
+    o_rready : output logic          ,
+    i_rid    : input  logic<ID_W>    ,
+    i_rdata  : input  logic<64>      ,
+    i_rresp  : input  logic<2>       ,
+    i_rlast  : input  logic          ,
+    o_done   : output logic          ,
+    o_fail   : output logic          ,
+) {
+    import io_tb_pkg::*;
+
+    const QN: u32 = 8;
+    const PW: u32 = if N >= 2 ? $clog2(N) + 1 : 1;
+
+    enum St: logic<3> {
+        FETCH,
+        AR,
+        RWAIT,
+        AW,
+        W,
+        BWAIT,
+        GAP,
+        DONE,
+    }
+
+    var st   : St       ;
+    var pc   : logic<PW>;
+    var gap  : logic<32>;
+    var tries: logic<32>;
+    var round: logic<64>; // MONO: the rounds done
+    var last : logic<32>; // MONO: the last value read
+    var w_a  : logic<40>;
+    var w_rem: logic<9> ;
+    var lfsr : logic<16>;
+    var fail : logic    ;
+    var rdat : logic<64>; // the data of the last single-beat read
+
+    let op   : IoOp  = OPS[pc];
+    let mono_w: logic = op.kind == OpKind::MONO;
+
+    // Outstanding reads (op index, beat address, beats left) and writes.
+    var rq_op : logic<PW> [QN];
+    var rq_hd : logic<3>       ;
+    var rq_tl : logic<3>       ;
+    var rq_n  : logic<4>       ;
+    var r_a   : logic<40>      ;
+    var r_rem : logic<9>       ;
+    var r_ld  : logic          ;
+    var bq_op : logic<PW> [QN];
+    var bq_hd : logic<3>       ;
+    var bq_tl : logic<3>       ;
+    var bq_n  : logic<4>       ;
+
+    let jit: logic = JITTER && lfsr[2:0] == 3'd0;
+    assign o_rready = !jit;
+    assign o_bready = !(JITTER && lfsr[5:3] == 3'd0);
+    let w_gap: logic = JITTER && lfsr[8:6] == 3'd0;
+
+    // AR / AW from the op (a MONO write goes to addr + 8).
+    assign o_arvalid = st == St::AR;
+    assign o_arid    = op.id as ID_W;
+    assign o_araddr  = op.addr;
+    assign o_arlen   = op.len;
+    assign o_arsize  = op.size;
+    assign o_arburst = op.burst;
+    assign o_aruser  = '0;
+    assign o_awvalid = st == St::AW;
+    assign o_awid    = op.id as ID_W;
+    assign o_awaddr  = if mono_w ? op.addr + 40'd8 : op.addr;
+    assign o_awlen   = op.len;
+    assign o_awsize  = op.size;
+    assign o_awburst = op.burst;
+    assign o_awuser  = '0;
+    let pat_w: logic<64> = if mono_w ? round + 64'd1 : if op.val != 64'd0 ? op.val : {op.tag, w_a[31:3], 3'd0};
+    // A presented beat stays until it is taken.
+    var w_held: logic;
+    assign o_wvalid = st == St::W && (w_held || !w_gap);
+    assign o_wdata  = pat_w;
+    assign o_wstrb  = if mono_w ? 8'hff : op.strb & lanes(w_a, op.size);
+    assign o_wlast  = w_rem == 9'd1;
+
+    let ar_hs: logic = o_arvalid && i_arready;
+    let aw_hs: logic = o_awvalid && i_awready;
+    let w_hs : logic = o_wvalid && i_wready;
+    let r_hs : logic = i_rvalid && o_rready;
+    let b_hs : logic = i_bvalid && o_bready;
+
+    // The read whose beats arrive: the head of rq.
+    let rop  : IoOp      = OPS[rq_op[rq_hd]];
+    let r_cur: logic<40> = if r_ld ? r_a : rop.addr;
+    let r_rm : logic<9>  = if r_ld ? r_rem : {1'b0, rop.len} + 9'd1;
+    let r_exp: logic<64> = {rop.tag, r_cur[31:3], 3'd0};
+    let r_ln : logic<8>  = lanes(r_cur, rop.size);
+    var r_msk: logic<64>;
+    always_comb {
+        for b in 0..8 {
+            r_msk[b * 8+:8] = if r_ln[b] ? 8'hff : 8'h00;
+        }
+    }
+    let r_bad: logic = r_hs && (rq_n == 4'd0 || i_rid != rop.id as ID_W || i_rresp != rop.resp
+        || i_rlast != (r_rm == 9'd1) || (rop.chk && ((i_rdata ^ r_exp) & r_msk) != 64'd0));
+    let bop  : IoOp  = OPS[bq_op[bq_hd]];
+    let b_bad: logic = b_hs && (bq_n == 4'd0 || i_bid != bop.id as ID_W || i_bresp != bop.resp);
+    let r_pop: logic = r_hs && r_rm == 9'd1;
+    let w_end: logic = w_hs && w_rem == 9'd1;
+
+    // MONO check of the read value.
+    let mono_bad: logic = r_hs && rop.kind == OpKind::MONO && (i_rdata[31:0] <: last || i_rdata[31:0] >: rop.tag);
+
+    always_ff {
+        if_reset {
+            st    = St::FETCH;
+            pc    = '0;
+            gap   = 32'd0;
+            tries = 32'd0;
+            round = 64'd0;
+            last  = 32'd0;
+            w_a   = 40'd0;
+            w_rem = 9'd0;
+            lfsr  = 16'hace1;
+            w_held = 1'b0;
+            fail  = 1'b0;
+            rdat  = 64'd0;
+            for q in 0..QN {
+                rq_op[q] = '0;
+                bq_op[q] = '0;
+            }
+            rq_hd = 3'd0;
+            rq_tl = 3'd0;
+            rq_n  = 4'd0;
+            r_a   = 40'd0;
+            r_rem = 9'd0;
+            r_ld  = 1'b0;
+            bq_hd = 3'd0;
+            bq_tl = 3'd0;
+            bq_n  = 4'd0;
+        } else {
+            lfsr   = {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
+            w_held = o_wvalid && !i_wready;
+            if r_bad || b_bad || mono_bad {
+                if !fail {
+                    $display("io_axi_master: mismatch pc=%d r=%b b=%b mono=%b rid=%h rresp=%h rdata=%h exp=%h bid=%h bresp=%h",
+                        pc, r_bad, b_bad, mono_bad, i_rid, i_rresp, i_rdata, r_exp, i_bid, i_bresp);
+                }
+                fail = 1'b1;
+            }
+            // Read responses.
+            if r_hs {
+                rdat = i_rdata;
+                if rop.kind == OpKind::MONO {
+                    last = i_rdata[31:0];
+                }
+                if r_pop {
+                    r_ld  = 1'b0;
+                    rq_hd = rq_hd + 3'd1;
+                } else {
+                    r_ld  = 1'b1;
+                    r_a   = nxt(r_cur, rop.len, rop.size, rop.burst);
+                    r_rem = r_rm - 9'd1;
+                }
+            }
+            if b_hs {
+                bq_hd = bq_hd + 3'd1;
+            }
+            if ar_hs {
+                rq_op[rq_tl] = pc;
+                rq_tl        = rq_tl + 3'd1;
+            }
+            rq_n = rq_n + (ar_hs as 4) - (r_pop as 4);
+            if w_end {
+                bq_op[bq_tl] = pc;
+                bq_tl        = bq_tl + 3'd1;
+            }
+            bq_n = bq_n + (w_end as 4) - (b_hs as 4);
+
+            case st {
+                St::FETCH: {
+                    case op.kind {
+                        OpKind::END: {
+                            if rq_n == 4'd0 && bq_n == 4'd0 {
+                                st = St::DONE;
+                            }
+                        }
+                        OpKind::RD, OpKind::POLL: {
+                            if rq_n <: 4'd7 {
+                                st = St::AR;
+                            }
+                        }
+                        OpKind::MONO: {
+                            round = 64'd0;
+                            last  = 32'd0;
+                            st    = St::AR;
+                        }
+                        OpKind::WR: {
+                            if bq_n <: 4'd7 {
+                                st = St::AW;
+                            }
+                        }
+                        OpKind::WAIT: {
+                            gap = op.val[31:0];
+                            st  = St::GAP;
+                        }
+                        OpKind::FENCE: {
+                            if rq_n == 4'd0 && bq_n == 4'd0 {
+                                pc = pc + 1;
+                            }
+                        }
+                        default: {
+                            fail = 1'b1;
+                            st   = St::DONE;
+                        }
+                    }
+                }
+                St::AR: {
+                    if ar_hs {
+                        if op.kind == OpKind::RD && op.nowait {
+                            pc = pc + 1;
+                            st = St::FETCH;
+                        } else {
+                            st = St::RWAIT;
+                        }
+                    }
+                }
+                St::RWAIT: {
+                    if rq_n == 4'd0 {
+                        if op.kind == OpKind::POLL {
+                            if rdat == op.val {
+                                tries = 32'd0;
+                                pc    = pc + 1;
+                                st    = St::FETCH;
+                            } else if tries == POLL_MAX {
+                                $display("io_axi_master: poll timeout pc=%d data=%h", pc, rdat);
+                                fail = 1'b1;
+                                st   = St::DONE;
+                            } else {
+                                tries = tries + 32'd1;
+                                gap   = 32'd16;
+                                st    = St::GAP;
+                            }
+                        } else if op.kind == OpKind::MONO {
+                            st = St::AW;
+                        } else {
+                            pc = pc + 1;
+                            st = St::FETCH;
+                        }
+                    }
+                }
+                St::AW: {
+                    if aw_hs {
+                        w_a   = o_awaddr;
+                        w_rem = {1'b0, op.len} + 9'd1;
+                        st    = St::W;
+                    }
+                }
+                St::W: {
+                    if w_hs {
+                        w_a   = nxt(w_a, op.len, op.size, op.burst);
+                        w_rem = w_rem - 9'd1;
+                        if w_rem == 9'd1 {
+                            if op.kind == OpKind::WR && op.nowait {
+                                pc = pc + 1;
+                                st = St::FETCH;
+                            } else {
+                                st = St::BWAIT;
+                            }
+                        }
+                    }
+                }
+                St::BWAIT: {
+                    if bq_n == 4'd0 {
+                        if op.kind == OpKind::MONO {
+                            round = round + 64'd1;
+                            if round + 64'd1 == op.val {
+                                pc = pc + 1;
+                                st = St::FETCH;
+                            } else {
+                                st = St::AR;
+                            }
+                        } else {
+                            pc = pc + 1;
+                            st = St::FETCH;
+                        }
+                    }
+                }
+                St::GAP: {
+                    if gap == 32'd0 {
+                        st = if op.kind == OpKind::WAIT ? St::FETCH : St::AR;
+                        if op.kind == OpKind::WAIT {
+                            pc = pc + 1;
+                        }
+                    } else {
+                        gap = gap - 32'd1;
+                    }
+                }
+                St::DONE: {}
+                default: {}
+            }
+        }
+    }
+    assign o_done = st == St::DONE && !fail;
+    assign o_fail = fail;
+}

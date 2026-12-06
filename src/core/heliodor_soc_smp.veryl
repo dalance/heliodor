@@ -26,6 +26,12 @@
 /// the APB DMI port; debug memory sits on the bus channels like the CLINT, and
 /// System Bus Access reaches DRAM and ROM through mem_ctrl's SBA slot and the
 /// devices through their ports.
+///
+/// With IO_SLV, the AXI4 slave port i_io_* (io_axi_slv) takes DMA from
+/// outside the SoC: DRAM bursts become line operations on mem_ctrl's
+/// IO_SLOTS I/O slots, coherent with the harts' caches, and a write to an
+/// IMSIC window is an MSI. An I/O write takes the write channel like an SBA
+/// write, as one seat in the write rotation.
 pub module heliodor_soc_smp #(
     param N_HARTS    : u32                            = 2                    ,
     param RESET_PC   : u64                            = 64'h8000_0000        ,
@@ -67,11 +73,21 @@ pub module heliodor_soc_smp #(
     const GW       : u32              = $clog2(GL + 1),
     const IMSIC_IW : u32              = $clog2(IMSIC_IDS + 1),
     const AP_HIW   : u32              = if N_HARTS >: 1 ? $clog2(N_HARTS) : 1,
+    // mem_ctrl I/O slots, and the AXI4 slave port that uses them (IO_SLV
+    // needs IO_SLOTS >= 1). The port's ID width and the device ID width of
+    // its AxUSER {pv, pid[7:0], did}.
+    param IO_SLOTS: u32 = 0,
+    param IO_SLV  : bit = 1'b0,
+    param IO_ID_W : u32 = 4,
+    param DID_W   : u32 = 8,
+    const IO_PN   : u32 = if IO_SLOTS == 0 ? 1 : IO_SLOTS,
+    const IOS_W   : u32 = if IO_SLOTS >= 2 ? $clog2(IO_SLOTS) : 1,
+    const IO_UW   : u32 = 1 + 8 + DID_W,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
-    // (the D slots and one I slot per hart, and the SBA slot).
-    const AXI_ID_W: u32 = $clog2(N_HARTS * (D_SPH + 1) + 1),
+    // (the D slots and one I slot per hart, the SBA slot and the I/O slots).
+    const AXI_ID_W: u32 = $clog2(N_HARTS * (D_SPH + 1) + 1 + IO_SLOTS),
 ) (
     clk: input clock,
     rst: input reset,
@@ -145,6 +161,38 @@ pub module heliodor_soc_smp #(
     // Sticky external MMIO errors: bit 0 RRESP, bit 1 BRESP != OKAY. A read
     // error also faults its load; a write error has no instruction to fault.
     o_mmio_err    : output logic<2>       ,
+    // I/O slave port (IO_SLV): AXI4, 64-bit data, INCR and WRAP bursts.
+    i_io_awvalid: input  logic                    = 1'b0,
+    o_io_awready: output logic                          ,
+    i_io_awid   : input  logic      <IO_ID_W>     = 0   ,
+    i_io_awaddr : input  pma_pkg::Pa              = 0   ,
+    i_io_awlen  : input  logic      <8>           = 0   ,
+    i_io_awsize : input  logic      <3>           = 0   ,
+    i_io_awburst: input  logic      <2>           = 0   ,
+    i_io_awuser : input  logic      <IO_UW>       = 0   ,
+    i_io_wvalid : input  logic                    = 1'b0,
+    o_io_wready : output logic                          ,
+    i_io_wdata  : input  logic      <64>          = 0   ,
+    i_io_wstrb  : input  logic      <8>           = 0   ,
+    i_io_wlast  : input  logic                    = 1'b0,
+    o_io_bvalid : output logic                          ,
+    i_io_bready : input  logic                    = 1'b0,
+    o_io_bid    : output logic      <IO_ID_W>           ,
+    o_io_bresp  : output logic      <2>                 ,
+    i_io_arvalid: input  logic                    = 1'b0,
+    o_io_arready: output logic                          ,
+    i_io_arid   : input  logic      <IO_ID_W>     = 0   ,
+    i_io_araddr : input  pma_pkg::Pa              = 0   ,
+    i_io_arlen  : input  logic      <8>           = 0   ,
+    i_io_arsize : input  logic      <3>           = 0   ,
+    i_io_arburst: input  logic      <2>           = 0   ,
+    i_io_aruser : input  logic      <IO_UW>       = 0   ,
+    o_io_rvalid : output logic                          ,
+    i_io_rready : input  logic                    = 1'b0,
+    o_io_rid    : output logic      <IO_ID_W>           ,
+    o_io_rdata  : output logic      <64>                ,
+    o_io_rresp  : output logic      <2>                 ,
+    o_io_rlast  : output logic                          ,
     // UART TX observation (shared)
     o_uart_tx_valid: output logic   ,
     o_uart_tx_data : output logic<8>,
@@ -221,10 +269,11 @@ pub module heliodor_soc_smp #(
     var c_dmemw_addr   : logic<64> [N_HARTS];
     var c_dmemw_req    : logic     [N_HARTS];
 
-    // mem_ctrl slots: D_SPH D slots and one I slot per hart, and the SBA
-    // slot; IS is the first I slot.
-    const MC_N : u32 = N_HARTS * (D_SPH + 1) + 1;
+    // mem_ctrl slots: D_SPH D slots and one I slot per hart, the SBA slot
+    // and the I/O slots; IS is the first I slot, IO_S the first I/O slot.
+    const MC_N : u32 = N_HARTS * (D_SPH + 1) + 1 + IO_SLOTS;
     const SBA_S: u32 = N_HARTS * (D_SPH + 1);
+    const IO_S : u32 = SBA_S + 1;
     const IS   : u32 = N_HARTS * D_SPH;
 
     // The interrupt controller window by address bits 31:24: the PLIC, or
@@ -394,6 +443,25 @@ pub module heliodor_soc_smp #(
     // writes, debug memory and holes complete at once with sberror 2.
     var sba_req  : dm_pkg::SbaReq      ;
     var sba_wok  : logic               ;
+    // The I/O slave (u_io below) and mem_ctrl's I/O slots. io_wown: the
+    // write of I/O slot io_wk owns the write channel this cycle.
+    var io_req     : logic         [IO_PN]    ;
+    var io_addr    : logic<64>     [IO_PN]    ;
+    var io_wr      : logic         [IO_PN]    ;
+    var io_acc     : logic         [IO_PN]    ;
+    var io_rdone   : logic         [IO_PN]    ;
+    var io_rline   : logic<64>     [IO_PN * 8];
+    var io_rerr    : logic         [IO_PN]    ;
+    var io_wok     : logic         [IO_PN]    ;
+    var io_wdone   : logic         [IO_PN]    ;
+    var io_ldata   : logic<64>     [IO_PN * 8];
+    var io_lstrb   : logic<8>      [IO_PN * 8];
+    var io_msi_v   : logic                    ;
+    var io_msi_addr: pma_pkg::Pa              ;
+    var io_msi_data: logic<32>                ;
+    var io_wk      : logic<IOS_W>             ;
+    var io_wown    : logic                    ;
+    var io_wfire   : logic                    ;
     let sba_attr : pma_pkg::PmaAttr     = pma_check::<PMA_N>(sba_req.addr, PMA_REGIONS);
     let sba_dram : logic                = sba_attr.backed && sba_attr.target == pma_pkg::Target::DRAM;
     let sba_rom  : logic                = sba_attr.backed && sba_attr.target == pma_pkg::Target::ROM && !sba_req.write;
@@ -408,11 +476,11 @@ pub module heliodor_soc_smp #(
     let sba_uart : logic                = sba_iocyc && sba_req.addr[31:28] == 4'h1;
     let sba_plic : logic                = sba_iocyc && irqc_win(sba_req.addr[31:24]);
     assign bus_dramr_addr = if sba_iocyc ? sba_addr : bus_o_raddr;
-    assign bus_dramw_addr = if sba_wown ? sba_addr : bus_o_waddr;
+    assign bus_dramw_addr = if sba_wown ? sba_addr : if io_wown ? io_addr[io_wk] : bus_o_waddr;
     for l in 0..8 :gen_sba_lane {
         let sba_lane: logic = sba_dram && sba_req.addr[5:3] == l;
-        assign bus_dram_wdata[l] = if sba_wown ? sba_req.wdata : bus_o_wdata[l];
-        assign bus_dram_wstrb[l] = if sba_wown ? (if sba_lane ? sba_req.strb : 8'd0) : bus_o_wstrb[l];
+        assign bus_dram_wdata[l] = if sba_wown ? sba_req.wdata : if io_wown ? io_ldata[io_wk * 8 + l] : bus_o_wdata[l];
+        assign bus_dram_wstrb[l] = if sba_wown ? (if sba_lane ? sba_req.strb : 8'd0) : if io_wown ? io_lstrb[io_wk * 8 + l] : bus_o_wstrb[l];
     }
 
     for h in 0..N_HARTS :gen_busin {
@@ -469,6 +537,48 @@ pub module heliodor_soc_smp #(
             }
         }
     }
+    // An I/O write waiting with o_io_wok gets the write channel when no hart
+    // asks for it, or after N_HARTS turns of the harts (a WR op or a write
+    // grant): one seat in the rotation. An SBA write goes first.
+    if IO_SLOTS != 0 :g_io_w {
+        var io_wv   : logic   ;
+        var io_cnt_q: logic<4>;
+        var hw_turn : logic   ;
+        always_comb {
+            hw_turn = mc_wt_x;
+            for h in 0..N_HARTS {
+                hw_turn |= bus_wgrant[h];
+            }
+            io_wv = 1'b0;
+            io_wk = '0;
+            for k in 0..IO_SLOTS {
+                if io_wok[IO_SLOTS - 1 - k] {
+                    io_wv = 1'b1;
+                    io_wk = (IO_SLOTS - 1 - k) as IOS_W;
+                }
+            }
+        }
+        let io_turn: logic = io_cnt_q >= N_HARTS as 4;
+        assign io_wown  = io_wv && !sba_wown && (io_turn || !wreq_any);
+        assign io_wfire = io_wown && !ctrl_wb_full && !sys_drain && mc_wt_ok;
+        always_ff (clk, sys_rst) {
+            if_reset {
+                io_cnt_q = 4'd0;
+            } else if io_wfire {
+                io_cnt_q = 4'd0;
+            } else if io_wv && hw_turn && !io_wown && !io_turn {
+                io_cnt_q = io_cnt_q + 4'd1;
+            }
+        }
+        for k in 0..IO_SLOTS :g_wdone {
+            assign io_wdone[k] = io_wfire && io_wk == k as IOS_W;
+        }
+    } else {
+        assign io_wk       = '0;
+        assign io_wown     = 1'b0;
+        assign io_wfire    = 1'b0;
+        assign io_wdone[0] = 1'b0;
+    }
     let w_in_clint: logic = bus_dramw_addr[31:24] == 8'h02;
     let w_in_uart : logic = bus_dramw_addr[31:28] == 4'h1;
     let w_in_plic : logic = irqc_win(bus_dramw_addr[31:24]);
@@ -495,7 +605,7 @@ pub module heliodor_soc_smp #(
                 // Intent, NOT the fired write enable (c_dmem_wen asserts only
                 // WITH its grant — using it here would close a comb loop
                 // through wgrant_ok). req + non-WB + DRAM target suffices.
-                wv_req_on = c_dmemw_req[h] && in_dram_w[h] && !sba_wown;
+                wv_req_on = c_dmemw_req[h] && in_dram_w[h] && !sba_wown && !io_wown;
             }
         }
     }
@@ -503,7 +613,7 @@ pub module heliodor_soc_smp #(
     // on mem_ctrl's L2 tag port (mc_wt_ok), where the L2's verdict is that
     // line's. The write rotation holds a selected DRAM write until a WR op
     // executes, so each requester's write gets an op in turn.
-    let w_req_on: logic = wv_req_on || sba_wsel;
+    let w_req_on: logic = wv_req_on || sba_wsel || io_wown;
     let wt_req  : logic = w_req_on && !ctrl_wb_full && !sys_drain;
     let w_veto  : logic = mc_wt_ok && wv_req_on && !bus_dramw_wb && l2_x_owned && ((l2_x_shr & ~wv_sel_oh) != '0);
     // mem_ctrl reads the owner and the line only with the veto.
@@ -529,10 +639,10 @@ pub module heliodor_soc_smp #(
     let wgrant_ok: logic = !ctrl_wb_full && !w_veto && (!w_req_on || mc_wt_ok)
         && !(clint_ren_w && w_in_clint) && !(uart_ren_w && w_in_uart)
         && !(plic_ren_w && w_in_plic) && !sba_wsel && !sba_iocyc && !sys_drain
-        && !(w_sel_ext && !mmio_wready);
+        && !(w_sel_ext && !mmio_wready) && !io_wown;
     let sba_wfire: logic = sba_wsel && !ctrl_wb_full && !sys_drain && mc_wt_ok;
-    assign bus_dram_wen = bus_o_wen || sba_wfire;
-    assign bus_dramw_wb = bus_o_wb && !sba_wown;
+    assign bus_dram_wen = bus_o_wen || sba_wfire || io_wfire;
+    assign bus_dramw_wb = bus_o_wb && !sba_wown && !io_wown;
 
     inst u_bus: memory_bus #(
         N_HARTS: N_HARTS,
@@ -568,7 +678,7 @@ pub module heliodor_soc_smp #(
         i_dmemw_req     : bus_in_wreq   ,
         i_dmemw_wb      : c_dmemw_wb    , // P9.2: writeback flag
         i_wgrant_ok     : wgrant_ok     ,
-        i_wadv          : !w_req_on || mc_wt_x,
+        i_wadv          : !w_req_on || (mc_wt_x && !io_wown),
         o_dmemr_grant   : bus_dgrant    ,
         o_dmemw_grant   : bus_wgrant    ,
         o_dmemr_addr    : bus_o_raddr   ,
@@ -642,9 +752,10 @@ pub module heliodor_soc_smp #(
 
     var mc_perf: soc_pkg::McPerf;
     inst u_mctrl: mem_ctrl #(
-        N_HARTS: N_HARTS ,
-        D_SPH  : D_SPH   ,
-        WB_N   : AXI_WB_N,
+        N_HARTS : N_HARTS ,
+        D_SPH   : D_SPH   ,
+        WB_N    : AXI_WB_N,
+        IO_SLOTS: IO_SLOTS,
     ) (
         clk                                                 ,
         rst           : sys_rst                             ,
@@ -663,6 +774,12 @@ pub module heliodor_soc_smp #(
         o_herr        : ctrl_herr                           ,
         i_sba_wr      : sba_req.write                       ,
         o_sba_wok     : sba_wok                             ,
+        i_io_wr       : io_wr                               ,
+        o_io_acc      : io_acc                              ,
+        o_io_rdone    : io_rdone                            ,
+        o_io_rline    : io_rline                            ,
+        o_io_rerr     : io_rerr                             ,
+        o_io_wok      : io_wok                              ,
         o_bus_rreq    : ctrl_bus_rreq                       ,
         i_bus_rgrant  : bus_dgrant                          ,
         o_t_addr      : l2_t_addr                           , // L2 tag port
@@ -735,6 +852,8 @@ pub module heliodor_soc_smp #(
         o_axi_idle    : mc_idle                             ,
         i_w_valid     : bus_dram_wen                        ,
         i_w_sba       : sba_wfire                           ,
+        i_w_io        : io_wfire                            ,
+        i_w_ios       : io_wk                               ,
         i_w_addr      : bus_dramw_addr                      ,
         i_w_strb      : bus_dram_wstrb                      ,
         i_w_lanes     : bus_dram_wdata                      , // P9.3: c2c WB capture
@@ -759,6 +878,18 @@ pub module heliodor_soc_smp #(
     assign mc_cmo[SBA_S]       = 1'b0;
     assign c_dmem_rfo[SBA_S]   = 1'b0;
     assign c_dmem_iread[SBA_S] = 1'b0;
+    // An I/O read is a line read that adds no sharer (as an I-read), an I/O
+    // write an uncached request that holds the line.
+    for k in 0..IO_SLOTS :gen_io_mc {
+        assign mc_req[IO_S + k]       = io_req[k];
+        assign mc_addr[IO_S + k]      = io_addr[k];
+        assign mc_dram[IO_S + k]      = io_req[k] && !io_wr[k];
+        assign mc_unc[IO_S + k]       = io_req[k] && io_wr[k];
+        assign mc_rom[IO_S + k]       = 1'b0;
+        assign mc_cmo[IO_S + k]       = 1'b0;
+        assign c_dmem_rfo[IO_S + k]   = 1'b0;
+        assign c_dmem_iread[IO_S + k] = !io_wr[k];
+    }
 
     // Shared L2 (P9.1 line-granular): lookup/copy + line install from
     // mem_ctrl; write side keeps the bus write channel; lower interface is
@@ -796,7 +927,7 @@ pub module heliodor_soc_smp #(
         i_eclr_hart  : ctrl_eclr_hart,
         i_wen        : bus_dram_wen  ,
         i_w_hart     : w_hart_idx    ,
-        i_w_nohart   : sba_wfire     ,
+        i_w_nohart   : sba_wfire || io_wfire,
         i_w_wb       : bus_dramw_wb  ,
         i_w_cadd_v   : l2_wcadd_v    , // P9.3: c2c requester add
         i_w_cadd_hart: l2_wcadd_hart ,
@@ -948,7 +1079,8 @@ pub module heliodor_soc_smp #(
     // (g = 0) or guest file g. The rest of the windows reads zero and drops
     // writes. Writes are
     // serialised like every MMIO write, so a store's MSI is alone in its
-    // cycle and the APLIC's MSI waits for it.
+    // cycle; the APLIC's MSI waits for it, and an MSI of the I/O slave waits
+    // for both.
     var plic_rdata: logic<64>          ;
     var plic_irq_m: logic     [N_HARTS];
     var plic_irq_s: logic     [N_HARTS];
@@ -1017,18 +1149,106 @@ pub module heliodor_soc_smp #(
             }
         }
     }
-    let msi_page: logic<12> = bus_dramw_addr[23:12];
-    let msi_sw  : logic     = bus_dramw_addr[27];
+    let io_mfire: logic     = io_msi_v && !imsic_wen && !ap_msi_v;
+    let msi_a   : logic<28> = if imsic_wen ? bus_dramw_addr[27:0] : io_msi_addr[27:0];
+    let msi_page: logic<12> = msi_a[23:12];
+    let msi_sw  : logic     = msi_a[27];
     let msi_hart: logic<12> = if msi_sw ? msi_page >> GW : msi_page;
     let msi_gst : logic<12> = if msi_sw ? msi_page & ((12'd1 << GW) - 12'd1) : 12'd0;
-    let msi_ok  : logic     = imsic_wen && bus_dramw_addr[11:0] == 12'd0 && msi_hart <: N_HARTS && msi_gst <= GL;
+    let msi_ok  : logic     = (imsic_wen || io_mfire) && msi_a[11:0] == 12'd0 && msi_hart <: N_HARTS && msi_gst <= GL;
     let ap_fire : logic     = ap_msi_v && !imsic_wen;
-    let msi_s   : logic     = if imsic_wen ? msi_sw : ap_msi_s;
-    let msi_g   : logic<6>  = if imsic_wen ? msi_gst[5:0] : ap_msi_g;
-    let msi_id  : logic<32> = if imsic_wen ? bus_dram_wdata[bus_dramw_addr[5:3]][31:0] : ap_msi_id as 32;
+    let msi_s   : logic     = if imsic_wen || io_mfire ? msi_sw : ap_msi_s;
+    let msi_g   : logic<6>  = if imsic_wen || io_mfire ? msi_gst[5:0] : ap_msi_g;
+    let msi_id  : logic<32> = if imsic_wen ?
+        bus_dram_wdata[bus_dramw_addr[5:3]][31:0]
+    : if io_mfire ?
+        io_msi_data
+    :
+        ap_msi_id as 32
+    ;
     var core_msi_v: logic [N_HARTS];
     for h in 0..N_HARTS :gen_msi {
         assign core_msi_v[h] = (msi_ok && msi_hart == h) || (ap_fire && ap_msi_h == h);
+    }
+
+    // The I/O slave port.
+    if IO_SLV :g_io_slv {
+        inst u_io: io_axi_slv #(
+            IO_SLOTS   : IO_SLOTS   ,
+            ID_W       : IO_ID_W    ,
+            DID_W      : DID_W      ,
+            AIA        : AIA        ,
+            PMA_N      : PMA_N      ,
+            PMA_REGIONS: PMA_REGIONS,
+        ) (
+            clk                       ,
+            rst       : sys_rst       ,
+            i_awvalid : i_io_awvalid  ,
+            o_awready : o_io_awready  ,
+            i_awid    : i_io_awid     ,
+            i_awaddr  : i_io_awaddr   ,
+            i_awlen   : i_io_awlen    ,
+            i_awsize  : i_io_awsize   ,
+            i_awburst : i_io_awburst  ,
+            i_awuser  : i_io_awuser   ,
+            i_wvalid  : i_io_wvalid   ,
+            o_wready  : o_io_wready   ,
+            i_wdata   : i_io_wdata    ,
+            i_wstrb   : i_io_wstrb    ,
+            i_wlast   : i_io_wlast    ,
+            o_bvalid  : o_io_bvalid   ,
+            i_bready  : i_io_bready   ,
+            o_bid     : o_io_bid      ,
+            o_bresp   : o_io_bresp    ,
+            i_arvalid : i_io_arvalid  ,
+            o_arready : o_io_arready  ,
+            i_arid    : i_io_arid     ,
+            i_araddr  : i_io_araddr   ,
+            i_arlen   : i_io_arlen    ,
+            i_arsize  : i_io_arsize   ,
+            i_arburst : i_io_arburst  ,
+            i_aruser  : i_io_aruser   ,
+            o_rvalid  : o_io_rvalid   ,
+            i_rready  : i_io_rready   ,
+            o_rid     : o_io_rid      ,
+            o_rdata   : o_io_rdata    ,
+            o_rresp   : o_io_rresp    ,
+            o_rlast   : o_io_rlast    ,
+            o_req     : io_req        ,
+            o_addr    : io_addr       ,
+            o_wr      : io_wr         ,
+            i_acc     : io_acc        ,
+            i_rdone   : io_rdone      ,
+            i_rline   : io_rline      ,
+            i_rerr    : io_rerr       ,
+            i_wdone   : io_wdone      ,
+            o_wdata   : io_ldata      ,
+            o_wstrb   : io_lstrb      ,
+            o_msi_v   : io_msi_v      ,
+            o_msi_addr: io_msi_addr   ,
+            o_msi_data: io_msi_data   ,
+            i_msi_rdy : !imsic_wen && !ap_msi_v,
+        );
+    } else {
+        assign io_req      = '{default: 1'b0};
+        assign io_addr     = '{default: 64'd0};
+        assign io_wr       = '{default: 1'b0};
+        assign io_ldata    = '{default: 64'd0};
+        assign io_lstrb    = '{default: 8'd0};
+        assign io_msi_v    = 1'b0;
+        assign io_msi_addr = '0;
+        assign io_msi_data = 32'd0;
+        assign o_io_awready = 1'b0;
+        assign o_io_wready  = 1'b0;
+        assign o_io_bvalid  = 1'b0;
+        assign o_io_bid     = '0;
+        assign o_io_bresp   = 2'b00;
+        assign o_io_arready = 1'b0;
+        assign o_io_rvalid  = 1'b0;
+        assign o_io_rid     = '0;
+        assign o_io_rdata   = 64'd0;
+        assign o_io_rresp   = 2'b00;
+        assign o_io_rlast   = 1'b0;
     }
 
     // The external MMIO port. The granted write is the granted hart's (the

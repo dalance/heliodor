@@ -1,0 +1,207 @@
+// The SoC's I/O slave port (io_axi_slv on mem_ctrl's I/O slots) against
+// test/io/io_dma.S on two harts: DMA reads of lines the harts hold dirty,
+// DMA writes into lines the harts own or share (partial lines, narrow
+// beats, strobes, WRAP), a counter line a hart increments while the DMA
+// reads it and writes its neighbour, error answers, and MSIs to both harts'
+// M files. The harts check what the DMA wrote; io_axi_master checks what it
+// read and every response.
+
+package io_dma_pkg {
+    import io_tb_pkg::*;
+
+    const OKAY  : logic<2> = 2'b00;
+    const SLVERR: logic<2> = 2'b10;
+    const DECERR: logic<2> = 2'b11;
+    const FIXED : logic<2> = 2'b00;
+    const INCR  : logic<2> = 2'b01;
+    const WRAP  : logic<2> = 2'b10;
+
+    const OPS_N: u32           = 32;
+    const OPS  : IoOp [OPS_N] = '{
+        poll(40'h8000_4000, 64'd1),
+        poll(40'h8000_4100, 64'd1),
+        mono(40'h8000_4080, 64'd40, 32'd200),
+        // A and A2, dirty in the harts' L1s.
+        rd(4'd1, 40'h8000_5000, 8'd31, 3'd3, INCR, 32'ha0a0_a0a0, OKAY, 1'b1),
+        rd(4'd2, 40'h8000_5004, 8'd3, 3'd2, INCR, 32'ha0a0_a0a0, OKAY, 1'b1),
+        rd(4'd3, 40'h8000_5120, 8'd15, 3'd3, WRAP, 32'ha1a1_a1a1, OKAY, 1'b1),
+        rd(4'd1, 40'h8000_5038, 8'd7, 3'd3, INCR, 32'ha0a0_a0a0, OKAY, 1'b1),
+        rd(4'd4, 40'h8000_50b5, 8'd2, 3'd3, INCR, 32'ha0a0_a0a0, OKAY, 1'b1),
+        rd(4'd5, 40'h8000_5170, 8'd3, 3'd3, WRAP, 32'ha1a1_a1a1, OKAY, 1'b1),
+        fence(),
+        // B, C, D: owned or shared by hart 0.
+        wr(4'd1, 40'h8000_5218, 8'd29, 3'd3, INCR, 8'hff, 32'hb0b0_b0b0, 64'd0, OKAY),
+        wr(4'd2, 40'h8000_5406, 8'd5, 3'd1, INCR, 8'hff, 32'hc0c0_c0c0, 64'd0, OKAY),
+        wr(4'd2, 40'h8000_5418, 8'd0, 3'd3, INCR, 8'h3c, 32'hc0c0_c0c0, 64'd0, OKAY),
+        wr(4'd3, 40'h8000_5468, 8'd3, 3'd3, WRAP, 8'hff, 32'hc1c1_c1c1, 64'd0, OKAY),
+        wr(4'd4, 40'h8000_5520, 8'd15, 3'd3, WRAP, 8'hff, 32'hd0d0_d0d0, 64'd0, OKAY),
+        fence(),
+        rd(4'd5, 40'h8000_5218, 8'd29, 3'd3, INCR, 32'hb0b0_b0b0, OKAY, 1'b1),
+        // Errors.
+        rd(4'd6, 40'h8000_5000, 8'd1, 3'd3, FIXED, 32'd0, SLVERR, 1'b0),
+        rd(4'd6, 40'h3000_0000, 8'd0, 3'd3, INCR, 32'd0, DECERR, 1'b0),
+        rd(4'd7, 40'h2400_0000, 8'd0, 3'd2, INCR, 32'd0, DECERR, 1'b0),
+        rd(4'd7, 40'h8000_5000, 8'd0, 3'd4, INCR, 32'd0, SLVERR, 1'b0),
+        rd(4'd7, 40'h8000_5008, 8'd2, 3'd3, WRAP, 32'd0, SLVERR, 1'b0),
+        wr(4'd8, 40'h1000_0000, 8'd0, 3'd3, INCR, 8'hff, 32'd0, 64'h41, DECERR),
+        wr(4'd8, 40'h8000_5600, 8'd1, 3'd3, FIXED, 8'hff, 32'he0e0_e0e0, 64'd0, SLVERR),
+        wr(4'd9, 40'h9000_0000, 8'd3, 3'd3, INCR, 8'hff, 32'he0e0_e0e0, 64'd0, DECERR),
+        fence(),
+        // F2, then the MSIs (each waits for the writes before it).
+        wr(4'd10, 40'h8000_4040, 8'd0, 3'd3, INCR, 8'hff, 32'd0, 64'd1, OKAY),
+        wr(4'd11, 40'h2400_0000, 8'd0, 3'd2, INCR, 8'hff, 32'd0, 64'd9, OKAY),
+        wr(4'd11, 40'h2400_1000, 8'd0, 3'd2, INCR, 8'hff, 32'd0, 64'd10, OKAY),
+        fence(),
+        OP_END,
+        OP_END
+    };
+}
+
+module io_slv_harness #(
+    param IO_SLOTS: u32                   = 4                 ,
+    param CFG     : axi4_tb_pkg::SlaveCfg = axi4_tb_pkg::FIXED,
+    param JITTER  : bit                   = 1'b1              ,
+    param CORE    : soc_pkg::CoreSel      = tb_core_sel::CORE_W2,
+) (
+    clk     : input  clock    ,
+    rst     : input  reset    ,
+    o_pass  : output logic    ,
+    o_fail  : output logic    ,
+    o_cycles: output logic<64>,
+) {
+    inst u_h: boot_soc_harness #(
+        N_HARTS    : 2                           ,
+        DRAM_HEX   : "test/io/io_dma.hex"        ,
+        ROM_EN     : 1'b0                        ,
+        PMA_N      : tb_platform_pkg::MAP_AIA_N  ,
+        PMA_REGIONS: tb_platform_pkg::MAP_AIA    ,
+        RESET_PC   : 64'h8000_0000               ,
+        PASS_BY_X3 : 1'b0                        ,
+        TOHOST_PA  : 64'h8000_3000               ,
+        CORE       : CORE                        ,
+        AXI_CFG    : CFG                         ,
+        IRQ_ARCH   : soc_pkg::IrqArch::AIA       ,
+        IO_SLOTS   : IO_SLOTS                    ,
+        IO_SLV     : 1'b1                        ,
+        IO_N       : io_dma_pkg::OPS_N           ,
+        IO_OPS     : io_dma_pkg::OPS             ,
+        IO_JITTER  : JITTER                      ,
+    ) (
+        clk             ,
+        rst             ,
+        o_pass          ,
+        o_fail          ,
+        o_x3     : _    ,
+        o_cycles        ,
+        o_instret: _    ,
+        o_last_pc: _    ,
+        o_ret_cnt: _    ,
+        o_traps  : _    ,
+    );
+}
+
+#[test(test_io_slv)]
+module test_io_slv {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: io_slv_harness (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_io_slv: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_io_slv: wrong value, response, trap, checker or timeout");
+        $finish ();
+    }
+}
+
+// One I/O slot (every line operation waits for the last) under a slow,
+// stalling DRAM slave.
+#[test(test_io_slv_1slot)]
+module test_io_slv_1slot {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: io_slv_harness #(
+        IO_SLOTS: 1                        ,
+        CFG     : axi4_tb_pkg::BACKPRESSURE,
+    ) (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_io_slv_1slot: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_io_slv_1slot: wrong value, response, trap, checker or timeout");
+        $finish ();
+    }
+}
+
+// Eight I/O slots, no master jitter, the DRAM slave reordering IDs.
+#[test(test_io_slv_8slot)]
+module test_io_slv_8slot {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: io_slv_harness #(
+        IO_SLOTS: 8                   ,
+        CFG     : axi4_tb_pkg::REORDER,
+        JITTER  : 1'b0                ,
+    ) (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_io_slv_8slot: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_io_slv_8slot: wrong value, response, trap, checker or timeout");
+        $finish ();
+    }
+}

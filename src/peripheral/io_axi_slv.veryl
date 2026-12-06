@@ -1,0 +1,611 @@
+/// The SoC's I/O-coherent AXI4 slave port: DMA from outside the SoC into
+/// DRAM, and MSIs into the IMSICs.
+///
+/// # Owns
+///
+/// - 64-bit data, PALEN-bit address, INCR and WRAP bursts of AxSIZE 0 to 3.
+///   FIXED, a larger AxSIZE, and a WRAP of a length other than 2, 4, 8 or
+///   16 beats or from an unaligned address answer SLVERR on every beat
+/// - the decode, once per burst (a burst stays inside 4 KiB and the PMA
+///   regions are at least 4 KiB): DRAM goes to the I/O slots of mem_ctrl,
+///   a write to an IMSIC window is an MSI, anything else answers DECERR
+/// - a burst is split into line operations, one per run of beats in one
+///   line, each on an I/O slot. A slot holds the line buffer of its
+///   operation: the strobed bytes of a write, the line of a read
+/// - write order: a write operation is presented only when no other
+///   presented write is on its line, and at most one waits for that, so
+///   writes to one line reach mem_ctrl in AW order. A write completes when
+///   mem_ctrl's write buffer takes it; B follows in AW order once every
+///   operation of the burst has completed
+/// - read order: R returns the bursts in AR order (so in order within each
+///   ID); the beats of a burst come from its operations in turn
+/// - an MSI is a write beat to offset 0 of a page of an IMSIC window with
+///   the low four strobes set (data[31:0] is the identity). It is sent once
+///   every earlier write has completed, so the interrupt never passes the
+///   data written before it. Other beats to the window are dropped (OKAY)
+/// - no exclusive access: AxLOCK is not a port, so an exclusive access
+///   gets OKAY, the spec's failure answer
+/// - every AXI valid and payload comes from registers and holds until its
+///   ready
+///
+/// AxUSER carries {pv, pid[7:0], did[DID_W-1:0]} for an IOMMU; it is not
+/// used yet.
+pub module io_axi_slv #(
+    param IO_SLOTS   : u32                            = 2  ,
+    param ID_W       : u32                            = 4  ,
+    param DID_W      : u32                            = 8  ,
+    param AIA        : bit                            = 1'b1,
+    param PMA_N      : u32                            = 1  ,
+    param PMA_REGIONS: pma_pkg::PmaRegion     [PMA_N] = '{
+        default: pma_pkg::PmaRegion'{base: 0, mask: 0, attr: 0 as pma_pkg::PmaAttr}
+    },
+    const USER_W: u32 = 1 + 8 + DID_W,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    // AXI4 slave.
+    i_awvalid: input  logic              ,
+    o_awready: output logic              ,
+    i_awid   : input  logic      <ID_W>  ,
+    i_awaddr : input  pma_pkg::Pa        ,
+    i_awlen  : input  logic      <8>     ,
+    i_awsize : input  logic      <3>     ,
+    i_awburst: input  logic      <2>     ,
+    i_awuser : input  logic      <USER_W>,
+    i_wvalid : input  logic              ,
+    o_wready : output logic              ,
+    i_wdata  : input  logic      <64>    ,
+    i_wstrb  : input  logic      <8>     ,
+    i_wlast  : input  logic              ,
+    o_bvalid : output logic              ,
+    i_bready : input  logic              ,
+    o_bid    : output logic      <ID_W>  ,
+    o_bresp  : output logic      <2>     ,
+    i_arvalid: input  logic              ,
+    o_arready: output logic              ,
+    i_arid   : input  logic      <ID_W>  ,
+    i_araddr : input  pma_pkg::Pa        ,
+    i_arlen  : input  logic      <8>     ,
+    i_arsize : input  logic      <3>     ,
+    i_arburst: input  logic      <2>     ,
+    i_aruser : input  logic      <USER_W>,
+    o_rvalid : output logic              ,
+    i_rready : input  logic              ,
+    o_rid    : output logic      <ID_W>  ,
+    o_rdata  : output logic      <64>    ,
+    o_rresp  : output logic      <2>     ,
+    o_rlast  : output logic              ,
+
+    // mem_ctrl's I/O slots: the request (held to the accept for a read, to
+    // i_wdone for a write) and its line address; the accept pulse; the
+    // read's line; the write's completion. The SoC takes the write's lanes
+    // and strobes from o_wdata/o_wstrb.
+    o_req  : output logic         [IO_SLOTS]    ,
+    o_addr : output logic<64>     [IO_SLOTS]    ,
+    o_wr   : output logic         [IO_SLOTS]    ,
+    i_acc  : input  logic         [IO_SLOTS]    ,
+    i_rdone: input  logic         [IO_SLOTS]    ,
+    i_rline: input  logic<64>     [IO_SLOTS * 8],
+    i_rerr : input  logic         [IO_SLOTS]    ,
+    i_wdone: input  logic         [IO_SLOTS]    ,
+    o_wdata: output logic<64>     [IO_SLOTS * 8],
+    o_wstrb: output logic<8>      [IO_SLOTS * 8],
+
+    // MSI to an IMSIC: the window address and the identity, held until
+    // i_msi_rdy.
+    o_msi_v   : output logic        ,
+    o_msi_addr: output pma_pkg::Pa  ,
+    o_msi_data: output logic    <32>,
+    i_msi_rdy : input  logic        ,
+) {
+    const SW: u32 = if IO_SLOTS >= 2 ? $clog2(IO_SLOTS) : 1;
+    const QN: u32 = 4; // bursts queued per direction
+    const QW: u32 = 2;
+
+    const RESP_OKAY  : logic<2> = 2'b00;
+    const RESP_SLVERR: logic<2> = 2'b10;
+    const RESP_DECERR: logic<2> = 2'b11;
+
+    // Burst kinds.
+    const K_DRAM : logic<2> = 2'd0;
+    const K_IMSIC: logic<2> = 2'd1;
+    const K_ERR  : logic<2> = 2'd2;
+
+    // Slot states.
+    const S_FREE : logic<3> = 3'd0;
+    const S_WCOL : logic<3> = 3'd1; // collecting the W beats of a write
+    const S_WWAIT: logic<3> = 3'd2; // collected, waiting for a write on its line
+    const S_WREQ : logic<3> = 3'd3; // presented until mem_ctrl takes the write
+    const S_RREQ : logic<3> = 3'd4; // presented until accepted
+    const S_RWAIT: logic<3> = 3'd5; // waiting for the line
+    const S_RRDY : logic<3> = 3'd6; // the line is in the buffer
+
+    // The burst kind of an address and the burst's shape.
+    function kind_of (
+        a    : input pma_pkg::Pa,
+        len  : input logic<8>   ,
+        size : input logic<3>   ,
+        burst: input logic<2>   ,
+        wr   : input logic      ,
+    ) -> logic<4> {
+        var attr : pma_pkg::PmaAttr;
+        var wl   : logic           ;
+        var bad  : logic           ;
+        var imsic: logic           ;
+        attr  = pma_check::<PMA_N>(a, PMA_REGIONS);
+        wl    = len == 8'd1 || len == 8'd3 || len == 8'd7 || len == 8'd15;
+        bad   = burst == 2'b00 || burst == 2'b11 || size >: 3'd3
+            || (burst == 2'b10 && (!wl || (a[2:0] & ((3'd1 << size[1:0]) - 3'd1)) != 3'd0));
+        imsic = AIA && wr && attr.backed && attr.target == pma_pkg::Target::IO
+            && (a[31:24] == 8'h24 || a[31:24] == 8'h28) && a[pma_pkg::PALEN - 1:32] == '0;
+        return if bad ?
+            {RESP_SLVERR, K_ERR}
+        : if attr.backed && attr.target == pma_pkg::Target::DRAM ?
+            {RESP_OKAY, K_DRAM}
+        : if imsic ?
+            {RESP_OKAY, K_IMSIC}
+        :
+            {RESP_DECERR, K_ERR}
+        ;
+    }
+
+    // The beat after the one at a.
+    function nxt (
+        a    : input pma_pkg::Pa,
+        len  : input logic<8>   ,
+        size : input logic<3>   ,
+        burst: input logic<2>   ,
+    ) -> pma_pkg::Pa {
+        var bm: pma_pkg::Pa;
+        var wm: pma_pkg::Pa;
+        var n : pma_pkg::Pa;
+        bm = ((1 as pma_pkg::Pa) << size) - 1;
+        wm = ((({32'd0, len} as pma_pkg::Pa) + 1) << size) - 1;
+        n  = (a & ~bm) + bm + 1;
+        return if burst == 2'b10 ? (a & ~wm) | (n & wm) : n;
+    }
+
+    // The dword a with the strobed bytes of d.
+    function merge (
+        a   : input logic<64>,
+        d   : input logic<64>,
+        strb: input logic<8> ,
+    ) -> logic<64> {
+        var m: logic<64>;
+        for b in 0..8 {
+            m[b * 8+:8] = if strb[b] ? d[b * 8+:8] : a[b * 8+:8];
+        }
+        return m;
+    }
+
+    // ------------------------------------------------------------------
+    // Slots.
+    // ------------------------------------------------------------------
+    var sl_st  : logic        <3>      [IO_SLOTS]    ;
+    var sl_line: pma_pkg::Line         [IO_SLOTS]    ;
+    var sl_tag : logic        <QW>     [IO_SLOTS]    ; // the AW entry of a write
+    var sl_err : logic                 [IO_SLOTS]    ; // the read's line came with an error
+    var sl_dat : logic        <64>     [IO_SLOTS * 8];
+
+    // A write segment takes the highest free slot, a read segment the
+    // lowest.
+    var free_w : logic   ;
+    var free_wi: logic<SW>;
+    var free_r : logic   ;
+    var free_ri: logic<SW>;
+    var wwait  : logic   ;
+    always_comb {
+        free_w  = 1'b0;
+        free_wi = '0;
+        free_r  = 1'b0;
+        free_ri = '0;
+        wwait   = 1'b0;
+        for k in 0..IO_SLOTS {
+            if sl_st[k] == S_WWAIT {
+                wwait = 1'b1;
+            }
+        }
+        for k in 0..IO_SLOTS {
+            if sl_st[IO_SLOTS - 1 - k] == S_FREE {
+                free_w  = 1'b1;
+                free_wi = (IO_SLOTS - 1 - k) as SW;
+            }
+            if sl_st[k] == S_FREE {
+                free_r  = 1'b1;
+                free_ri = k as SW;
+            }
+        }
+    }
+
+    // A presented write is on line.
+    function wr_busy (
+        st  : input logic<3>     [IO_SLOTS],
+        ln  : input pma_pkg::Line [IO_SLOTS],
+        line: input pma_pkg::Line           ,
+    ) -> logic {
+        var b: logic;
+        b = 1'b0;
+        for k in 0..IO_SLOTS {
+            if st[k] == S_WREQ && ln[k] == line {
+                b = 1'b1;
+            }
+        }
+        return b;
+    }
+
+    // ------------------------------------------------------------------
+    // Write side: the AW queue (collected at c, answered at b).
+    // ------------------------------------------------------------------
+    var aw_id  : logic        <ID_W> [QN];
+    var aw_addr: pma_pkg::Pa         [QN];
+    var aw_len : logic        <8>    [QN];
+    var aw_size: logic        <3>    [QN];
+    var aw_bst : logic        <2>    [QN];
+    var aw_kind: logic        <2>    [QN];
+    var aw_resp: logic        <2>    [QN];
+    var aw_cl  : logic               [QN]; // every W beat taken
+    var aw_tl  : logic        <QW>       ;
+    var aw_c   : logic        <QW>       ;
+    var aw_b   : logic        <QW>       ;
+    var aw_n   : logic        <QW + 1>   ; // entries not answered
+    var aw_nc  : logic        <QW + 1>   ; // entries not collected
+
+    // The collector: the beat address and the beats left of entry aw_c,
+    // and the slot of its current segment.
+    var c_ld  : logic         ;
+    var c_a   : pma_pkg::Pa   ;
+    var c_rem : logic<9>      ;
+    var c_sv  : logic         ;
+    var c_slot: logic<SW>     ;
+
+    // The MSI register.
+    var msi_v   : logic        ;
+    var msi_addr: pma_pkg::Pa  ;
+    var msi_data: logic    <32>;
+
+    let aw_hs  : logic         = i_awvalid && o_awready;
+    let aw_kr  : logic<4>      = kind_of(i_awaddr, i_awlen, i_awsize, i_awburst, 1'b1);
+    let c_kind : logic<2>      = aw_kind[aw_c];
+    let c_on   : logic         = aw_nc != '0 && c_ld;
+    let c_last : logic         = c_rem == 9'd1;
+    let c_nxt  : pma_pkg::Pa   = nxt(c_a, aw_len[aw_c], aw_size[aw_c], aw_bst[aw_c]);
+    let c_send : logic         = c_last || c_nxt[pma_pkg::PALEN - 1:6] != c_a[pma_pkg::PALEN - 1:6];
+    let c_slotn: logic<SW>     = if c_sv ? c_slot : free_wi;
+    var wr_pend: logic; // a write operation has not completed
+    always_comb {
+        wr_pend = 1'b0;
+        for k in 0..IO_SLOTS {
+            if sl_st[k] == S_WCOL || sl_st[k] == S_WWAIT || sl_st[k] == S_WREQ {
+                wr_pend = 1'b1;
+            }
+        }
+    }
+    let c_msi  : logic = c_kind == K_IMSIC && c_a[11:0] == 12'd0 && i_wstrb[3:0] == 4'hf;
+    assign o_awready = aw_n <: QN as (QW + 1);
+    assign o_wready  = c_on && (if c_kind == K_DRAM ?
+        c_sv || (free_w && !wwait)
+    : if c_kind == K_IMSIC ?
+        !c_msi || (!msi_v && !wr_pend)
+    :
+        1'b1
+    );
+    let w_hs   : logic = i_wvalid && o_wready;
+    let w_dram : logic = w_hs && c_kind == K_DRAM;
+    let w_go   : logic = w_dram && c_send && !wr_busy(sl_st, sl_line, c_a[pma_pkg::PALEN - 1:6]);
+
+    // B: the oldest entry, once collected and no operation of it is open.
+    var b_open: logic;
+    always_comb {
+        b_open = 1'b0;
+        for k in 0..IO_SLOTS {
+            if (sl_st[k] == S_WCOL || sl_st[k] == S_WWAIT || sl_st[k] == S_WREQ) && sl_tag[k] == aw_b {
+                b_open = 1'b1;
+            }
+        }
+    }
+    assign o_bvalid = aw_n != '0 && aw_cl[aw_b] && !b_open;
+    assign o_bid    = aw_id[aw_b];
+    assign o_bresp  = aw_resp[aw_b];
+    let b_hs: logic = o_bvalid && i_bready;
+
+    assign o_msi_v    = msi_v;
+    assign o_msi_addr = msi_addr;
+    assign o_msi_data = msi_data;
+
+    always_ff (clk, rst) {
+        if_reset {
+            for q in 0..QN {
+                aw_id[q]   = '0;
+                aw_addr[q] = '0;
+                aw_len[q]  = 8'd0;
+                aw_size[q] = 3'd0;
+                aw_bst[q]  = 2'd0;
+                aw_kind[q] = K_ERR;
+                aw_resp[q] = RESP_OKAY;
+                aw_cl[q]   = 1'b0;
+            }
+            aw_tl    = '0;
+            aw_c     = '0;
+            aw_b     = '0;
+            aw_n     = '0;
+            aw_nc    = '0;
+            c_ld     = 1'b0;
+            c_a      = '0;
+            c_rem    = 9'd0;
+            c_sv     = 1'b0;
+            c_slot   = '0;
+            msi_v    = 1'b0;
+            msi_addr = '0;
+            msi_data = 32'd0;
+        } else {
+            if aw_hs {
+                aw_id[aw_tl]   = i_awid;
+                aw_addr[aw_tl] = i_awaddr;
+                aw_len[aw_tl]  = i_awlen;
+                aw_size[aw_tl] = i_awsize;
+                aw_bst[aw_tl]  = i_awburst;
+                aw_kind[aw_tl] = aw_kr[1:0];
+                aw_resp[aw_tl] = aw_kr[3:2];
+                aw_cl[aw_tl]   = 1'b0;
+                aw_tl          = aw_tl + 1;
+            }
+            if aw_nc != '0 && !c_ld {
+                c_ld  = 1'b1;
+                c_a   = aw_addr[aw_c];
+                c_rem = {1'b0, aw_len[aw_c]} + 9'd1;
+                c_sv  = 1'b0;
+            } else if w_hs {
+                c_a   = c_nxt;
+                c_rem = c_rem - 9'd1;
+                if w_dram {
+                    c_sv   = !c_send;
+                    c_slot = c_slotn;
+                }
+                if c_last {
+                    aw_cl[aw_c] = 1'b1;
+                    aw_c        = aw_c + 1;
+                    c_ld        = 1'b0;
+                }
+            }
+            if w_hs && c_msi {
+                msi_v    = 1'b1;
+                msi_addr = c_a;
+                msi_data = i_wdata[31:0];
+            } else if i_msi_rdy {
+                msi_v = 1'b0;
+            }
+            if b_hs {
+                aw_b = aw_b + 1;
+            }
+            aw_n  = aw_n + (aw_hs as (QW + 1)) - (b_hs as (QW + 1));
+            aw_nc = aw_nc + (aw_hs as (QW + 1)) - ((w_hs && c_last && c_ld) as (QW + 1));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Read side: the AR queue (dispatched at d, streamed at s).
+    // ------------------------------------------------------------------
+    var ar_id  : logic        <ID_W> [QN];
+    var ar_addr: pma_pkg::Pa         [QN];
+    var ar_len : logic        <8>    [QN];
+    var ar_size: logic        <3>    [QN];
+    var ar_bst : logic        <2>    [QN];
+    var ar_kind: logic        <2>    [QN];
+    var ar_resp: logic        <2>    [QN];
+    var ar_tl  : logic        <QW>       ;
+    var ar_d   : logic        <QW>       ;
+    var ar_s   : logic        <QW>       ;
+    var ar_n   : logic        <QW + 1>   ; // entries not streamed
+    var ar_nd  : logic        <QW + 1>   ; // entries not dispatched
+
+    // The dispatcher: the next segment of entry ar_d.
+    var d_ld : logic      ;
+    var d_a  : pma_pkg::Pa;
+    var d_rem: logic<9>   ;
+    // The operations in dispatch order (slot numbers).
+    var op_q : logic<SW>  [IO_SLOTS];
+    var op_hd: logic<SW>            ;
+    var op_tl: logic<SW>            ;
+    var op_n : logic<SW + 1>        ;
+    // The streamer: the beat address and beats left of entry ar_s.
+    var s_ld : logic      ;
+    var s_a  : pma_pkg::Pa;
+    var s_rem: logic<9>   ;
+
+    let ar_hs : logic    = i_arvalid && o_arready;
+    let ar_kr : logic<4> = kind_of(i_araddr, i_arlen, i_arsize, i_arburst, 1'b0);
+    assign o_arready = ar_n <: QN as (QW + 1);
+
+    // The beats of the segment from d_a: to the end of its line, or the
+    // whole burst when it wraps within a line.
+    let d_size: logic<3>    = ar_size[ar_d];
+    let d_bst : logic<2>    = ar_bst[ar_d];
+    let d_wrap: logic       = d_bst == 2'b10;
+    let d_wbig: logic       = d_wrap && ({1'b0, ar_len[ar_d]} << d_size) >= 9'd64;
+    let d_toln: logic<7>    = (7'd64 - {1'b0, d_a[5:0] & ~((6'd1 << d_size) - 6'd1)}) >> d_size;
+    let d_n   : logic<9>    = if d_wrap && !d_wbig ? d_rem : if {2'd0, d_toln} <: d_rem ? {2'd0, d_toln} : d_rem;
+    let d_nxt : pma_pkg::Pa = if d_wrap ? {d_a[pma_pkg::PALEN - 1:7], ~d_a[6], 6'd0} : {d_a[pma_pkg::PALEN - 1:6] + 1, 6'd0};
+    let d_dram: logic       = ar_kind[ar_d] == K_DRAM;
+    // A read segment waits while a write segment takes the same slot.
+    let d_slot_ok: logic = free_r && !(c_on && c_kind == K_DRAM && !c_sv && i_wvalid && free_wi == free_ri);
+    let d_go     : logic = d_ld && d_dram && d_slot_ok;
+    let d_end    : logic = d_ld && (!d_dram || (d_go && d_rem == d_n));
+
+    let s_kind: logic<2>  = ar_kind[ar_s];
+    let s_slot: logic<SW> = op_q[op_hd];
+    let s_on  : logic     = ar_n != '0 && s_ld;
+    let s_last: logic     = s_rem == 9'd1;
+    let s_nxt : pma_pkg::Pa = nxt(s_a, ar_len[ar_s], ar_size[ar_s], ar_bst[ar_s]);
+    let s_pop : logic     = s_last || s_nxt[pma_pkg::PALEN - 1:6] != s_a[pma_pkg::PALEN - 1:6];
+    let s_dram: logic     = s_kind == K_DRAM;
+    assign o_rvalid = s_on && (!s_dram || (op_n != '0 && sl_st[s_slot] == S_RRDY));
+    assign o_rid    = ar_id[ar_s];
+    assign o_rdata  = if s_dram ? sl_dat[{s_slot, s_a[5:3]}] : 64'd0;
+    assign o_rresp  = if !s_dram ? ar_resp[ar_s] : if sl_err[s_slot] ? RESP_SLVERR : RESP_OKAY;
+    assign o_rlast  = s_last;
+    let r_hs    : logic = o_rvalid && i_rready;
+    let r_free  : logic = r_hs && s_dram && s_pop;
+    let s_end   : logic = r_hs && s_last;
+
+    always_ff (clk, rst) {
+        if_reset {
+            for q in 0..QN {
+                ar_id[q]   = '0;
+                ar_addr[q] = '0;
+                ar_len[q]  = 8'd0;
+                ar_size[q] = 3'd0;
+                ar_bst[q]  = 2'd0;
+                ar_kind[q] = K_ERR;
+                ar_resp[q] = RESP_OKAY;
+            }
+            for k in 0..IO_SLOTS {
+                op_q[k] = '0;
+            }
+            ar_tl = '0;
+            ar_d  = '0;
+            ar_s  = '0;
+            ar_n  = '0;
+            ar_nd = '0;
+            d_ld  = 1'b0;
+            d_a   = '0;
+            d_rem = 9'd0;
+            op_hd = '0;
+            op_tl = '0;
+            op_n  = '0;
+            s_ld  = 1'b0;
+            s_a   = '0;
+            s_rem = 9'd0;
+        } else {
+            if ar_hs {
+                ar_id[ar_tl]   = i_arid;
+                ar_addr[ar_tl] = i_araddr;
+                ar_len[ar_tl]  = i_arlen;
+                ar_size[ar_tl] = i_arsize;
+                ar_bst[ar_tl]  = i_arburst;
+                ar_kind[ar_tl] = ar_kr[1:0];
+                ar_resp[ar_tl] = ar_kr[3:2];
+                ar_tl          = ar_tl + 1;
+            }
+            if ar_nd != '0 && !d_ld {
+                d_ld  = 1'b1;
+                d_a   = ar_addr[ar_d];
+                d_rem = {1'b0, ar_len[ar_d]} + 9'd1;
+            } else if d_go {
+                op_q[op_tl] = free_ri;
+                op_tl       = if op_tl == (IO_SLOTS - 1) as SW ? '0 : op_tl + 1;
+                d_a         = d_nxt;
+                d_rem       = d_rem - d_n;
+            }
+            if d_end {
+                d_ld = 1'b0;
+                ar_d = ar_d + 1;
+            }
+            ar_nd = ar_nd + (ar_hs as (QW + 1)) - (d_end as (QW + 1));
+            if ar_n != '0 && !s_ld {
+                s_ld  = 1'b1;
+                s_a   = ar_addr[ar_s];
+                s_rem = {1'b0, ar_len[ar_s]} + 9'd1;
+            } else if r_hs {
+                s_a   = s_nxt;
+                s_rem = s_rem - 9'd1;
+            }
+            if r_free {
+                op_hd = if op_hd == (IO_SLOTS - 1) as SW ? '0 : op_hd + 1;
+            }
+            op_n = op_n + (d_go as (SW + 1)) - (r_free as (SW + 1));
+            if s_end {
+                s_ld = 1'b0;
+                ar_s = ar_s + 1;
+            }
+            ar_n = ar_n + (ar_hs as (QW + 1)) - (s_end as (QW + 1));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Slot state.
+    // ------------------------------------------------------------------
+    for k in 0..IO_SLOTS :g_slot {
+        let w_mine: logic = w_dram && c_slotn == k as SW;
+        let r_mine: logic = d_go && free_ri == k as SW;
+        always_ff (clk, rst) {
+            if_reset {
+                sl_st[k]   = S_FREE;
+                sl_line[k] = '0;
+                sl_tag[k]  = '0;
+                sl_err[k]  = 1'b0;
+            } else {
+                case sl_st[k] {
+                    S_FREE: {
+                        if w_mine {
+                            sl_line[k] = c_a[pma_pkg::PALEN - 1:6];
+                            sl_tag[k]  = aw_c;
+                            sl_st[k]   = if !c_send ? S_WCOL : if w_go ? S_WREQ : S_WWAIT;
+                        } else if r_mine {
+                            sl_line[k] = d_a[pma_pkg::PALEN - 1:6];
+                            sl_st[k]   = S_RREQ;
+                        }
+                    }
+                    S_WCOL: {
+                        if w_mine && c_send {
+                            sl_st[k] = if w_go ? S_WREQ : S_WWAIT;
+                        }
+                    }
+                    S_WWAIT: {
+                        if !wr_busy(sl_st, sl_line, sl_line[k]) {
+                            sl_st[k] = S_WREQ;
+                        }
+                    }
+                    S_WREQ: {
+                        if i_wdone[k] {
+                            sl_st[k] = S_FREE;
+                        }
+                    }
+                    S_RREQ: {
+                        if i_acc[k] {
+                            sl_st[k] = S_RWAIT;
+                        }
+                    }
+                    S_RWAIT: {
+                        if i_rdone[k] {
+                            sl_err[k] = i_rerr[k];
+                            sl_st[k]  = S_RRDY;
+                        }
+                    }
+                    S_RRDY: {
+                        if r_free && s_slot == k as SW {
+                            sl_st[k] = S_FREE;
+                        }
+                    }
+                    default: {
+                        sl_st[k] = S_FREE;
+                    }
+                }
+            }
+        }
+        // The line buffer has no reset: a write segment starts from its
+        // first beat's strobes, a read takes the whole line.
+        var dat: logic<64> [8];
+        var stb: logic<8>  [8];
+        always_ff (clk) {
+            for l in 0..8 {
+                if w_mine && c_a[5:3] == l {
+                    dat[l] = merge(dat[l], i_wdata, i_wstrb);
+                    stb[l] = i_wstrb | (if sl_st[k] == S_FREE ? 8'd0 : stb[l]);
+                } else if w_mine && sl_st[k] == S_FREE {
+                    stb[l] = 8'd0;
+                } else if sl_st[k] == S_RWAIT && i_rdone[k] {
+                    dat[l] = i_rline[k * 8 + l];
+                }
+            }
+        }
+        assign o_req[k]  = sl_st[k] == S_WREQ || sl_st[k] == S_RREQ;
+        assign o_wr[k]   = sl_st[k] == S_WREQ;
+        assign o_addr[k] = {sl_line[k], 6'd0} as 64;
+        for l in 0..8 :g_lane {
+            assign sl_dat[k * 8 + l]  = dat[l];
+            assign o_wdata[k * 8 + l] = dat[l];
+            assign o_wstrb[k * 8 + l] = stb[l];
+        }
+    }
+}
