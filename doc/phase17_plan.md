@@ -98,7 +98,8 @@ Smaia/Ssaia の CSR を全て持つ。値の範囲を絞るもの:
 ### 4.6 APLIC
 
 - M ドメイン (root) と S ドメインの 2 つ。PLIC と同じく SoC に 1 つ置く。
-- 配送は MSI モードだけを実装する (IMSIC がある構成では仕様が直接配送を必須にしない)。target レジスタの hart、guest、EIID から IMSIC への MSI 書き込みを作り、§4.3 の入口へ送る。
+- 配送は MSI モードだけを実装する (IMSIC がある構成では仕様が直接配送を必須にしない)。
+- 【決定】(2026-12-06、ユーザ) direct モードは持たない。IMSIC を持たない小さな構成は PLIC 構成が受け持ち、ゲスト用ファイルと IOMMU の MSI 変換は IMSIC を前提にする。必要になれば APLIC に経路を足して後から入れられる。target レジスタの hart、guest、EIID から IMSIC への MSI 書き込みを作り、§4.3 の入口へ送る。
 - ソースのモードは Inactive、Detached、Edge1/0、Level1/0 を持つ。`genmsi` を持つ。
 - `mmsiaddrcfg`/`smsiaddrcfg` は M ドメインからだけ書ける。ファームウェアが設定して lock する。
 
