@@ -159,6 +159,40 @@ Smaia/Ssaia の CSR を全て持つ。値の範囲を絞るもの:
 
 検証: `test_axi_err` の DECERR の領域 (スレーブの無い DRAM) で、キャッシュ可能な load、PTE の読み、AMO、命令フェッチ、部分的な store がそれぞれ想定の例外になる (store は例外なしで sticky が立つ) ことを directed テストで確かめる。既存のゲートはエラーが起きないので、サイクル数が変わらないことを確かめる。
 
+### 4.8.3 手順 2 の設計: CSR と IMSIC (2026-12-06)
+
+参照は AIA 仕様 (riscv-aia の `MSLevel.adoc`、`VSLevel.adoc`、`IMSIC.adoc`) と spike `b86c9bba` の実装 (`riscv/csrs.cc`、`riscv/imsic.cc`)。仕様が選択を許すところは spike と同じ選択にして、cosim でそのまま比べられるようにする。§4.4 の案から次の点を変える。
+
+- `mvien` は SSIP (1) と SEIP (9) だけが書ける (LCOFI は read-only zero)。spike と同じで、仕様が強く勧める SEIP を含む。
+- `hvien` と `hviprio1/2` は read-only zero。`hvictl` は全フィールド (VTI、IID 12 ビット、DPR、IPRIOM、IPRIO) を持ち、VS へ届ける割込みは `vstopi` の計算で決める (spike と同じ)。
+
+構成:
+
+- コアの引数 `AIA_EN` (既定 0) と `IMSIC_IDS` (既定 255)。0 のときは今と同じで、AIA の CSR は不正命令になる。SoC は `IRQ_ARCH` から渡す。
+- `imsic_file` (`src/core/imsic_file.veryl`): 割込みファイル 1 つ。eip と eie (`IMSIC_IDS` + 1 ビット、番号 0 は 0 固定)、eidelivery (1 ビット、0 と 1)、eithreshold (番号を表せる幅)、topei のレジスタ (§4.5)。入口は 3 つ: MSI の set (番号の範囲外は捨てる)、CSR の間接読み (`*iselect` の値で組み合わせ回路で読む)、retire 時の CSR 書き込み。出力は topei と割込み信号 (eidelivery かつ topei ≠ 0)。手順 2 では M と S の 2 つを `heliodor_core` に置く。
+
+CSR (Smaia/Ssaia、RV64):
+
+- 新しい CSR: `mtopei`、`mtopi`、`mvien`、`mvip`、`stopei`、`stopi`、`hvien`、`hvictl`、`hviprio1/2`、`vstopei`、`vstopi`。`mireg` (0x351) を存在させる。`mireg2-6` は今と同じく無い。
+- `*iselect` の実装値: 0x30〜0x3F の偶数 (`iprio`、read-only zero)、0x70 (`eidelivery`)、0x72 (`eithreshold`)、0x80〜0xBF と 0xC0〜0xFF の偶数 (`eip`、`eie`)。それ以外の値の `mireg`、`sireg` は不正命令 (VS からは仮想命令)。S から 0x70〜0xFF は `mstateen0`.IMSIC、0x30〜0x3F は `mstateen0`.AIA が要り、`mvien`.SEIP = 1 のときは 0x70〜0xFF と `stopei` が不正命令になる。合法性は今の `sireg` と同じくデコードで決める (`miselect` を `DecCsr` に足す)。
+- GEILEN = 0 の間は `vsireg` の 0x30〜0xFF と `vstopei` は実装値が無い扱い (spike と同じく不正命令、VS からは仮想命令)。
+- `sip`、`sie` は `mideleg` = 0 かつ `mvien` = 1 のビットで `mvip` と独立の `sie` ビットを見る。その S の割込みは `mideleg` で委譲されたものと同じく S へ取る。`mvien`.SEIP = 1 のとき `mip`.SEIP はソフトウェアの書いたビットを含まない。
+- `mtopi`、`stopi` は既定の優先度順で選び、IPRIO は 1 (iprio が全て read-only zero のときの簡略形)。`vstopi` は `hvictl` を含めて仕様どおりに計算する。
+- `mip`.MEIP と SEIP は、AIA 構成では M と S の割込みファイルの割込み信号になる (PLIC の入力の代わり)。
+
+`*topei` の claim と `eip` の書き込みは、CSR 命令の読みと書きを 1 つの操作として扱う必要がある。今の CSR 命令は最古になった時点で読み、retire で書くので、その間に MSI が届くと、
+
+- `csrrw rd, stopei, x0` が読んだ番号と別の番号 (後から届いた小さい番号) を claim してしまう。
+- `csrs sireg` で `eip` を書くと、間に届いた MSI の pending ビットを読んだ時点の値で上書きして失う。
+
+そこで retire 時の CSR 書き込みに、実行時に読んだ値を付ける (`SysPending` に `csr_rdata` を足す。最古の SYS op 1 つ分なので 64 ビット 1 本)。`*topei` の書き込みは読んだ値の番号を claim する。`eip` の書き込みは読んだ値から変えたビットだけを今の値に当てる (立てたビットを立て、落としたビットを落とす)。間に届いた MSI は命令の後に届いたのと同じ結果になる。
+
+検証:
+
+- `imsic_file` の単体テスト (番号の範囲、threshold、claim と MSI の同時、topei)。
+- directed (M と S のファイル、cosim 付き): 自分と他の hart のファイルへの MSI で割込みを受けて `*topei` で claim する、eidelivery と eithreshold、`mvien`/`mvip` による S への仮想割込み、`*iselect` の範囲外と奇数番、stateen。spike の cosim には、DUT のファイルが受けた MSI を spike の同じファイルにも pend させる口を足す。
+- AIA_EN = 0 の既存のゲートはサイクル数が変わらないこと。
+
 ### 4.9 ファームウェアと DTB
 
 - `test/linux/fw/linux_boot_fw.S` に AIA の初期化を足す: mstateen0 の AIA、IMSIC、CSRIND を立てる、APLIC M ドメインで全ソースを S ドメインへ委譲し `smsiaddrcfg` を設定して lock する。IPI は今の SBI (CLINT の msip) のまま動く。Linux 7.1 は IMSIC があると IPI に IMSIC を使う。
