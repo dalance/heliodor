@@ -373,6 +373,7 @@ cosim: AIA の map では spike の GEILEN を 1 にする。spike は processor
 3. IOMMU の機能: レジスタ、DDT と PDT、2 段の表引き、IOTLB、キュー、MSI 変換、HPM。ベアメタルのテストのファームウェアが表を組む (Bare、1 段、2 段、fault、無効化の各場合)。
 4. Linux: ドライバ、IOMMU 付きの 7.1 AIA イメージ、dmatest。N=1、N=2 (W2、W4)。
 5. 性能: DMA エンジンの負荷で Bare と変換ありを比べ、遅延の内訳を見てから、page walk cache、ミス中のヒット、複数のウォーカーなどを足すかを決める (§6 の方針)。
+   【決定】(2026-12-06、ユーザ) 見るのは HPM (IOTLB ミス、段ごとの walk) と DMA エンジンの変換待ちのサイクル。表引きが支配的なら page walk cache、G 段の TLB、大きいページの IOTLB entry を先に入れる。ミス中の待ちが支配的ならミス中のヒットと複数のウォーカー。順アクセスでミスが残るなら変換の先読み。ATS とデバイス側の ATC は SoC 内の DMA には見合わないので入れない。IOTLB は burst ごとに 1 回引く (AXI の burst は 4 KiB をまたがない) のを最初の実装から行う。
 6. 既定を on にし、基準を取り直す。
 
 各手順で、既定の構成 (I/O 経路なし) の default、lockstep、N=2 の値が変わらないことを確かめる。mem_ctrl を変える手順 1 と既定を切り替える手順 6 では N=4 boot も回す。I/O 経路を on にした構成では、DMA の負荷をかけたまま N=4 の litmus と boot が通ることを確かめる。
