@@ -69,11 +69,17 @@ them to run for which change.
 | `test_soc_smp_linux_boot_2hart` | pass, 13,793,079 cycles | about 30 min | Errors that appear only with more than one hart |
 | `test_soc_smp_linux_boot_4hart` | pass, 18,883,732 cycles | about 3 h | Livelocks and races that no smaller test shows |
 | `test_soc_hvlinux` | pass, 14,186,311 cycles | about 10 min | Errors in the two-stage (hypervisor) MMU under load |
+| `test_soc_71a_smp_linux_boot_2hart` | pass, 26,537,727 cycles | about 1 h | Errors in the AIA interrupt path (the APLIC, the IMSIC files and their CSRs, inter-processor MSIs) under Linux 7.1 on two harts |
+| `test_soc_hvlinux_aia` | pass, 14,821,653 cycles | about 10 min | Errors in a guest interrupt file, with the guest Linux taking its interrupts from it |
 
-`test_soc_hvlinux` needs `test/hv/hv_dram.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
+The boots above other than the AIA ones build the SoC with the PLIC, because their
+images describe a PLIC and the golden trace comes from a core without AIA.
+`test_soc_hvlinux` needs `test/hv/hv_dram.hex`, and `test_soc_hvlinux_aia`
+needs `test/hv/hv_dram_aia.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
 The 4-wide counterparts are `test_w4_litmus_4hart`, `test_w4_linux_boot`,
-`test_w4_smp_linux_boot_2hart`, `test_w4_smp_linux_boot_4hart` and
-`test_w4_hvlinux`.
+`test_w4_smp_linux_boot_2hart`, `test_w4_smp_linux_boot_4hart`,
+`test_w4_hvlinux`, `test_w4_71a_smp_linux_boot_2hart` and
+`test_w4_hvlinux_aia`.
 
 Boot and litmus cycle counts drift with every performance change. A result is
 equal to a previous one only to within the 10,000-cycle step of the test's counter;
@@ -175,7 +181,8 @@ python3 test/glt/run_glt.py run --core w2 --harts 2             # the default se
 
 The boots are the largest tests: unmodified Linux 5.15, 6.6 and 7.1 on one, two and
 four harts, a 7.1 kernel built with vector support whose `/init` runs a vector
-self-test, and a guest Linux under the bundled hypervisor. They are described in
+self-test, a 7.1 kernel on the AIA interrupt controllers, and a guest Linux under
+the bundled hypervisor, with and without a guest interrupt file. They are described in
 [Running Linux](running-linux.md). A boot runs thousands of instructions through
 every part of the system, so it finds the bugs that the directed tests do not.
 

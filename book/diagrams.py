@@ -87,6 +87,7 @@ L = {
         mb="memory_bus", mbs="device accesses", irq="timer · software · external interrupts",
         io="I/O", apb1="APB slave", apb2="(debugger)", dmi="DMI", sba="system bus access",
         dmem="debug memory", ext_irq="i_ext_irq_src", tx="UART tx",
+        imsic="IMSIC files", mmio1="AXI4 master", mmio2="external MMIO devices",
     ),
     "ja": dict(
         fetch="フェッチ · バッファ", l1i="L1I 32 KiB · ITLB", iqs="iq (wakeup · select) · busy_table · wb_resv", prf="prf (int · fp、読み出し / バイパス)", portnote="exec_port × ISSUE_W (図は cfg_w4)",
@@ -106,6 +107,7 @@ L = {
         mb="memory_bus", mbs="デバイスアクセス", irq="タイマ · ソフトウェア · 外部割り込み",
         io="I/O", apb1="APB スレーブ", apb2="(デバッガ)", dmi="DMI", sba="システムバスアクセス",
         dmem="デバッグメモリ", ext_irq="i_ext_irq_src", tx="UART tx",
+        imsic="IMSIC 割り込みファイル", mmio1="AXI4 マスタ", mmio2="外部 MMIO デバイス",
     ),
 }
 
@@ -195,7 +197,8 @@ def soc(t):
         b += f'<rect x="{150+d}" y="{80+d}" width="200" height="100" rx="6" fill="#f2ebfa" stroke="#8a5cc1" stroke-width="1.2"/>'
     b += f'<rect class="box" x="150" y="80" width="200" height="100" rx="6" stroke="#8a5cc1"/>'
     b += '<text class="t" x="250" y="102" text-anchor="middle">' + t["core"] + "</text>"
-    b += chip(160, 120, 56, "exe", "L1I 32K") + chip(222, 120, 56, "exe", "L1D 16K") + chip(284, 120, 56, "exe", "TLB")
+    b += chip(160, 120, 56, "exe", "L1I 32K") + chip(222, 120, 56, "exe", "L1D 32K") + chip(284, 120, 56, "exe", "TLB")
+    b += chip(160, 148, 180, "exe", t["imsic"])
     b += lab(270, 214, t["soc_harts"], "middle")
     # l2 / mem_ctrl
     b += box(430, 80, 200, 60, "mem", "l2cache", t["l2s"])
@@ -209,7 +212,7 @@ def soc(t):
     b += box(430, 290, 140, 50, "front", "memory_bus", t["mbs"])
     b += ar([(250, 196), (250, 315), (430, 315)])
     b += lab(258, 300, t["io"])
-    devs = [("CLINT", 262), ("PLIC", 306), ("UART", 350), (t["dmem"], 394)]
+    devs = [("CLINT", 262), ("APLIC / PLIC", 306), ("UART", 350), (t["dmem"], 394), ("mmio_axi", 438)]
     for n, y in devs:
         b += box(700, y, 130, 34, "front", n)
         b += ar([(570, 315), (665, 315), (665, y + 17), (700, y + 17)])
@@ -217,6 +220,9 @@ def soc(t):
     b += f'<text class="s" x="890" y="323">{t["ext_irq"]}</text>'
     b += ar([(830, 367), (960, 367)])
     b += f'<text class="s" x="890" y="360">{t["tx"]}</text>'
+    b += ar([(830, 455), (960, 455)], both=True)
+    b += f'<text class="t" x="890" y="445">{t["mmio1"]}</text>'
+    b += f'<text class="s" x="890" y="475">{t["mmio2"]}</text>'
     b += f'<path class="dash" d="M765,262 L765,56 L250,56 L250,80" marker-end="url(#a)"/>'
     b += lab(508, 50, t["irq"], "middle")
     # debug

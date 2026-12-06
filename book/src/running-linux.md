@@ -36,6 +36,7 @@ boots without a Linux toolchain. They are:
 | 7.1 | 1 | `linux_boot_fw_71.hex` | `linux_dram_71.hex` |
 | 7.1 | 2, 4 | `linux_boot_fw_71.hex` | `linux_dram_71_2hart.hex`, `linux_dram_71_4hart.hex` |
 | 7.1 with vector | 1 | `linux_boot_fw_71v.hex` | `linux_dram_71v.hex` |
+| 7.1 on AIA | 1, 2 | `linux_boot_fw_71a.hex` | `linux_dram_71a.hex`, `linux_dram_71a_2hart.hex` |
 
 The 4-hart 5.15 firmware waits for `mtime` instead of counting loop iterations
 when it starts the secondary harts, so that the start-up does not depend on the
@@ -45,6 +46,11 @@ The 6.6 and 7.1 device trees describe the extensions of the core, and those
 kernels discover them from the device tree. The `71v` image is a 7.1 kernel
 built with vector support; its `/init` runs a vector self-test and powers off
 only if the result is correct.
+
+The `71a` image runs on the default interrupt architecture of the SoC, the APLIC
+and the IMSICs (see [Time and interrupts](soc-integration.md#time-and-interrupts));
+its firmware is built with `-DAIA`. Every other image describes a PLIC, so its
+tests build the SoC with `IRQ_ARCH` set to `PLIC`.
 
 ## Build an image
 
@@ -57,10 +63,10 @@ toolchain/fetch.sh linux
 source toolchain/env.sh
 git clone --depth 1 --branch v5.15 \
     https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git test/linux/src/v5.15
-test/linux/build.sh 515        # variants: 515 | 66 | 71 | 71v
+test/linux/build.sh 515        # variants: 515 | 66 | 71 | 71v | 71a
 ```
 
-The variants use kernel tags `v5.15`, `v6.6`, `v7.1` (for `71` and `71v`). To use
+The variants use kernel tags `v5.15`, `v6.6`, `v7.1` (for `71`, `71v` and `71a`). To use
 a checkout elsewhere, set `KERNEL_SRC=/path/to/linux`. The script builds the
 initramfs, the kernel `Image`, the device tree, the firmware and the combined
 DRAM image, and writes `test/hex/linux_boot_fw_<variant>.hex` and
@@ -99,13 +105,16 @@ veryl test --ignored --test test_w2_smp_linux_boot_66_2hart   # 6.6, 2 harts
 veryl test --ignored --test test_w2_linux_boot_71             # 7.1, 1 hart
 veryl test --ignored --test test_w2_smp_linux_boot_71_2hart   # 7.1, 2 harts
 veryl test --ignored --test test_w2_linux_boot_71v            # 7.1 with vector
+veryl test --ignored --test test_soc_71a_linux_boot           # 7.1 on AIA, 1 hart
+veryl test --ignored --test test_soc_71a_smp_linux_boot_2hart # 7.1 on AIA, 2 harts
 ```
 
 Replace `w2` by `w4` for the 4-wide core, for example
 `test_w4_smp_linux_boot_4hart`. The 4-hart boots of 6.6 and 7.1 are
 `test_soc_66_smp_linux_boot_4hart` and `test_soc_71_smp_linux_boot_4hart` (the
 `test_soc_*` tests run the default core, which is the 2-wide one). Cycle counts
-of all of these are in [Performance](performance.md).
+of all of these are in [Performance](performance.md). The 4-wide AIA boots are
+`test_w4_71a_linux_boot` and `test_w4_71a_smp_linux_boot_2hart`.
 
 A boot takes from several minutes (one hart) to over an hour (four harts), and
 the cycle counts are in the tens of millions. Progress lines show the cycle
@@ -183,6 +192,13 @@ veryl test --ignored --test test_w2_hvlinux
 
 The test passes when the guest reaches its `/init` and the SBI shutdown arrives at
 the hypervisor (`x3 == 0xAA`).
+
+`make -C test/hv aia GUEST=...` builds the same with the AIA platform
+(`hvfw_aia.hex` and `hv_dram_aia.hex`): the hypervisor sets `hstatus.VGEIN` to 1
+and maps guest interrupt file 1 of hart 0 into the guest at guest physical
+`0x2800_0000`, and the guest device tree `guest_aia.dts` describes it as the
+guest's IMSIC. The test is `test_soc_hvlinux_aia` (`test_w4_hvlinux_aia` for the
+4-wide core).
 
 `make -C test/hv` with no arguments embeds a small bare-metal guest instead of
 Linux, which is useful to check the hypervisor itself. Guest physical address

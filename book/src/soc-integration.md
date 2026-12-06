@@ -2,9 +2,10 @@
 
 `heliodor_soc_smp` (in `src/core/heliodor_soc_smp.veryl`) is the system you
 integrate: 1, 2, 4 or 8 cores, the L2 cache and coherence directory, the memory
-controller, the CLINT, the PLIC, a UART, and a Debug Module. Its outside
-interface is one AXI4 master port for memory, interrupt inputs, an APB slave port
-for the debugger, and observation outputs.
+controller, the CLINT, the external interrupt controller (an APLIC and an IMSIC
+per hart, or a PLIC), a UART, and a Debug Module. Its outside interface is one
+AXI4 master port for memory, a second AXI4 master port for external devices,
+interrupt inputs, an APB slave port for the debugger, and observation outputs.
 
 ![Block diagram of heliodor_soc_smp](img/soc.svg)
 
@@ -18,11 +19,18 @@ for the debugger, and observation outputs.
 | `PMA_N`, `PMA_REGIONS` | one empty region | Physical memory attribute table (see [Memory map and PMA](#memory-map-and-pma)) |
 | `MTIME_SRC`, `MTIME_DIV` | `soc_pkg::MTIME_CYCLE`, 10 | Source and divider of `mtime` (see [Time and interrupts](#time-and-interrupts)) |
 | `AXI_WB_N` | `2 * N_HARTS` | Write-buffer entries of the AXI4 master |
+| `L2_IDX_W` | 11 | log2 of the number of L2 sets, each four 64-byte ways: 11 is 512 KiB |
 | `DM_BASE` | `'h4000` | Base address of debug memory, a `pma_pkg::Pa` (see [Debug](#debug)) |
+| `IRQ_ARCH` | `soc_pkg::IrqArch::AIA` | External interrupt architecture: `AIA` (an APLIC and an IMSIC per hart) or `PLIC` (see [Time and interrupts](#time-and-interrupts)) |
+| `IMSIC_IDS` | 255 | Interrupt identities of each IMSIC interrupt file: 63, 127, 191 and so on up to 2047 (a multiple of 64, minus 1). Used with `AIA` only. |
+| `GEILEN` | 1 | Guest interrupt files per hart, 0 to 63. Used with `AIA` only; with `PLIC` the core has none. |
 | `UART_WRCNT` | 0 | Test aid: a read of `UART + 0x100` returns the number of UART writes |
+| `BP_ORACLE`, `BP_ORACLE_FILE` | 0, `""` | Measurement aid: a branch-prediction oracle in every core, for measuring the prediction ceiling of a single hart. Needs `HELIODOR_OBS`. Leave it at 0. |
 
 `AXI_ID_W`, the width of the AXI ID, is a constant of the module:
-`$clog2(N_HARTS * 2 + 1)`. It cannot be overridden.
+`$clog2(N_HARTS * (D_SPH + 1) + 1)`, where `D_SPH` is the number of D-cache miss
+entries of a core (`MSHR_N` of the core configuration: 6 for `W2`, 4 for `W4`).
+It cannot be overridden.
 
 The power-on default of `PMA_REGIONS` is a single all-zero region. You must pass a
 real table.
@@ -64,11 +72,14 @@ The SoC only ever issues these transactions:
 
 - Accept the requests above. WRAP and FIXED bursts, exclusive access and
   narrow transfers are not used.
-- `ARID` is the number of the `mem_ctrl` slot that issued the read. Slots are
-  numbered: data slot of hart `h` is `h`, instruction slot of hart `h` is
-  `N_HARTS + h`, and the debug System Bus Access slot is `2 * N_HARTS`. A slot
-  has at most one read outstanding. Reads with different IDs may complete in any
-  order; reads with the same ID must return in order.
+- `ARID` is the number of the `mem_ctrl` slot that issued the read. Each hart
+  has `D_SPH` data slots, one per D-cache miss entry, and one instruction slot.
+  Data slot `k` of hart `h` is `k * N_HARTS + h`, the instruction slot of hart
+  `h` is `N_HARTS * D_SPH + h`, and the debug System Bus Access slot is
+  `N_HARTS * (D_SPH + 1)`. Uncached reads use data slot 0; the other data slots
+  issue line reads only. A slot has at most one read outstanding. Reads with
+  different IDs may complete in any order; reads with the same ID must return in
+  order.
 - `AWID` is always 0, so writes must complete and be observed in order.
 - A read of a line must observe every earlier write the SoC has issued to that
   line. The SoC enforces this itself: it holds back a read of a line while a
@@ -80,18 +91,66 @@ The SoC only ever issues these transactions:
   burst-at-a-time slave over a dual-port RAM, usable as an FPGA block RAM front
   end or for bring-up.
 
-An error response (`RRESP` or `BRESP` not OKAY) does not raise an access fault in
-the core. It sets a sticky bit of `o_axi_err`: bit 0 for `RRESP`, bit 1 for
-`BRESP`, bit 2 for a protocol fault of the slave (an unexpected `R` beat, a
-misplaced `RLAST`, or `BID` other than 0). `o_axi_err` is 0 in a healthy system.
+#### Error responses
+
+An error response (`RRESP` or `BRESP` not OKAY) sets a sticky bit of
+`o_axi_err`: bit 0 for `RRESP`, bit 1 for `BRESP`, bit 2 for a protocol fault of
+the slave (an unexpected `R` beat, a misplaced `RLAST`, or `BID` other than 0).
+`o_axi_err` is 0 in a healthy system.
+
+A read error also reaches the instruction that waits for the data, as a precise
+exception. A line whose read ends with an error is not installed in any cache.
+
+| The read | Result |
+|---|---|
+| Uncached read for a load (a ROM word, a non-cacheable DRAM access) | Load access fault |
+| Line fill for a load, an LR or a vector load | Load access fault |
+| Line fill for an AMO, including `amocas` | Store/AMO access fault |
+| Line fill for a page-table walk | The access fault of the access that caused the walk |
+| Instruction fetch, a line fill or an uncached ROM read | Instruction access fault |
+| Line fill for a committed store (a read for ownership of a partially written line) | No exception: the store is dropped |
+| Prefetch | No exception |
+
+A store completes when the memory side accepts it, so a write error (`BRESP`) has
+no instruction to report to and only sets the sticky bit.
 
 Both DRAM and boot ROM are reached through this port; see the memory map.
+
+### External MMIO port
+
+A second AXI4 master, separate from the memory port, serves the PMA regions of
+target `EXT`: devices outside the SoC, such as a PCIe window or the integrator's
+own peripherals. Its signals are `o_mmio_ar*`/`i_mmio_ar*`, `i_mmio_r*`/`o_mmio_rready`,
+`o_mmio_aw*`/`i_mmio_aw*`, `o_mmio_w*`/`i_mmio_wready` and
+`i_mmio_b*`/`o_mmio_bready`: valid and ready, the address, `AxSIZE`, `AxPROT`,
+the data, the strobes and the response. The port has no ID, length, burst or
+last signal.
+
+| Item | Value |
+|---|---|
+| Data width | 64 bits, the bytes in their lanes |
+| Address width | `pma_pkg::PALEN` bits |
+| Transfer | One beat, naturally aligned. `AxSIZE` and the low address bits come from the size of the access (1 to 8 bytes). |
+| `AxPROT` | 0 |
+| `RREADY`, `BREADY` | always 1 |
+| Outstanding | One transaction over the whole port: a read or a write waits for the `R` or `B` of the previous one |
+
+An access to an `EXT` region is non-cacheable and strongly ordered, like an `IO`
+region. Because the port carries one transaction at a time, a read never passes
+an earlier write. A read error (`RRESP` not OKAY) raises a load access fault on
+the load and sets bit 0 of `o_mmio_err`. A store completes for the hart when the
+port accepts it, so a write error (`BRESP` not OKAY) only sets bit 1 of
+`o_mmio_err`. Both bits are sticky.
+
+If the PMA table has no `EXT` region, leave the port unconnected: its inputs
+default to 0. `tb/mmio_slave_model.veryl` is a simple slave used by the tests of
+the port.
 
 ### Interrupts and time
 
 | Port | Direction | Meaning |
 |---|---|---|
-| `i_ext_irq_src` | in, 32 bits | External interrupt sources, ORed into the PLIC sources. Bit 10 is used by the UART, so use the other bits (1 to 31 are valid PLIC sources; bit 0 is reserved). |
+| `i_ext_irq_src` | in, 32 bits | External interrupt sources: bit `i` is source `i` of the APLIC (or the PLIC). Bit 10 is ORed with the UART's interrupt, so use the other bits (1 to 31 are valid sources; bit 0 is not a source). |
 | `i_mtime_tick` | in | One `mtime` tick per cycle it is high, when `MTIME_SRC` is `MTIME_EXTERNAL` |
 
 ### UART
@@ -120,9 +179,8 @@ the functional design is the same; see
 | `o_core_chk` | Per hart: sticky invariant-checker flags (`soc_pkg::CHK_W` bits); all zero in a correct run |
 | `o_core_perf` | Per hart: event wires (`soc_pkg::PERF_W` bits) |
 | `o_mc_perf` | `soc_pkg::McPerf`: event wires of the AXI master |
-| `o_io_obs` | Two `soc_pkg::IoObs`: the device-side CLINT, PLIC or UART access of this cycle, `[0]` a read and `[1]` a write |
+| `o_io_obs` | Two `soc_pkg::IoObs`: the device-side CLINT, APLIC, PLIC or UART access of this cycle, `[0]` a read and `[1]` a write |
 | `o_dm_obs` | `soc_pkg::DmObs`: Debug Module events |
-| `o_axi_err` | Sticky AXI error flags |
 
 Leave the observation outputs unconnected in a product design, and do not define
 `HELIODOR_OBS` or `HELIODOR_CHK`. Testbenches use the outputs to compare retire
@@ -153,7 +211,7 @@ a different width, with PMA table values and a platform that agree with it.
 
 | Field | Meaning |
 |---|---|
-| `target` | `DRAM`, `ROM`, `IO` or `DEBUG` |
+| `target` | `DRAM`, `ROM`, `IO`, `DEBUG` or `EXT` |
 | `backed` | The region exists |
 | `cacheable`, `coherent` | Cacheable in the L1 caches; kept coherent by the directory |
 | `executable` | Instruction fetch allowed |
@@ -174,10 +232,13 @@ rule, 0 for a legal table; the SoC does not check it, so call it in a test):
 - `executable` requires `idempotent`.
 - `pte_ok` requires `cacheable` and `coherent`.
 - `amo` other than `NONE` requires `cacheable`.
+- An `EXT` region is neither `executable` nor `cacheable`.
 
-`DRAM` and `ROM` regions are served through the AXI4 port. `IO` and `DEBUG`
-regions are served inside the SoC. The three devices are decoded by fixed address
-windows that your table must agree with.
+`DRAM` and `ROM` regions are served through the AXI4 port, and `EXT` regions
+through the external MMIO port. `IO` and `DEBUG` regions are served inside the
+SoC. The devices are decoded by fixed address windows inside the `IO` regions,
+so an `EXT` region never reaches an internal device. Give an `EXT` region
+`misaligned_ok` 0, because the port transfers only naturally aligned accesses.
 
 | Region | Base | Size in the reference table | Target |
 |---|---|---|---|
@@ -185,31 +246,78 @@ windows that your table must agree with.
 | Debug code | `DM_BASE` (`0x4000`) | 4 KiB | `DEBUG`, executable |
 | Debug data | `DM_BASE + 0x1000` | 4 KiB | `DEBUG`, io-ordered |
 | CLINT | `0x0200_0000` | 64 KiB | `IO` |
-| PLIC | `0x0C00_0000` | 4 MiB | `IO` |
+| APLIC machine domain (`AIA`) or PLIC (`PLIC`) | `0x0C00_0000` | 4 MiB | `IO` |
+| APLIC supervisor domain (`AIA`) | `0x0D00_0000` | 16 KiB | `IO` |
 | UART | `0x1000_0000` | 4 KiB | `IO` |
+| IMSIC machine window (`AIA`) | `0x2400_0000` | 1 MiB | `IO` |
+| IMSIC supervisor and guest window (`AIA`) | `0x2800_0000` | 1 MiB | `IO` |
+| External MMIO | `0x4000_0000` in `MAP_EXT` | 1 GiB | `EXT`, uncached, io-ordered |
 | DRAM | `0x8000_0000` | 32 MiB in the Linux boot harness | `DRAM`, cacheable, coherent, executable, full atomics |
 
-The reference tables are `MAP_BOOT` (with the boot ROM, for Linux) and
-`MAP_ARCH` (no ROM, 4 MiB of DRAM, for the architecture tests) in
-`tb/tb_platform_pkg.veryl`. Copy one and change the sizes to match your memory.
-The device windows (CLINT at `0x0200_0000`, PLIC at `0x0C00_0000`, UART at
-`0x1000_0000`) are fixed in the SoC; only their PMA attributes come from the
-table. A debug region must exist at `DM_BASE` (code) and `DM_BASE + 0x1000`
-(data) with target `DEBUG`, or the Debug Module cannot run.
+The reference tables are in `tb/tb_platform_pkg.veryl`:
+
+| Table | Content |
+|---|---|
+| `MAP_BOOT_AIA` | Boot ROM, 32 MiB of DRAM and the AIA devices: for Linux on the default SoC |
+| `MAP_BOOT` | The same with the PLIC devices only: for Linux with `IRQ_ARCH` set to `PLIC` |
+| `MAP_AIA` | No ROM, 4 MiB of DRAM and the AIA devices: for the bare-metal tests |
+| `MAP_ARCH` | The same with the PLIC devices only |
+| `MAP_EXT` | `MAP_ARCH` with a 1 GiB `EXT` region at `0x4000_0000` |
+
+Copy one and change the sizes to match your memory, and add `EXT` regions for
+the devices behind the external MMIO port. The device windows (CLINT at
+`0x0200_0000`, APLIC or PLIC at `0x0C00_0000`, APLIC supervisor domain at
+`0x0D00_0000`, UART at `0x1000_0000`, IMSIC at `0x2400_0000` and `0x2800_0000`)
+are fixed in the SoC; only their PMA attributes come from the table. With `AIA`,
+the table must map the APLIC supervisor domain and both IMSIC windows as `IO`,
+each window large enough for its harts and files. A debug region must exist at
+`DM_BASE` (code) and `DM_BASE + 0x1000` (data) with target `DEBUG`, or the Debug
+Module cannot run.
 
 ### Devices
 
 | Device | Registers |
 |---|---|
 | CLINT (SiFive layout) | `msip[h]` at `0x0000 + 4*h`; `mtimecmp[h]` at `0x4000 + 8*h`; `mtime` at `0xBFF8` |
-| PLIC | priority of source `s` at `0x000000 + 4*s`; pending at `0x001000`; enable of context `c` at `0x002000 + 0x80*c`; threshold of context `c` at `0x200000 + 0x1000*c`; claim/complete at `0x200004 + 0x1000*c`. Context `2*h` is hart `h` machine mode, `2*h+1` supervisor mode. 31 sources, 3-bit priorities. |
+| APLIC (`AIA`, MSI delivery mode) | Two domains of 16 KiB each, machine at `0x0C00_0000` and supervisor at `0x0D00_0000`, with the same layout: `domaincfg` at `0x0000`; `sourcecfg[i]` at `0x0004 + 4*(i-1)`; `mmsiaddrcfg`, `mmsiaddrcfgh`, `smsiaddrcfg`, `smsiaddrcfgh` at `0x1BC0` to `0x1BCC` (machine domain only, locked); `setip` at `0x1C00`, `setipnum` at `0x1CDC`; `in_clrip` at `0x1D00`, `clripnum` at `0x1DDC`; `setie` at `0x1E00`, `setienum` at `0x1EDC`; `clrie` at `0x1F00`, `clrienum` at `0x1FDC`; `setipnum_le` at `0x2000`; `genmsi` at `0x3000`; `target[i]` at `0x3004 + 4*(i-1)`. 31 sources. |
+| IMSIC (`AIA`) | One 4 KiB page per interrupt file, with `seteipnum_le` at offset 0; the rest of the page reads zero and ignores writes. In the machine window, page `h` is the machine file of hart `h`. In the supervisor window, page `(h << GW) + g` is the supervisor file (`g` = 0) or guest file `g` of hart `h`, where `GW = $clog2(GEILEN + 1)`. |
+| PLIC (`PLIC`) | priority of source `s` at `0x000000 + 4*s`; pending at `0x001000`; enable of context `c` at `0x002000 + 0x80*c`; threshold of context `c` at `0x200000 + 0x1000*c`; claim/complete at `0x200004 + 0x1000*c`. Context `2*h` is hart `h` machine mode, `2*h+1` supervisor mode. 31 sources, 3-bit priorities. |
 | UART (16550 subset) | THR/RBR at offset 0, IER at 1, IIR at 2, LSR at 5. Transmit only. |
 
 ## Time and interrupts {#time-and-interrupts}
 
 The CLINT produces `mtime`, the timer interrupt (`mtimecmp`) and the software
-interrupt (`msip`) of each hart. The PLIC produces the machine and supervisor
-external interrupt of each hart from the UART (source 10) and `i_ext_irq_src`.
+interrupt (`msip`) of each hart. `IRQ_ARCH` selects how the external interrupts
+of the UART (source 10) and `i_ext_irq_src` reach the harts.
+
+With `AIA` (the default), each core has IMSIC interrupt files: a machine file, a
+supervisor file and `GEILEN` guest files, each with identities 1 to `IMSIC_IDS`.
+The machine and supervisor files drive the machine and supervisor external
+interrupts, and the guest files drive `hgeip`. Software reaches the files through
+the Smaia and Ssaia CSRs (`miselect`/`mireg` and `mtopei`, `siselect`/`sireg`
+and `stopei`, and for the guest file that `hstatus.VGEIN` selects,
+`vsiselect`/`vsireg` and `vstopei`). A file takes an interrupt (an MSI) when
+something writes the identity to its `seteipnum_le` register: a store of any
+hart, which is how Linux sends inter-processor interrupts, or the APLIC.
+
+The APLIC turns the wired sources into MSIs. It has a machine-level root domain
+and one supervisor-level child domain, and implements MSI delivery mode only.
+Each source is `Inactive`, `Detached`, edge-triggered (rising or falling) or
+level-triggered (high or low), as its `sourcecfg` says. The MSI addresses are
+fixed: the `mmsiaddrcfg` and `smsiaddrcfg` registers read the IMSIC windows and
+are locked from reset, and `target[i]` names the hart, the guest file (supervisor domain only)
+and the identity.
+
+The AIA CSRs keep the smallest choices the specification allows: the major
+interrupt priorities (`iprio`) and `hviprio1`/`hviprio2` read zero, so the
+default priority order applies; `hvien` reads zero; and `mvien` holds the
+supervisor software and external interrupt bits only. With `GEILEN` 1 or more,
+`mideleg.SGEIP` is read-only 1.
+
+With `PLIC`, the PLIC produces the machine and supervisor external interrupt of
+each hart, and the AIA CSRs do not exist (they raise an illegal-instruction
+exception). This is the platform that the Linux 5.15 and 6.6 device trees
+describe.
 
 `MTIME_SRC` selects what advances `mtime`:
 
@@ -230,30 +338,37 @@ Linux boot firmware in `test/linux/fw/linux_boot_fw.S` is a working reference.
 | What | Why |
 |---|---|
 | PMP: at least one entry that covers the memory supervisor software uses | A supervisor or user access that matches no PMP entry faults, and `pmpcfg` resets to 0. The reference firmware writes `pmpaddr0 = -1` and `pmpcfg0 = 0x1f` (NAPOT, read, write, execute: the whole address space) on every hart, including a hart that is restarted later. Machine mode is not affected. |
-| `mstateen0` | It resets to 0. Bit 63 (`SE0`) and bit 62 (`ENVCFG`) have to be set for supervisor mode to reach `senvcfg`, and for a hypervisor to reach `henvcfg`. |
+| `mstateen0` | It resets to 0. Bit 63 (`SE0`) and bit 62 (`ENVCFG`) have to be set for supervisor mode to reach `senvcfg`, and for a hypervisor to reach `henvcfg`. With `AIA`, set bit 60 (`CSRIND`), bit 59 (`AIA`) and bit 58 (`IMSIC`) as well, so that supervisor mode reaches `siselect`/`sireg`, `stopi` and `stopei`; a hypervisor that gives a guest an interrupt file sets the same bits in `hstateen0`. |
+| APLIC delegation (`AIA`) | Every source starts in the machine domain, inactive. To hand the sources to a supervisor-mode operating system, write `sourcecfg[i] = 0x400` (`D` = 1) in the machine domain for each source `i`; the reference firmware, built with `-DAIA`, does this for sources 1 to 31 on hart 0. The MSI addresses need no setup. |
 | `menvcfg` | It resets to 0, which leaves `Sstc` (`STCE`, bit 63), `Svpbmt` (`PBMTE`, bit 62) and `Svadu` (`ADUE`, bit 61) off. `CBZE` (bit 7), `CBCFE` (bit 6) and `CBIE` (bits 5:4) enable `cbo.zero`, `cbo.clean` and `cbo.inval` below machine mode. Set only what the supervisor software uses: with `STCE` set, `mip.STIP` is driven by `stimecmp` and no longer by the firmware's SBI timer. |
 | `mcounteren` | Set the bits for the counters (`cycle`, `time`, `instret`) that supervisor software reads. |
 | Trap delegation | `medeleg` and `mideleg` select which traps go to supervisor mode. |
 
 The `time` CSR reads the CLINT `mtime`; see
-[Time and interrupts](#time-and-interrupts).
+[Time and interrupts](#time-and-interrupts). The device trees
+`test/linux/dts/heliodor_71a*.dts` describe the `AIA` platform to Linux 7.1: the
+IMSIC supervisor files (`riscv,imsics`, 255 identities, one guest index bit) and
+the APLIC supervisor domain (`riscv,aplic`).
 
 ## Instantiating the SoC
 
-A minimal instance, with a 4-hart W2 SoC and the observation outputs left open:
+A minimal instance, with a 4-hart W2 SoC, the default `AIA` interrupt
+architecture, no external MMIO devices, and the observation outputs left open:
 
 ```veryl
 inst u_soc: heliodor_soc_smp #(
     N_HARTS    : 4                                ,
     CORE       : soc_pkg::CoreSel::W2             ,
-    PMA_N      : tb_platform_pkg::MAP_BOOT_N      ,
-    PMA_REGIONS: tb_platform_pkg::MAP_BOOT        ,
+    PMA_N      : tb_platform_pkg::MAP_BOOT_AIA_N  ,
+    PMA_REGIONS: tb_platform_pkg::MAP_BOOT_AIA    ,
 ) (
     clk                               ,
     rst                               ,
     o_axi_arvalid  : axi_arvalid      ,
     i_axi_arready  : axi_arready      ,
     // ... the other AXI4 signals ...
+    o_axi_err      : axi_err          ,
+    // the external MMIO port: unconnected
     o_uart_tx_valid: uart_tx_valid    ,
     o_uart_tx_data : uart_tx_data     ,
     i_ext_irq_src  : ext_irq          ,
@@ -273,7 +388,9 @@ inst u_soc: heliodor_soc_smp #(
 ```
 
 `tb/boot_soc_harness.veryl` is a complete, working integration: the SoC with an
-AXI4 slave model holding DRAM and ROM, used by the Linux boot tests.
+AXI4 slave model holding DRAM and ROM and a slave model on the external MMIO
+port, used by the Linux boot tests. It takes `IRQ_ARCH` with `PLIC` as its
+default, because most of the prebuilt Linux images describe a PLIC.
 `tb/gdb_soc_harness.veryl` is the same with the debug port brought out. The
 generated SystemVerilog uses the project prefix: the module is
 `heliodor_soc_smp`, and its package of constants is `heliodor_soc_pkg`.

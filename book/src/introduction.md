@@ -33,9 +33,13 @@ This book is for three kinds of reader:
   register file.
 - **Coherent multi-hart SoC.** `heliodor_soc_smp` puts 1, 2, 4 or 8 cores behind
   private L1 caches and a shared L2 with a coherence directory, together with a
-  CLINT, a PLIC and a UART.
-- **AXI4 memory interface.** The SoC reaches DRAM and boot ROM through one AXI4
-  master port with 64-bit data and 40-bit addresses.
+  CLINT, a UART, and the Advanced Interrupt Architecture (an APLIC and IMSIC
+  interrupt files in every hart, including guest files for the hypervisor) or,
+  as a configuration option, a PLIC.
+- **AXI4 interfaces.** The SoC reaches DRAM and boot ROM through one AXI4 master
+  port with 64-bit data and 40-bit addresses, and external memory-mapped devices
+  through a second AXI4 master port. A bus error on a read that an instruction
+  waits for raises a precise access fault.
 - **Debug.** A RISC-V Debug Module (Debug Specification 1.0) behind an APB slave
   port, with System Bus Access and Sdtrig triggers. OpenOCD and GDB connect
   through a JTAG transport that the integrator supplies.
@@ -66,6 +70,7 @@ transfer records).
 | Counters and state enable | Zicntr, Zihpm, Smstateen and Ssstateen |
 | Privilege | Machine, supervisor and user modes; Sv39 (Svnapot, Svpbmt, Svinval, Svade, Svadu); PMP (Smpmp); Sstc; Sscofpmf; Supm, Ssnpm, Smnpm and Smmpm (pointer masking); Ssccptr, Sscounterenw, Sstvala, Sstvecd, Ssu64xl, Svbare |
 | Hypervisor | H, with Sha (Shcounterenw, Shvstvala, Shtvala, Shvstvecd, Shvsatpa, Shgatpa) |
+| Interrupts | Smaia and Ssaia, with the IMSIC interrupt files of the default SoC |
 | RVA23.1 options | Svrsw60t59b, Ssqosid, Ssdbltrp, Ssccfg (with Smcdeleg, and the Smcsrind and Sscsrind it depends on) |
 | Debug | Debug Specification 1.0 and the Sdtrig triggers (`mcontrol6` and `icount`) |
 
@@ -80,8 +85,9 @@ and vector suites, and 3,745 of the 3,749 tests of the pinned ACT4 suite in the
 2-wide configuration (3,744 in the 4-wide one). Every failing ACT4 test has a
 known cause that is not a defect of the core's architecture; see
 [Verification](verification.md). Linux 5.15 boots on one, two and four harts,
-Linux 6.6 and 7.1 boot with the RVA23 device tree, and a guest Linux boots under
-the bundled hypervisor. Eight harts are a declared configuration that has not been
+Linux 6.6 and 7.1 boot with the RVA23 device tree, Linux 7.1 also boots on the
+AIA interrupt controllers, and a guest Linux boots under the bundled hypervisor,
+with and without a guest interrupt file. Eight harts are a declared configuration that has not been
 verified on the current core.
 
 ## Limits
@@ -96,9 +102,11 @@ to software are:
   implemented.
 - `mcountinhibit` (and so `scountinhibit`) reads zero, and the CLINT `mtime` cannot
   be written.
-- The hypervisor has no guest external interrupt files (`GEILEN` is 0). `htinst`
-  and `mtinst` are zero except for a guest-page fault of an implicit access of a
-  VS-stage walk.
+- Each hart has one guest interrupt file by default (`GEILEN`, configurable up
+  to 63), and none when the SoC uses the PLIC. `htinst` and `mtinst` are zero
+  except for a guest-page fault of an implicit access of a VS-stage walk.
+- The APLIC implements MSI delivery mode only. The AIA major interrupt priorities
+  (`iprio`) read zero, so interrupts are taken in the default priority order.
 - The physical address is 40 bits wide. An address with a bit set above it is a
   hole, not truncated.
 - A supervisor or user access that matches no PMP entry faults. The PMP registers

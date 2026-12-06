@@ -13,8 +13,8 @@ order, and retire in order from the reorder buffer.
 
 ![Block diagram of the core](img/core.svg)
 
-Everything outside the core proper (L2, `mem_ctrl`, the memory bus, CLINT, PLIC,
-UART and the Debug Module) lives in the SoC, `heliodor_soc_smp`. See
+Everything outside the core proper (L2, `mem_ctrl`, the memory bus, CLINT, the
+APLIC or PLIC, UART, the external MMIO port and the Debug Module) lives in the SoC, `heliodor_soc_smp`. See
 [SoC integration](soc-integration.md).
 
 ## Front end
@@ -85,7 +85,7 @@ units follow one contract, so adding a unit does not change the scheduler.
 | `pma_pkg` | Physical memory attribute table (`PMA_REGIONS`); every physical address decode in the core and the SoC goes through it. |
 | `l2cache` | Shared 512 KiB (by default), 4-way L2 with a coherence directory (sharer mask and owner per line). Its tag and directory words go through one pipelined tag port, and its data arrays are banks that read all four ways in parallel. |
 | `mem_ctrl` | The coherent home node. It serves each hart's data and instruction read slots, recalls lines owned by other harts, performs the home side of cache-block operations, buffers writes, and drives the AXI4 master port. |
-| `memory_bus` | Arbitrates the memory-mapped device accesses (CLINT, PLIC, UART, debug memory) of all harts. |
+| `memory_bus` | Arbitrates the memory-mapped device accesses (CLINT, APLIC or PLIC, IMSIC, UART, debug memory, and the writes to the external MMIO port) of all harts. |
 
 A cache-block operation writes a dirty line back through the write buffer to DRAM,
 invalidates every copy in the L1 data caches and the L2, and completes when the
@@ -104,6 +104,7 @@ affected: use `fence.i` for code.
 | `trap_unit` | Exception and interrupt priority, delegation, `xtval` and `xepc`. Interrupts are taken at the head of the ROB. |
 | `flush_ctrl` | Generates kills and front-end redirects. |
 | `csr` | CSR file. |
+| `imsic_file` | One IMSIC interrupt file: the machine, supervisor and guest files of a hart. The SoC sets their bits with MSIs, and software reads and claims them through the AIA CSRs. |
 
 Exceptions and interrupts are precise: a trap is recognized only when its
 operation reaches the head of the ROB, and everything younger is discarded.
@@ -156,10 +157,10 @@ synthesis build defines neither. In a Verilator build, pass them with
 | `src/core/commit/` | `rob`, `commit`, `trap_unit`, `flush_ctrl` |
 | `src/core/vec/` | Vector-unit adapters |
 | `src/core/debug/` | `trig_unit` |
-| `src/core/` | `heliodor_core`, the per-configuration wrappers `heliodor_core_w2` and `heliodor_core_w4`, `heliodor_soc_smp`, `soc_pkg`, `csr`, `decoder`, the FP leaf units, `vector_unit`, `vrf` |
+| `src/core/` | `heliodor_core`, the per-configuration wrappers `heliodor_core_w2` and `heliodor_core_w4`, `heliodor_soc_smp`, `soc_pkg`, `csr`, `imsic_file`, `decoder`, the FP leaf units, `vector_unit`, `vrf` |
 | `src/cache/` | Array-level instruction cache, D-cache tag bank, `l2cache` with its tag and data banks, `mem_ctrl`, `memory_bus` |
 | `src/mmu/` | `pmp_check` (with `pmp_decode`), and the instruction and data MMU wrappers |
-| `src/peripheral/` | `clint`, `plic`, `uart`, `axi4_sram`; `dm/` holds the Debug Module |
+| `src/peripheral/` | `clint`, `aplic`, `plic`, `uart`, `mmio_axi` (the external MMIO port), `axi4_sram`; `dm/` holds the Debug Module |
 | `src/pkg/` | Shared packages and type definitions |
 | `tb/` | Veryl testbenches and harnesses |
 | `sim/verilator/` | SystemVerilog wrappers for running the harnesses on Verilator |

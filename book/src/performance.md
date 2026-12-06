@@ -129,7 +129,10 @@ at the default time base).
 | Linux 7.1 | 1 | 14,617,252 | 12,554,544 |
 | Linux 7.1 | 2 | 26,151,337 | 32,409,829 |
 | Linux 7.1 with vector | 1 | 15,904,089 | 13,530,206 |
+| Linux 7.1 on AIA | 1 | 15,007,052 | 12,938,067 |
+| Linux 7.1 on AIA | 2 | 26,537,727 | 32,605,075 |
 | Guest Linux under the hypervisor | 1 | 14,186,311 | 12,167,835 |
+| Guest Linux under the hypervisor, on AIA | 1 | 14,821,653 | 12,656,678 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
 
 The 4-wide core is faster on the single-hart boots. On the 6.6 and 7.1 two-hart
