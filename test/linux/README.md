@@ -1,7 +1,7 @@
 # `test/linux/` — Linux boot image build
 
 Regenerates the `test/hex/linux_*.hex` images the Linux boot tests load
-(`test_soc_linux_boot`, `_66`, `_71`, `_71v`, and the SMP variants). The boot
+(`test_soc_linux_boot`, `_66`, `_71`, `_71v`, `_71a`, and the SMP variants). The boot
 `.hex` are committed (they are test inputs); this directory holds the **sources**
 and a reproducible build that uses one pinned toolchain.
 
@@ -19,7 +19,7 @@ build.sh   one-toolchain build of a variant
 ```bash
 toolchain/fetch.sh linux && source toolchain/env.sh   # pinned linux-gnu gcc (binutils 2.46)
 # put the matching kernel source at test/linux/src/<ver>/ (gitignored), then:
-test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v
+test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v | 71a
 veryl test --ignored --test test_soc_71v_linux_boot    # expect x3 == 0xAA
 ```
 
@@ -60,13 +60,18 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
 
 ## Key facts
 
-- **Prebuilt firmware**: only `linux_boot_fw_71.hex` and `_71v.hex` are built
-  from the current `linux_boot_fw.S`. The other `linux_boot_fw*.hex` predate it;
+- **Prebuilt firmware**: only `linux_boot_fw_71.hex`, `_71v.hex` and `_71a.hex`
+  are built from the current `linux_boot_fw.S`. The other `linux_boot_fw*.hex` predate it;
   `fw/patch_pmp_allow_all.sh` added its allow-all PMP entry to them, and
   `fw/patch_hsm_mtime_wait.sh` derives `_4hart_mt` from `_4hart`.
 - **DRAM**: firmware @ `0x80000000`; DTB placed at `dtb_addr` (0x80AB9000 for
   v5.15, 0x80300000 for 6.6/7.1/7.1v). DRAM size must match the DTS `reg` and the
   harness array.
+- **AIA (`71a`)**: the 7.1 kernel already holds the IMSIC and APLIC drivers
+  (`ARCH_RISCV` selects them), so `linux_dram_71a*.hex` are the `71` Image with
+  the `heliodor_71a*.dts` DTBs, and `linux_boot_fw_71a.hex` is the `71` firmware
+  with `-DAIA`. The tests run them on the AIA SoC (`IRQ_ARCH` AIA,
+  `MAP_BOOT_AIA`).
 - **hart_lottery** PA changes every kernel build — `build.sh` reads it from
   `System.map` and passes `-DHART_LOTTERY_PA=` to the firmware (no manual edit).
 - **IKCONFIG**: keep `CONFIG_IKCONFIG=y` so a built `Image`'s `.config` is

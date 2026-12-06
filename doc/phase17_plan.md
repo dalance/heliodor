@@ -193,6 +193,33 @@ CSR (Smaia/Ssaia、RV64):
 - directed (M と S のファイル、cosim 付き): 自分と他の hart のファイルへの MSI で割込みを受けて `*topei` で claim する、eidelivery と eithreshold、`mvien`/`mvip` による S への仮想割込み、`*iselect` の範囲外と奇数番、stateen。spike の cosim には、DUT のファイルが受けた MSI を spike の同じファイルにも pend させる口を足す。
 - AIA_EN = 0 の既存のゲートはサイクル数が変わらないこと。
 
+### 4.8.4 手順 3 の設計: APLIC、ファームウェア、DTB (2026-12-06)
+
+参照は AIA 仕様の `AdvPLIC.adoc`。§4.6 から次の点を具体化する。
+
+- MSI の宛先番地は APLIC に固定で持つ。`mmsiaddrcfg`/`mmsiaddrcfgh`/`smsiaddrcfg`/`smsiaddrcfgh` はリセット時から L = 1 で、§4.2 の番地 (Base PPN、LHXW = hart 番号の幅、LHXS = 0) を読める read-only の値にする。仕様が勧める形 (ソフトウェアに MSI の宛先を変えさせない) で、ファームウェアの設定は要らない。S の Linux はこのレジスタを書かず、IMSIC の DTB から同じ値を計算する。
+- 番地を作らず、target の hart 番号と M/S をそのまま §4.3 の MSI の入口へ送る。番地の式は固定値で恒等になるので、計算する回路を持たない。
+- ドメインは M (root、`0x0C00_0000`) と S (`0x0D00_0000`) の 2 つで、各 16 KiB (IDC は持たない)。S は M の唯一の子 (Child Index は 0 だけ)。S は葉なので D = 1 の書き込みはレジスタ全体を 0 にする。
+- `domaincfg`.DM は read-only 1、BE は read-only 0。`genmsi` は各ドメインに 1 つ。
+- SM は Inactive、Detached、Edge1/0、Level1/0 を持ち、予約値 (2、3) の書き込みは Inactive にする。pending の set と clear は仕様の「Precise effects」の MSI モードの規則どおり。
+- 1 つのソースはどちらか 1 つのドメインでだけ有効なので、pending、enable、target の配列はソースごとに 1 組とし、M の D ビットで持ち主のドメインを決める。持ち主でないドメインからは 0 が読める。
+- 送る MSI は 1 段のレジスタに積む。選ぶ順は M の `genmsi`、S の `genmsi`、番号の小さいソース。レジスタに積んだ時点でソースの pending を落とす (仕様の「MSI を送ったら落とす」)。SoC はコアの store による IMSIC への書き込みを優先し、その間は APLIC の MSI を待たせる。
+- `APLIC_SRCS` は 31 (今の PLIC と同じソース番号、UART は 10)。EIID の幅は IMSIC の番号の幅。
+
+SoC (`IRQ_ARCH` = AIA): PLIC を置かず APLIC を置く (§4.10 の決定を手順 3 で先に入れる。PLIC 構成は変わらない)。外部割込みのソースは PLIC と同じ線を APLIC に入れる。
+
+ファームウェアと DTB:
+
+- `linux_boot_fw.S` に `-DAIA` を足す。全 hart で `mstateen0` の AIA (59)、IMSIC (58)、CSRIND (60) を立てる。hart 0 は APLIC の M ドメインで全ソースを S へ委譲する (`sourcecfg[i]` = 0x400)。SBI の IPI と HSM は今の CLINT のまま。
+- 7.1 の AIA 版の DTS (`heliodor_71a*.dts`): CPU の ISA に `smaia`、`ssaia` を足し、IMSIC の S ファイル (`riscv,imsics`、`riscv,num-ids` = 255) と APLIC の S ドメイン (`riscv,aplic`、`msi-parent`) のノードを置き、PLIC のノードを外す。UART の割込みは APLIC の 10 番 (level high)。
+- カーネルの設定に IMSIC と APLIC (MSI) のドライバを足す。PLIC 版の 7.1 の hex は変えず、AIA 版を別の variant (`71a`) として作る。Linux 7.1 は IMSIC があると IPI に IMSIC を使うので、N=2 boot で hart 間の MSI が動く。
+
+検証:
+
+- `aplic` の単体テスト: 委譲と S の sourcecfg の消え方、edge と level と detached の pending の規則、setip/clrip/setie/clrie (番号版を含む)、IE、`genmsi` の Busy、target から作る MSI、MSI を待たされたときの保持。
+- directed (`test/aia/aplic.S`、AIA 構成の SoC): 外部割込みの線 (`EXT_IRQ_SRC` の代わりにテストから動かせるソース) を S ドメインへ委譲し、IMSIC の S ファイルで受けて claim する。M ドメインのソースは M ファイルへ届く。`genmsi`。
+- 7.1 の AIA 版の N=1、N=2 boot (W2)。PLIC 構成の既存ゲートはサイクル数が変わらないこと。
+
 ### 4.9 ファームウェアと DTB
 
 - `test/linux/fw/linux_boot_fw.S` に AIA の初期化を足す: mstateen0 の AIA、IMSIC、CSRIND を立てる、APLIC M ドメインで全ソースを S ドメインへ委譲し `smsiaddrcfg` を設定して lock する。IPI は今の SBI (CLINT の msip) のまま動く。Linux 7.1 は IMSIC があると IPI に IMSIC を使う。

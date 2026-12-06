@@ -3,7 +3,9 @@
  * Memory layout:
  *   0x00000000 - 0x00003FFF : Firmware ROM (this code)
  *   0x02000000              : CLINT (mtime, mtimecmp, msip)
- *   0x0C000000              : PLIC
+ *   0x0C000000              : PLIC (with -DAIA the APLIC M domain; the S
+ *                             domain is at 0x0D000000, the IMSICs at
+ *                             0x24000000 and 0x28000000)
  *   0x10000000              : UART (ns16550a)
  *   0x80000000 - 0x803FFFFF : DRAM (4 MB, kernel + DTB)
  *
@@ -28,6 +30,12 @@
  *                     mip.STIP hardware-driven, breaking the SBI timer path).
  *                     It also sets mstateen0.SE0/ENVCFG (Smstateen resets
  *                     them to 0), so the kernel reaches senvcfg.
+ *   -DAIA           : the AIA platform (APLIC and IMSICs instead of the
+ *                     PLIC): every hart sets mstateen0.CSRIND/AIA/IMSIC so S
+ *                     reaches siselect, stopi and stopei, and hart 0
+ *                     delegates every APLIC source to the S domain. The
+ *                     APLIC's MSI addresses are fixed in hardware. Needs
+ *                     RVA23_MENVCFG.
  */
 
     .section .text.start, "ax"
@@ -38,6 +46,7 @@
 #define CLINT_MTIMECMP  0x02004000
 #define CLINT_MTIME     0x0200BFF8
 #define UART_BASE       0x10000000
+#define APLIC_M_BASE    0x0C000000
 
 #define KERNEL_ENTRY    0x80000000
 /* DTB physical address — build-time override via -DDTB_ADDR=0x...
@@ -139,7 +148,23 @@ _start:
     csrw 0x30a, t0
     li   t0, 3
     slli t0, t0, 62             /* SE0(63) | ENVCFG(62) */
+#ifdef AIA
+    li   t1, 7
+    slli t1, t1, 58             /* CSRIND(60) | AIA(59) | IMSIC(58) */
+    or   t0, t0, t1
+#endif
     csrw 0x30c, t0              /* mstateen0 */
+#endif
+
+#ifdef AIA
+    /* Delegate APLIC sources 1-31 to the S domain (sourcecfg D = 1). */
+    li   t0, APLIC_M_BASE + 4
+    li   t1, 0x400
+    li   t2, 31
+1:  sw   t1, 0(t0)
+    addi t0, t0, 4
+    addi t2, t2, -1
+    bnez t2, 1b
 #endif
 
     /* Delegate misaligned load/store(4,6), illegal(2), ecall-U(8),
@@ -868,6 +893,11 @@ _secondary_park:
     csrw  0x30a, t1
     li    t1, 3
     slli  t1, t1, 62           /* SE0 | ENVCFG */
+#ifdef AIA
+    li    t2, 7
+    slli  t2, t2, 58           /* CSRIND | AIA | IMSIC */
+    or    t1, t1, t2
+#endif
     csrw  0x30c, t1            /* mstateen0 */
 #endif
 

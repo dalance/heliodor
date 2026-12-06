@@ -1,13 +1,14 @@
 /// The heliodor SoC, for N_HARTS >= 1.
 ///
 /// N_HARTS cores share one memory_bus DRAM arbiter, one L2, one CLINT (N_HARTS
-/// contexts), one PLIC and one UART. N_HARTS=1 is the single-hart platform; the
+/// contexts), one PLIC (or, with IRQ_ARCH AIA, one APLIC) and one UART.
+/// N_HARTS=1 is the single-hart platform; the
 /// coherence wiring (precise invalidates, SMP_COHERENT) stays live there too.
 /// Each core has a D read channel, an I read channel and a write channel. The
 /// SoC decodes them with the PMA table (DRAM, ROM, debug memory) and by
 /// address (CLINT paddr[31:24]==0x02, UART paddr[31:28]==0x1, PLIC
-/// paddr[31:24]==0x0c, and with IRQ_ARCH AIA the IMSIC windows
-/// paddr[31:24]==0x24 and 0x28).
+/// paddr[31:24]==0x0c, and with IRQ_ARCH AIA the APLIC paddr[31:24]==0x0c
+/// and 0x0d and the IMSIC windows paddr[31:24]==0x24 and 0x28).
 ///
 /// MMIO needs NO separate arbiter: the dcache grant-gates o_dmem_wen/ren, so only
 /// the core that won the memory_bus DRAM arbiter this cycle asserts c_dmem_wen[h]
@@ -52,12 +53,14 @@ pub module heliodor_soc_smp #(
     // single-hart ceiling measurements.
     param BP_ORACLE     : u32    = 0 ,
     param BP_ORACLE_FILE: string = "",
-    // External interrupts: the PLIC, or AIA with an IMSIC per hart (PMA_REGIONS
-    // must map the IMSIC windows as target IO). For now the PLIC stays with
-    // AIA but drives no core.
+    // External interrupts: the PLIC, or AIA with the APLIC and an IMSIC per
+    // hart (PMA_REGIONS must map the APLIC S domain and the IMSIC windows as
+    // target IO).
     param IRQ_ARCH : soc_pkg::IrqArch = soc_pkg::IrqArch::PLIC,
     param IMSIC_IDS: u32              = 255                    ,
     const AIA      : bit              = if IRQ_ARCH == soc_pkg::IrqArch::AIA ? 1'b1 : 1'b0,
+    const IMSIC_IW : u32              = $clog2(IMSIC_IDS + 1),
+    const AP_HIW   : u32              = if N_HARTS >: 1 ? $clog2(N_HARTS) : 1,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
@@ -218,6 +221,14 @@ pub module heliodor_soc_smp #(
     const SBA_S: u32 = N_HARTS * (D_SPH + 1);
     const IS   : u32 = N_HARTS * D_SPH;
 
+    // The interrupt controller window by address bits 31:24: the PLIC, or
+    // the APLIC's M and S domains (the in_plic* and plic_* names cover both).
+    function irqc_win (
+        a: input logic<8>,
+    ) -> logic {
+        return a == 8'h0c || (AIA && a == 8'h0d);
+    }
+
     // Per-hart MMIO address decode.
     var in_io   : logic [N_HARTS]; // the D slot's address is an internal device
     var in_ext  : logic [N_HARTS]; // the D slot's address is behind the external MMIO port
@@ -245,11 +256,11 @@ pub module heliodor_soc_smp #(
         // never aliases a device.
         assign in_clint[h]   = in_io[h] && c_dmem_addr[h][31:24] == 8'h02;
         assign in_uart[h]    = in_io[h] && c_dmem_addr[h][31:28] == 4'h1;
-        assign in_plic[h]    = in_io[h] && c_dmem_addr[h][31:24] == 8'h0c; // P9.5: PLIC
+        assign in_plic[h]    = in_io[h] && irqc_win(c_dmem_addr[h][31:24]);
         // S23: the write channel carries its own address.
         assign in_clint_w[h] = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h02;
         assign in_uart_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:28] == 4'h1;
-        assign in_plic_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h0c;
+        assign in_plic_w[h]  = in_io_w[h] && irqc_win(c_dmemw_addr[h][31:24]);
         // IMSIC M and S windows (bits 31:24 0x24 and 0x28).
         assign in_imsic[h]   = AIA && in_io[h] && (c_dmem_addr[h][31:24] == 8'h24
             || c_dmem_addr[h][31:24] == 8'h28);
@@ -389,7 +400,7 @@ pub module heliodor_soc_smp #(
     let sba_addr : logic           <64> = sba_req.addr as 64;
     let sba_clint: logic                = sba_iocyc && sba_req.addr[31:24] == 8'h02;
     let sba_uart : logic                = sba_iocyc && sba_req.addr[31:28] == 4'h1;
-    let sba_plic : logic                = sba_iocyc && sba_req.addr[31:24] == 8'h0c;
+    let sba_plic : logic                = sba_iocyc && irqc_win(sba_req.addr[31:24]);
     assign bus_dramr_addr = if sba_iocyc ? sba_addr : bus_o_raddr;
     assign bus_dramw_addr = if sba_wown ? sba_addr : bus_o_waddr;
     for l in 0..8 :gen_sba_lane {
@@ -454,7 +465,7 @@ pub module heliodor_soc_smp #(
     }
     let w_in_clint: logic = bus_dramw_addr[31:24] == 8'h02;
     let w_in_uart : logic = bus_dramw_addr[31:28] == 4'h1;
-    let w_in_plic : logic = bus_dramw_addr[31:24] == 8'h0c; // P9.5: PLIC
+    let w_in_plic : logic = irqc_win(bus_dramw_addr[31:24]);
     var clint_wen_w: logic;
     var clint_ren_w: logic;
     var uart_wen_w : logic;
@@ -917,35 +928,75 @@ pub module heliodor_soc_smp #(
         o_irq     : uart_irq            ,
     );
 
-    // P9.5: shared PLIC (base 0x0C00_0000). N_HARTS*2 contexts (M+S per hart).
-    // The UART is PLIC source 10 (device tree serial@10000000 interrupts=<10>).
-    // The granted hart's decoded MMIO access drives the single register port
-    // (address mux mirrors the CLINT/UART pattern); o_irq_m/s feed each core's
-    // MEIP/SEIP. Linux services device IRQs from S-mode → o_irq_s drives SEIP.
+    // The interrupt controller on the external sources (the UART is source
+    // 10). Its register port takes the granted hart's decoded access, with
+    // the address mux of the CLINT and UART.
+    //
+    // PLIC (base 0x0C00_0000): N_HARTS*2 contexts (M+S per hart); o_irq_m/s
+    // feed each core's MEIP/SEIP.
+    //
+    // AIA: the APLIC (M domain 0x0C00_0000, S domain 0x0D00_0000) and an
+    // IMSIC per hart in the cores. A write to seteipnum_le (offset 0 of a
+    // hart's 4 KiB page) of an IMSIC window is an MSI to that hart's M or S
+    // file; the rest of the windows reads zero and drops writes. Writes are
+    // serialised like every MMIO write, so a store's MSI is alone in its
+    // cycle and the APLIC's MSI waits for it.
     var plic_rdata: logic<64>          ;
     var plic_irq_m: logic     [N_HARTS];
     var plic_irq_s: logic     [N_HARTS];
-    let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src; // bit 10 = UART
-    inst u_plic: plic #(
-        N_HARTS: N_HARTS,
-    ) (
-        clk                       ,
-        rst    : sys_rst          ,
-        i_src  : plic_src         ,
-        i_addr : if plic_wen_w ? bus_dramw_addr[23:0] : bus_dramr_addr[23:0],
-        i_wdata: bus_dram_wdata[bus_dramw_addr[5:3]], // S25: one-lane line write
-        i_wen  : plic_wen_w       ,
-        i_ren  : plic_ren_w       ,
-        o_rdata: plic_rdata       ,
-        o_irq_m: plic_irq_m       ,
-        o_irq_s: plic_irq_s       ,
-    );
+    var ap_msi_v  : logic              ;
+    var ap_msi_h  : logic<AP_HIW>      ;
+    var ap_msi_s  : logic              ;
+    var ap_msi_id : logic<IMSIC_IW>    ;
+    let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src;
+    let plic_addr : logic<25> = if plic_wen_w ? bus_dramw_addr[24:0] : bus_dramr_addr[24:0];
+    var imsic_wen : logic              ;
+    if AIA :g_aplic {
+        inst u_aplic: aplic #(
+            N_HARTS: N_HARTS             ,
+            SRCS   : 31                  ,
+            EIIDW  : IMSIC_IW            ,
+            M_BASE : soc_pkg::IMSIC_M_BASE,
+            S_BASE : soc_pkg::IMSIC_S_BASE,
+        ) (
+            clk                                             ,
+            rst       : sys_rst                             ,
+            i_src     : plic_src                            ,
+            i_addr    : plic_addr                           ,
+            i_wdata   : bus_dram_wdata[bus_dramw_addr[5:3]] ,
+            i_wen     : plic_wen_w                          ,
+            o_rdata   : plic_rdata                          ,
+            o_msi_v   : ap_msi_v                            ,
+            o_msi_hart: ap_msi_h                            ,
+            o_msi_s   : ap_msi_s                            ,
+            o_msi_id  : ap_msi_id                           ,
+            i_msi_rdy : !imsic_wen                          ,
+        );
+        for h in 0..N_HARTS :gen_noplic {
+            assign plic_irq_m[h] = 1'b0;
+            assign plic_irq_s[h] = 1'b0;
+        }
+    } else {
+        inst u_plic: plic #(
+            N_HARTS: N_HARTS,
+        ) (
+            clk                                         ,
+            rst    : sys_rst                            ,
+            i_src  : plic_src                           ,
+            i_addr : plic_addr[23:0]                    ,
+            i_wdata: bus_dram_wdata[bus_dramw_addr[5:3]], // S25: one-lane line write
+            i_wen  : plic_wen_w                         ,
+            i_ren  : plic_ren_w                         ,
+            o_rdata: plic_rdata                         ,
+            o_irq_m: plic_irq_m                         ,
+            o_irq_s: plic_irq_s                         ,
+        );
+        assign ap_msi_v  = 1'b0;
+        assign ap_msi_h  = '0;
+        assign ap_msi_s  = 1'b0;
+        assign ap_msi_id = '0;
+    }
 
-    // AIA: a write to seteipnum_le (offset 0 of a hart's 4 KiB page) of an
-    // IMSIC window is an MSI to that hart's M or S file. Writes are
-    // serialised like every MMIO write, so one MSI arrives per cycle; the rest
-    // of the windows reads zero and drops writes.
-    var imsic_wen: logic;
     always_comb {
         imsic_wen = 1'b0;
         for h in 0..N_HARTS {
@@ -956,11 +1007,12 @@ pub module heliodor_soc_smp #(
     }
     let msi_page: logic<12> = bus_dramw_addr[23:12];
     let msi_ok  : logic     = imsic_wen && bus_dramw_addr[11:0] == 12'd0 && msi_page <: N_HARTS;
-    let msi_s   : logic     = bus_dramw_addr[27];
-    let msi_id  : logic<32> = bus_dram_wdata[bus_dramw_addr[5:3]][31:0];
+    let ap_fire : logic     = ap_msi_v && !imsic_wen;
+    let msi_s   : logic     = if imsic_wen ? bus_dramw_addr[27] : ap_msi_s;
+    let msi_id  : logic<32> = if imsic_wen ? bus_dram_wdata[bus_dramw_addr[5:3]][31:0] : ap_msi_id as 32;
     var core_msi_v: logic [N_HARTS];
     for h in 0..N_HARTS :gen_msi {
-        assign core_msi_v[h] = msi_ok && msi_page == h;
+        assign core_msi_v[h] = (msi_ok && msi_page == h) || (ap_fire && ap_msi_h == h);
     }
 
     // The external MMIO port. The granted write is the granted hart's (the

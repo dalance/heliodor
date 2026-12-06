@@ -1,0 +1,322 @@
+/// APLIC (AIA) in MSI delivery mode: the machine-level root domain and its
+/// one supervisor-level child, forwarding interrupts as MSIs to the IMSICs.
+///
+/// # Memory map (per domain, 16 KiB; i_addr[24] selects M = 0, S = 1)
+///
+/// ```text
+/// 0x0000           : domaincfg (DM read-only 1, BE read-only 0)
+/// 0x0004 + 4*(i-1) : sourcecfg[i]
+/// 0x1BC0 - 0x1BCC  : mmsiaddrcfg(h), smsiaddrcfg(h) (M only, locked)
+/// 0x1C00 + 4*k     : setip[k]     0x1CDC : setipnum
+/// 0x1D00 + 4*k     : in_clrip[k]  0x1DDC : clripnum
+/// 0x1E00 + 4*k     : setie[k]     0x1EDC : setienum
+/// 0x1F00 + 4*k     : clrie[k]     0x1FDC : clrienum
+/// 0x2000           : setipnum_le
+/// 0x3000           : genmsi
+/// 0x3004 + 4*(i-1) : target[i]
+/// ```
+///
+/// # Timing
+///
+/// - `o_rdata`: combinational on the address
+/// - `o_msi_*`: registered, held until `i_msi_rdy`
+///
+/// # Behaviour details
+///
+/// - registers are 32 bits; one at a 0x..4 address sits in the high word of
+///   the 64-bit bus, as in the PLIC. Reads have no side effects
+/// - the MSI addresses are fixed: the msiaddrcfg registers read the IMSIC
+///   bases with L set and ignore writes. An MSI carries the target hart and
+///   level instead of an address. Hart index values of N_HARTS and above
+///   are kept; the SoC drops their MSIs
+/// - a source is active in at most one domain (M's D bit picks which), so one
+///   pending bit, enable bit and target per source serve both domains; the
+///   other domain reads zeros
+/// - reserved source modes (2, 3) write as Inactive. S is a leaf, so a write
+///   of D = 1 there zeroes the register. Delegating a source anew, or taking
+///   it back, zeroes S's sourcecfg
+/// - the MSI register loads M's genmsi, then S's, then the lowest pending and
+///   enabled source of a domain with IE set. Loading a source clears its
+///   pending bit; a genmsi stays Busy until its MSI leaves
+pub module aplic #(
+    param N_HARTS: u32       = 1           ,
+    /// Interrupt sources, 1 to SRCS
+    param SRCS: u32 = 31,
+    /// EIID width: that of the IMSIC identities
+    param EIIDW : u32       = 8           ,
+    param M_BASE: logic<32> = 32'h2400_0000,
+    param S_BASE: logic<32> = 32'h2800_0000,
+    /// Hart index width
+    param HIW: u32 = if N_HARTS >: 1 ? $clog2(N_HARTS) : 1,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    /// Source wires; bit 0 is unused
+    i_src: input logic<SRCS + 1>,
+
+    /// Byte offset in the domain windows: [24] the domain, [23:0] the offset
+    i_addr : input  logic<25>,
+    i_wdata: input  logic<64>,
+    i_wen  : input  logic    ,
+    o_rdata: output logic<64>,
+
+    o_msi_v   : output logic       ,
+    o_msi_hart: output logic<HIW>  ,
+    /// The MSI goes to the S file (else the M file)
+    o_msi_s  : output logic       ,
+    o_msi_id : output logic<EIIDW>,
+    i_msi_rdy: input  logic       ,
+) {
+    const NS  : u32 = SRCS + 1;
+    const NWD : u32 = (NS + 31) / 32;
+    const WW  : u32 = NWD * 32;
+    const LHXW: u32 = $clog2(N_HARTS);
+
+    var m_d  : logic<NS>         ;
+    var m_sm : logic<3>     [NS] ;
+    var s_sm : logic<3>     [NS] ;
+    var pend : logic<NS>         ;
+    var en   : logic<NS>         ;
+    var rin_q: logic<NS>         ;
+    var thart: logic<HIW>   [NS] ;
+    var teiid: logic<EIIDW> [NS] ;
+    var ie   : logic<2>          ;
+
+    var gm_busy: logic<2>          ;
+    var gm_hart: logic<HIW>   [2]  ;
+    var gm_eiid: logic<EIIDW> [2]  ;
+    var mq_v   : logic             ;
+    var mq_hart: logic<HIW>        ;
+    var mq_s   : logic             ;
+    var mq_id  : logic<EIIDW>      ;
+    /// The genmsi (per domain) that the MSI register holds
+    var mq_g: logic<2>;
+
+    // Per-source mode in its domain.
+    var act_m: logic<NS>;
+    var act_s: logic<NS>;
+    var level: logic<NS>;
+    var rin  : logic<NS>;
+    var ready: logic<NS>;
+    always_comb {
+        act_m = '0;
+        act_s = '0;
+        level = '0;
+        rin   = '0;
+        ready = '0;
+        for i in 1..NS {
+            let sm: logic<3> = if m_d[i] ? s_sm[i] : m_sm[i];
+            act_m[i] = !m_d[i] && m_sm[i] != 3'd0;
+            act_s[i] = m_d[i] && s_sm[i] != 3'd0;
+            level[i] = sm[2:1] == 2'b11;
+            // Edge0 and Level0 (5, 7) are inverted; Detached has no input.
+            rin[i]   = sm[2] && (i_src[i] ^ sm[0]);
+            ready[i] = pend[i] && en[i] && ie[m_d[i]];
+        }
+    }
+
+    // Register decode.
+    let dom   : logic     = i_addr[24];
+    let in_rng: logic     = i_addr[23:14] == 10'd0;
+    let off   : logic<14> = i_addr[13:0];
+    let word  : logic<5>  = off[6:2];
+    let src   : logic<10> = off[11:2];
+    let wval  : logic<32> = if i_addr[2] ? i_wdata[63:32] : i_wdata[31:0];
+    let wr    : logic     = i_wen && in_rng;
+    let act_d : logic<NS> = if dom ? act_s : act_m;
+
+    let is_dcfg : logic = off == 14'h0000;
+    let is_scfg : logic = off[13:12] == 2'd0 && src != 10'd0 && src <= SRCS;
+    let is_setip: logic = off[13:7] == 7'h38;
+    let is_inclr: logic = off[13:7] == 7'h3A;
+    let is_setie: logic = off[13:7] == 7'h3C;
+    let is_clrie: logic = off[13:7] == 7'h3E;
+    let is_gmsi : logic = off == 14'h3000;
+    let is_tgt  : logic = off[13:12] == 2'd3 && src != 10'd0 && src <= SRCS;
+
+    // Write masks over the sources, limited to those active in the domain.
+    var num_oh: logic<NS>;
+    var word_m: logic<NS>;
+    always_comb {
+        num_oh = '0;
+        word_m = '0;
+        for i in 1..NS {
+            num_oh[i] = wval == i;
+            word_m[i] = word == i / 32 && wval[i % 32];
+        }
+    }
+    let set_w: logic<NS> = if wr && (is_setip || off == 14'h1CDC || off == 14'h2000) ? act_d & (if is_setip ? word_m : num_oh) : '0;
+    let clr_w: logic<NS> = if wr && (is_inclr || off == 14'h1DDC) ? act_d & (if is_inclr ? word_m : num_oh) : '0;
+    let sie_w: logic<NS> = if wr && (is_setie || off == 14'h1EDC) ? act_d & (if is_setie ? word_m : num_oh) : '0;
+    let cie_w: logic<NS> = if wr && (is_clrie || off == 14'h1FDC) ? act_d & (if is_clrie ? word_m : num_oh) : '0;
+
+    // Register read.
+    let pend_v : logic<WW> = (pend & act_d) as WW;
+    let rin_v  : logic<WW> = (rin & act_d) as WW;
+    let en_v   : logic<WW> = (en & act_d) as WW;
+    let word_ok: logic           = word <: NWD;
+    let pend_w : logic<WW> = pend_v >> {word, 5'd0};
+    let rin_w  : logic<WW> = rin_v >> {word, 5'd0};
+    let en_w   : logic<WW> = en_v >> {word, 5'd0};
+    var rval32 : logic<32>       ;
+    always_comb {
+        rval32 = 32'd0;
+        if !in_rng {
+            rval32 = 32'd0;
+        } else if is_dcfg {
+            rval32 = {8'h80, 15'd0, ie[dom], 8'h04};
+        } else if is_setip && word_ok {
+            rval32 = pend_w[31:0];
+        } else if is_inclr && word_ok {
+            rval32 = rin_w[31:0];
+        } else if is_setie && word_ok {
+            rval32 = en_w[31:0];
+        } else if is_gmsi {
+            rval32 = ({gm_hart[dom], 18'd0} as 32) | {19'd0, gm_busy[dom], 12'd0} | (gm_eiid[dom] as 32);
+        } else if !dom && off == 14'h1BC0 {
+            rval32 = M_BASE >> 12;
+        } else if !dom && off == 14'h1BC4 {
+            rval32 = 32'h8000_0000 | (LHXW << 12);
+        } else if !dom && off == 14'h1BC8 {
+            rval32 = S_BASE >> 12;
+        }
+        for i in 1..NS {
+            if is_scfg && src == i {
+                rval32 = if dom ?
+                    (if m_d[i] ? {29'd0, s_sm[i]} : 32'd0)
+                : (if m_d[i] ? 32'h0000_0400 : {29'd0, m_sm[i]});
+            }
+            if is_tgt && src == i && act_d[i] {
+                rval32 = ({thart[i], 18'd0} as 32) | (teiid[i] as 32);
+            }
+        }
+        o_rdata = if i_addr[2] ? {rval32, 32'd0} : {32'd0, rval32};
+    }
+
+    // The next MSI.
+    let first   : logic<NS>    = tree_first::<NS>(ready);
+    let src_hart: logic<HIW>   = tree_onehot_mux::<NS, HIW>(first, thart);
+    let src_eiid: logic<EIIDW> = tree_onehot_mux::<NS, EIIDW>(first, teiid);
+    let src_s   : logic        = (first & m_d) != '0;
+    let can_load: logic        = !mq_v || i_msi_rdy;
+    let ld_gm   : logic<2>     = gm_busy & ~mq_g;
+    let ld_src  : logic        = can_load && ld_gm == 2'b00 && ready != '0;
+    let take    : logic<NS>    = if ld_src ? first : '0;
+
+    always_ff (clk, rst) {
+        if_reset {
+            m_d   = '0;
+            pend  = '0;
+            en    = '0;
+            rin_q = '0;
+            for i in 0..NS {
+                m_sm[i]  = 3'd0;
+                s_sm[i]  = 3'd0;
+                thart[i] = '0;
+                teiid[i] = '0;
+            }
+            ie      = 2'b00;
+            gm_busy = 2'b00;
+            for d in 0..2 {
+                gm_hart[d] = '0;
+                gm_eiid[d] = '0;
+            }
+            mq_v    = 1'b0;
+            mq_hart = '0;
+            mq_s    = 1'b0;
+            mq_id   = '0;
+            mq_g    = 2'b00;
+        } else {
+            for i in 1..NS {
+                let legal: logic<3> = if wval[2:0] == 3'd1 || wval[2] ? wval[2:0] : 3'd0;
+                var p    : logic   ;
+                var e    : logic   ;
+                p = pend[i];
+                if take[i] || clr_w[i] {
+                    p = 1'b0;
+                }
+                if (set_w[i] && (!level[i] || rin[i])) || (rin[i] && !rin_q[i]) {
+                    p = 1'b1;
+                }
+                if (level[i] && !rin[i]) || !(act_m[i] || act_s[i]) {
+                    p = 1'b0;
+                }
+                pend[i] = p;
+                e       = en[i];
+                if sie_w[i] {
+                    e = 1'b1;
+                }
+                if cie_w[i] || !(act_m[i] || act_s[i]) {
+                    e = 1'b0;
+                }
+                en[i]    = e;
+                rin_q[i] = rin[i];
+                if wr && is_scfg && src == i {
+                    if !dom {
+                        if wval[10] {
+                            if !m_d[i] {
+                                s_sm[i] = 3'd0;
+                            }
+                            m_d[i]  = 1'b1;
+                            m_sm[i] = 3'd0;
+                        } else {
+                            m_d[i]  = 1'b0;
+                            m_sm[i] = legal;
+                            s_sm[i] = 3'd0;
+                        }
+                    } else if m_d[i] {
+                        s_sm[i] = if wval[10] ? 3'd0 : legal;
+                    }
+                }
+                if wr && is_tgt && src == i && act_d[i] {
+                    thart[i] = wval[18+:HIW];
+                    teiid[i] = wval[EIIDW - 1:0];
+                }
+            }
+            if wr && is_dcfg {
+                ie[dom] = wval[8];
+            }
+            if wr && is_gmsi && !gm_busy[dom] {
+                gm_busy[dom] = 1'b1;
+                gm_hart[dom] = wval[18+:HIW];
+                gm_eiid[dom] = wval[EIIDW - 1:0];
+            }
+
+            if mq_v && i_msi_rdy {
+                mq_v = 1'b0;
+                for d in 0..2 {
+                    if mq_g[d] {
+                        gm_busy[d] = 1'b0;
+                    }
+                }
+                mq_g = 2'b00;
+            }
+            if can_load {
+                if ld_gm[0] {
+                    mq_v    = 1'b1;
+                    mq_hart = gm_hart[0];
+                    mq_s    = 1'b0;
+                    mq_id   = gm_eiid[0];
+                    mq_g    = 2'b01;
+                } else if ld_gm[1] {
+                    mq_v    = 1'b1;
+                    mq_hart = gm_hart[1];
+                    mq_s    = 1'b1;
+                    mq_id   = gm_eiid[1];
+                    mq_g    = 2'b10;
+                } else if ld_src {
+                    mq_v    = 1'b1;
+                    mq_hart = src_hart;
+                    mq_s    = src_s;
+                    mq_id   = src_eiid;
+                }
+            }
+        }
+    }
+
+    assign o_msi_v    = mq_v;
+    assign o_msi_hart = mq_hart;
+    assign o_msi_s    = mq_s;
+    assign o_msi_id   = mq_id;
+}
