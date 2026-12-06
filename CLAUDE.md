@@ -134,8 +134,8 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      `--ignored --test test_w2_linux_boot_lockstep` (10,244,837 cycles, ~7 min); run it
      after any change that can alter the retire stream.
   4. `veryl test --ignored --test test_soc_smp_linux_boot_4hart`: N=4 SMP Linux boot
-     (**18,883,732 cycles**, ~2.6 h at ~2.7k cy/s). W4 is `test_w4_smp_linux_boot_4hart` (16,862,517
-     cycles, ~3.5 h at ~1.35k cy/s). The Verilator wrappers give identical cycle counts
+     (**18,883,732 cycles**, ~75 min at ~4.2k cy/s). W4 is `test_w4_smp_linux_boot_4hart` (16,862,517
+     cycles). The Verilator wrappers give identical cycle counts
      and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_soc_hvlinux`: guest Linux under the type-1
      hypervisor (**14,186,311 cycles**, ~10 min; the guest runs 2,048 CBOs, the
