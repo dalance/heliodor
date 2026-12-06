@@ -93,6 +93,7 @@ unsafe extern "C" {
     fn hc_get_xlate(h: *mut c_void, t: u32) -> u64;
     fn hc_get_vcsr(h: *mut c_void, t: u32, which: u32) -> u64;
     fn hc_step(h: *mut c_void, t: u32, irq: i32, dut: *const HcDutMem, out: *mut HcStep, flags: u64);
+    fn hc_msi(h: *mut c_void, t: u32, s_file: u32, id: u32);
 }
 
 /// Owns one spike instance. The host serializes calls into an instance, and
@@ -418,6 +419,8 @@ struct Engine {
     vec_misaligned: bool,
     vec_wholereg_misaligned: bool,
     dram_size: u64,
+    /// The AIA map: stores to an IMSIC window are MSIs to spike's files.
+    aia: bool,
     /// Coverage: traps by source mode, level and cause; mode changes.
     cov: std::collections::BTreeMap<String, u64>,
     /// Functional coverage keys (HELIODOR_COV_DIR).
@@ -460,11 +463,13 @@ impl Engine {
         let map = p.map.clone().unwrap_or("arch".into());
         let (regions, reset_pc) = platform::memory_map(&map)?;
         self.dram_size = regions[0].size;
+        self.aia = map == "aia";
         let hr: Vec<HcRegion> = regions
             .iter()
             .map(|g| HcRegion { base: g.base, size: g.size, kind: g.device as u64 })
             .collect();
-        let isa = CString::new(a.spike_isa())?;
+        let isa_s = a.spike_isa() + if self.aia { "_smaia_ssaia" } else { "" };
+        let isa = CString::new(isa_s.clone())?;
         let priv_ = CString::new(a.spike_priv())?;
         let hc = HcCfg {
             isa: isa.as_ptr(),
@@ -483,7 +488,7 @@ impl Engine {
         };
         let h = unsafe { hc_new(&hc, hr.as_ptr(), hr.len()) };
         if h.is_null() {
-            bail!("spike construction failed (isa {})", a.spike_isa());
+            bail!("spike construction failed (isa {isa_s})");
         }
         self.spike = Spike(h);
         self.harts = (0..harts).map(|_| HartState::default()).collect();
@@ -545,7 +550,7 @@ impl Engine {
             .collect();
         ctx.log(&format!(
             "spike cosim: {harts} hart(s), isa {} priv {} medeleg skip {:#x} mideleg skip {:#x}",
-            a.spike_isa(),
+            isa_s,
             a.spike_priv(),
             self.medeleg_skip,
             self.mideleg_skip
@@ -569,7 +574,10 @@ impl Engine {
         // SGEIE has no interrupt behind it with GEILEN = 0, like mideleg.SGEI.
         let sgei = self.mideleg_skip & (1 << 12);
         match csr {
-            0xc00..=0xc1f | 0xb00..=0xb1f | 0x323..=0x33f | 0x344 | 0x144 | 0x244 | 0x644 | 0xda0 | 0x7a4 => {
+            // mtopi, stopi and vstopi are views of the pending set, which the
+            // step hides from spike while the DUT holds an interrupt off.
+            0xc00..=0xc1f | 0xb00..=0xb1f | 0x323..=0x33f | 0x344 | 0x144 | 0x244 | 0x644 | 0xda0 | 0x7a4 | 0xfb0
+            | 0xdb0 | 0xeb0 => {
                 CsrKind::DutValued
             }
             0xf11 => CsrKind::Configured(self.mvendorid),
@@ -591,6 +599,23 @@ impl Engine {
             0x60a => CsrKind::Unspecified((7 << 61) | (1 << 59) | (3 << 32) | 0x30),
             _ => CsrKind::Plain,
         }
+    }
+
+    /// A store to seteipnum_le of a hart's IMSIC page pends the identity in
+    /// spike's file at once; the DUT's file gets it when the store drains,
+    /// and the interrupt itself is taken when the DUT takes it.
+    fn msi(&mut self, pa: u64, wdata: u64) {
+        let s_file = match pa & !0xf_ffff {
+            platform::IMSIC_M_BASE => 0,
+            platform::IMSIC_S_BASE => 1,
+            _ => return,
+        };
+        let hart = (pa >> 12) & 0xff;
+        if pa & 0xfff != 0 || hart as usize >= self.harts.len() {
+            return;
+        }
+        let id = (wdata >> (8 * (pa & 7))) as u32;
+        unsafe { hc_msi(self.spike.0, hart as u32, s_file, id) };
     }
 
     /// `vs`: the handler runs with V = 1, so the interrupt went to VS. A VS
@@ -868,6 +893,9 @@ impl Engine {
         let pre = if self.fcov.on() { Some(self.cov_pre(t, insn)) } else { None };
         let mut s = HcStep::default();
         unsafe { hc_step(h, t, -1, &dm, &mut s, self.step_flags(r)) };
+        if self.aia && !dtrap && r.get(field!("mem_wmask")) != 0 {
+            self.msi(paddr, r.get(field!("mem_wdata")));
+        }
         if let Some(p) = pre {
             self.cov_record(r, &s, p);
         }
@@ -1002,7 +1030,16 @@ impl Engine {
             // ignores it, spike keeps the fields WARL.
             let wmode = r.get(field!("csr_wdata")) >> 60;
             let ignored_vsatp = csr_addr == 0x280 && self.vsatp_ignore && !r.on(field!("virt")) && wmode != 0 && wmode != 8;
-            let kind = if reserved_tvec || ignored_vsatp { CsrKind::DutLegal } else { self.csr_kind(csr_addr) };
+            // A *topei claim: the DUT's top identity is registered and still
+            // shows the claimed one in the retire cycle.
+            let claim = matches!(csr_addr, 0x35c | 0x15c | 0x25c);
+            let kind = if reserved_tvec || ignored_vsatp {
+                CsrKind::DutLegal
+            } else if claim {
+                CsrKind::DutValued
+            } else {
+                self.csr_kind(csr_addr)
+            };
             let bad = match kind {
                 CsrKind::DutValued | CsrKind::Configured(_) => false,
                 CsrKind::DutLegal => {

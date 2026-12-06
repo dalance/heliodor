@@ -29,7 +29,8 @@
 ///   F, D, Zfa, Zfhmin, Zicsr, Zifencei, Zawrs, Zicbom, Zicboz, V (with Zvbb,
 ///   Zvkb, Zvkt and Zvfhmin) and the M/S/U privileged architecture with H (delegation, interrupts, Sstc,
 ///   Zicntr/Zihpm, Sscofpmf, Smstateen/Ssstateen, Smcsrind/Sscsrind,
-///   Smcdeleg/Ssccfg, Ssqosid, Ssdbltrp, pointer masking), Sdtrig and Sdext,
+///   Smcdeleg/Ssccfg, Ssqosid, Ssdbltrp, pointer masking, and with AIA_EN
+///   Smaia/Ssaia with the M and S IMSIC interrupt files), Sdtrig and Sdext,
 ///   with Bare and Sv39 translation and the Sv39x4 G-stage (Svnapot, Svpbmt,
 ///   Svinval, Svrsw60t59b, Svade and Svadu under menvcfg.ADUE and
 ///   henvcfg.ADUE); misa says so. Non-cacheable (IO and NC) loads and stores,
@@ -61,6 +62,11 @@ pub module heliodor_core::<CFG: core_cfg> #(
     param BP_ORACLE     : u32    = 0 ,
     /// See BP_ORACLE.
     param BP_ORACLE_FILE: string = "",
+    /// Smaia/Ssaia with the M and S interrupt files (i_msi_*), which then
+    /// drive MEIP and SEIP in place of i_irq_ext_m and i_irq_ext_s
+    param AIA_EN   : bit = 1'b0,
+    /// Identities of an interrupt file, 64 * k - 1
+    param IMSIC_IDS: u32 = 255 ,
 ) (
     clk     : input clock,
     rst     : input reset,
@@ -126,6 +132,12 @@ pub module heliodor_core::<CFG: core_cfg> #(
     i_irq_ext_m  : input logic    ,
     /// See i_irq_timer_m.
     i_irq_ext_s  : input logic    ,
+    /// AIA: a seteipnum write to this hart's M (i_msi_s = 0) or S file
+    i_msi_v      : input logic     = 1'b0 ,
+    /// See i_msi_v.
+    i_msi_s      : input logic     = 1'b0 ,
+    /// See i_msi_v.
+    i_msi_id     : input logic<32> = 32'd0,
     /// Time CSR source
     i_mtime      : input logic<64>,
 
@@ -2056,10 +2068,50 @@ pub module heliodor_core::<CFG: core_cfg> #(
         irq.to_vs   = irq_to_vs;
     }
 
+    // AIA interrupt files: 0 is M (read at miselect), 1 is S (siselect).
+    var ifile_rd   : logic<64> [2];
+    var topei      : logic<11> [2];
+    var ifile_wr   : logic<2>     ;
+    var ifile_claim: logic<2>     ;
+    var ifile_irq  : logic<2>     ;
+    assign dec_csr.aia = AIA_EN;
+    if AIA_EN :g_aia {
+        for f in 0..2 :g_file {
+            const IW: u32 = $clog2(IMSIC_IDS + 1);
+            var top: logic<IW>;
+            inst u_file: imsic_file #(
+                IDS: IMSIC_IDS,
+            ) (
+                clk                                                              ,
+                rst                                                              ,
+                i_set_v   : i_msi_v && i_msi_s == (f == 1)                       ,
+                i_set_id  : i_msi_id                                             ,
+                i_rd_sel  : if f == 0 ? dec_csr.miselect : dec_csr.siselect      ,
+                o_rd_data : ifile_rd[f]                                          ,
+                i_wr_v    : ifile_wr[f]                                          ,
+                i_wr_sel  : if f == 0 ? dec_csr.miselect : dec_csr.siselect      ,
+                i_wr_data : csr_cm.wr_data                                       ,
+                i_wr_old  : csr_cm.wr_old                                        ,
+                i_claim   : ifile_claim[f]                                       ,
+                i_claim_id: csr_cm.wr_old[16+:IW]                                ,
+                o_topei   : top                                                  ,
+                o_irq     : ifile_irq[f]                                         ,
+            );
+            assign topei[f] = top as 11;
+        }
+    } else :g_no_aia {
+        assign ifile_rd  = '{64'd0, 64'd0};
+        assign topei     = '{11'd0, 11'd0};
+        assign ifile_irq = 2'b00;
+    }
+    let irq_ext_m: logic = if AIA_EN ? ifile_irq[0] : i_irq_ext_m;
+    let irq_ext_s: logic = if AIA_EN ? ifile_irq[1] : i_irq_ext_s;
+
     inst u_csr: csr #(
         INSTRET_CNT_W: RETIRE_CNT_W,
         MISA         : MISA        ,
         H_EN         : 1'b1        ,
+        AIA_EN       : AIA_EN      ,
     ) (
         clk                                 ,
         rst                                 ,
@@ -2141,8 +2193,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_tinst        : csr_trap.tinst     ,
         i_irq_timer_m  : i_irq_timer_m      ,
         i_irq_sw_m     : i_irq_sw_m         ,
-        i_irq_ext_m    : i_irq_ext_m        ,
-        i_irq_ext_s    : i_irq_ext_s        ,
+        i_irq_ext_m    : irq_ext_m          ,
+        i_irq_ext_s    : irq_ext_s          ,
         o_irq_pending  : irq_pend           ,
         o_irq_cause    : irq_cause          ,
         o_irq_to_s     : irq_to_s           ,
@@ -2179,6 +2231,16 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_hstateen     : dec_csr.hstateen   ,
         o_siselect     : dec_csr.siselect   ,
         o_vsiselect    : dec_csr.vsiselect  ,
+        o_miselect     : dec_csr.miselect   ,
+        o_mvien_sei    : dec_csr.mvien_sei  ,
+        o_hvictl_vti   : dec_csr.vti        ,
+        i_wr_old       : csr_cm.wr_old      ,
+        i_ifile_rd_m   : ifile_rd[0]        ,
+        i_ifile_rd_s   : ifile_rd[1]        ,
+        i_topei_m      : topei[0]           ,
+        i_topei_s      : topei[1]           ,
+        o_ifile_wr     : ifile_wr           ,
+        o_ifile_claim  : ifile_claim        ,
         o_sdt          : sdt                ,
         o_vsdt         : vsdt               ,
         o_mstatus_mie  : bp_mie             ,

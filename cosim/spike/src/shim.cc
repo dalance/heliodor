@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "riscv/cfg.h"
+#include "riscv/imsic.h"
 #include "riscv/mmu.h"
 #include "riscv/processor.h"
 #include "riscv/simif.h"
@@ -354,8 +355,12 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
   const reg_t mvip_save = st->mvip ? st->mvip->read() : 0;
   const reg_t ie_save = st->mie->read();
   bool hide_ie = false, hide_ip = false;
+  // An interrupt spike already sees pending (an IMSIC file, a virtual S
+  // interrupt of mvien) is taken from spike's own state.
+  const reg_t irq_bit = irq >= 0 ? reg_t(1) << irq : 0;
+  const bool irq_seen = (ip_save & irq_bit) || (st->nonvirtual_sip && (st->nonvirtual_sip->read() & irq_bit));
   if (irq >= 0) {
-    st->mip->backdoor_write_with_mask(reg_t(1) << irq, reg_t(1) << irq);
+    if (!irq_seen) st->mip->backdoor_write_with_mask(irq_bit, irq_bit);
   } else if (ip_save & ie_save) {
     uint64_t csr = out->insn >> 20;
     bool ie_op = is_csr_op(out->insn) && (csr == CSR_MIE || csr == CSR_SIE || csr == CSR_HIE || csr == CSR_VSIE);
@@ -431,7 +436,7 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
   if (s->misa_ro && st->misa->read() != misa_save) st->misa->write(misa_save);
 
   if (irq >= 0) {
-    st->mip->backdoor_write_with_mask(~reg_t(0), ipv_save);
+    if (!irq_seen) st->mip->backdoor_write_with_mask(~reg_t(0), ipv_save);
   } else if (hide_ie) {
     st->mie->write_with_mask(~reg_t(0), ie_save);
   } else if (hide_ip) {
@@ -439,6 +444,14 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
     if (st->hvip) st->hvip->write(hvip_save);
     if (st->mvip) st->mvip->write_with_mask(MIP_SEIP, mvip_save);
   }
+}
+
+// An MSI: pends identity id in hart t's M (s_file = 0) or S file.
+void hc_msi(void* h, unsigned t, unsigned s_file, uint32_t id) {
+  auto* p = S(h)->proc(t);
+  if (!p->imsic) return;
+  auto f = s_file ? p->imsic->s : p->imsic->m;
+  if (f) f->pendei(id);
 }
 
 }  // extern "C"

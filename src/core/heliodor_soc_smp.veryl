@@ -6,7 +6,8 @@
 /// Each core has a D read channel, an I read channel and a write channel. The
 /// SoC decodes them with the PMA table (DRAM, ROM, debug memory) and by
 /// address (CLINT paddr[31:24]==0x02, UART paddr[31:28]==0x1, PLIC
-/// paddr[31:24]==0x0c).
+/// paddr[31:24]==0x0c, and with IRQ_ARCH AIA the IMSIC windows
+/// paddr[31:24]==0x24 and 0x28).
 ///
 /// MMIO needs NO separate arbiter: the dcache grant-gates o_dmem_wen/ren, so only
 /// the core that won the memory_bus DRAM arbiter this cycle asserts c_dmem_wen[h]
@@ -51,6 +52,12 @@ pub module heliodor_soc_smp #(
     // single-hart ceiling measurements.
     param BP_ORACLE     : u32    = 0 ,
     param BP_ORACLE_FILE: string = "",
+    // External interrupts: the PLIC, or AIA with an IMSIC per hart (PMA_REGIONS
+    // must map the IMSIC windows as target IO). For now the PLIC stays with
+    // AIA but drives no core.
+    param IRQ_ARCH : soc_pkg::IrqArch = soc_pkg::IrqArch::PLIC,
+    param IMSIC_IDS: u32              = 255                    ,
+    const AIA      : bit              = if IRQ_ARCH == soc_pkg::IrqArch::AIA ? 1'b1 : 1'b0,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
@@ -217,10 +224,12 @@ pub module heliodor_soc_smp #(
     var in_clint: logic [N_HARTS];
     var in_uart : logic [N_HARTS];
     var in_plic : logic [N_HARTS];
+    var in_imsic: logic [N_HARTS];
     var in_dram_w : logic [N_HARTS];
     var in_clint_w: logic [N_HARTS];
     var in_uart_w : logic [N_HARTS];
     var in_plic_w : logic [N_HARTS];
+    var in_imsic_w: logic [N_HARTS];
     var in_dm_w: logic [N_HARTS];
     var in_io_w : logic [N_HARTS]; // an internal device (target IO)
     var in_ext_w: logic [N_HARTS]; // a device behind the external MMIO port
@@ -241,6 +250,11 @@ pub module heliodor_soc_smp #(
         assign in_clint_w[h] = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h02;
         assign in_uart_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:28] == 4'h1;
         assign in_plic_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h0c;
+        // IMSIC M and S windows (bits 31:24 0x24 and 0x28).
+        assign in_imsic[h]   = AIA && in_io[h] && (c_dmem_addr[h][31:24] == 8'h24
+            || c_dmem_addr[h][31:24] == 8'h28);
+        assign in_imsic_w[h] = AIA && in_io_w[h] && (c_dmemw_addr[h][31:24] == 8'h24
+            || c_dmemw_addr[h][31:24] == 8'h28);
     }
 
     // Per-hart DRAM request bundle into the memory_bus arbiter. wen/ren/wstrb are
@@ -927,6 +941,28 @@ pub module heliodor_soc_smp #(
         o_irq_s: plic_irq_s       ,
     );
 
+    // AIA: a write to seteipnum_le (offset 0 of a hart's 4 KiB page) of an
+    // IMSIC window is an MSI to that hart's M or S file. Writes are
+    // serialised like every MMIO write, so one MSI arrives per cycle; the rest
+    // of the windows reads zero and drops writes.
+    var imsic_wen: logic;
+    always_comb {
+        imsic_wen = 1'b0;
+        for h in 0..N_HARTS {
+            if c_dmem_wen[h] && in_imsic_w[h] {
+                imsic_wen = 1'b1;
+            }
+        }
+    }
+    let msi_page: logic<12> = bus_dramw_addr[23:12];
+    let msi_ok  : logic     = imsic_wen && bus_dramw_addr[11:0] == 12'd0 && msi_page <: N_HARTS;
+    let msi_s   : logic     = bus_dramw_addr[27];
+    let msi_id  : logic<32> = bus_dram_wdata[bus_dramw_addr[5:3]][31:0];
+    var core_msi_v: logic [N_HARTS];
+    for h in 0..N_HARTS :gen_msi {
+        assign core_msi_v[h] = msi_ok && msi_page == h;
+    }
+
     // The external MMIO port. The granted write is the granted hart's (the
     // enables are hart-exclusive); its strobes come from the hart because
     // the bus zeroes them outside DRAM.
@@ -1180,6 +1216,8 @@ pub module heliodor_soc_smp #(
             {56'd0, uart_rdata} << {c_dmem_addr[h][2:0], 3'd0}
         : if in_plic[h] ?
             plic_rdata
+        : if in_imsic[h] ?
+            64'd0
         : if in_dm[h] ?
             dm_rdata
         : if in_ext[h] ?
@@ -1248,6 +1286,8 @@ pub module heliodor_soc_smp #(
                 PMA_REGIONS   : PMA_REGIONS   ,
                 BP_ORACLE     : BP_ORACLE     ,
                 BP_ORACLE_FILE: BP_ORACLE_FILE,
+                AIA_EN        : AIA           ,
+                IMSIC_IDS     : IMSIC_IDS     ,
             ) (
                 clk                                            ,
                 rst                  : core_rst[h]             ,
@@ -1293,6 +1333,9 @@ pub module heliodor_soc_smp #(
                 i_irq_sw_m           : clint_s_irq[h]          ,
                 i_irq_ext_m          : plic_irq_m[h]           ,
                 i_irq_ext_s          : plic_irq_s[h]           ,
+                i_msi_v              : core_msi_v[h]           ,
+                i_msi_s              : msi_s                   ,
+                i_msi_id             : msi_id                  ,
                 i_mtime              : clint_mtime             ,
                 o_retire             : ret                     ,
                 o_irq_evt            : o_irq_evt[h]            ,
@@ -1328,6 +1371,8 @@ pub module heliodor_soc_smp #(
                 PMA_REGIONS   : PMA_REGIONS   ,
                 BP_ORACLE     : BP_ORACLE     ,
                 BP_ORACLE_FILE: BP_ORACLE_FILE,
+                AIA_EN        : AIA           ,
+                IMSIC_IDS     : IMSIC_IDS     ,
             ) (
                 clk                                            ,
                 rst                  : core_rst[h]             ,
@@ -1373,6 +1418,9 @@ pub module heliodor_soc_smp #(
                 i_irq_sw_m           : clint_s_irq[h]          ,
                 i_irq_ext_m          : plic_irq_m[h]           ,
                 i_irq_ext_s          : plic_irq_s[h]           ,
+                i_msi_v              : core_msi_v[h]           ,
+                i_msi_s              : msi_s                   ,
+                i_msi_id             : msi_id                  ,
                 i_mtime              : clint_mtime             ,
                 o_retire             : ret                     ,
                 o_irq_evt            : o_irq_evt[h]            ,

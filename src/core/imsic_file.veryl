@@ -1,0 +1,140 @@
+/// One IMSIC interrupt file (AIA): the eip and eie arrays, eidelivery,
+/// eithreshold and the registered top interrupt.
+///
+/// # Timing
+///
+/// - `o_rd_data`: combinational on i_rd_sel
+/// - `o_topei`, `o_irq`: registered, one cycle behind the arrays
+///
+/// # Behaviour details
+///
+/// - identities 1 to IDS exist; identity 0 and the bits above IDS read zero.
+///   A set (an MSI) outside 1 to IDS is dropped
+/// - i_rd_sel and i_wr_sel are *iselect values in 0x70-0xFF that decode
+///   allows: 0x70 eidelivery (0 or 1), 0x72 eithreshold, 0x80 + 2k eip k and
+///   0xC0 + 2k eie k (RV64: even k only); any other value reads zero and
+///   writes nothing
+/// - a write carries the value its CSR instruction read (i_wr_old). An eip
+///   write applies only the bits the instruction changed from that value, so
+///   a set that arrived in between survives, as if it came after the write
+/// - a claim clears the identity its CSR instruction read (a *topei write)
+/// - a set in the same cycle as a write or a claim of the same bit wins
+/// - topei is the lowest pending and enabled identity, among those below
+///   eithreshold when it is not zero; the interrupt is topei != 0 with
+///   eidelivery set
+pub module imsic_file #(
+    /// Identities, 64 * k - 1 for k in 1 to 32
+    param IDS: u32 = 255,
+    /// eithreshold and topei width
+    param IW: u32 = $clog2(IDS + 1),
+) (
+    clk: input clock,
+    rst: input reset,
+
+    /// A seteipnum write
+    i_set_v : input logic    ,
+    /// See i_set_v.
+    i_set_id: input logic<32>,
+
+    /// The *iselect value of a *ireg read
+    i_rd_sel : input  logic<12>,
+    /// See i_rd_sel.
+    o_rd_data: output logic<64>,
+
+    /// A *ireg write at retire
+    i_wr_v   : input logic    ,
+    /// See i_wr_v.
+    i_wr_sel : input logic<12>,
+    /// See i_wr_v.
+    i_wr_data: input logic<64>,
+    /// The value the writing instruction read
+    i_wr_old : input logic<64>,
+
+    /// A *topei write at retire
+    i_claim   : input logic    ,
+    /// The identity the writing instruction read
+    i_claim_id: input logic<IW>,
+
+    o_topei: output logic<IW>,
+    o_irq  : output logic    ,
+) {
+    const N : u32 = IDS + 1;
+    const NW: u32 = N / 64;
+
+    var eip  : logic<64> [NW];
+    var eie  : logic<64> [NW];
+    var deliv: logic         ;
+    var thd  : logic<IW>     ;
+    var top_q: logic<IW>     ;
+
+    let set_ok: logic = i_set_v && i_set_id != 32'd0 && i_set_id <= IDS;
+
+    var pend: logic<N>;
+    always_comb {
+        for k in 0..NW {
+            pend[k * 64+:64] = eip[k] & eie[k];
+        }
+    }
+    let one  : logic<N> = 1;
+    let below: logic<N> = if thd == '0 ? '1 : ((one << thd) - one);
+    let first: logic<N> = tree_first::<N>(pend & below);
+
+    always_comb {
+        o_rd_data = 64'd0;
+        if i_rd_sel == 12'h070 {
+            o_rd_data = {63'd0, deliv};
+        } else if i_rd_sel == 12'h072 {
+            o_rd_data = thd as 64;
+        }
+        for k in 0..NW {
+            if i_rd_sel == 12'h080 + 2 * k {
+                o_rd_data = eip[k];
+            }
+            if i_rd_sel == 12'h0C0 + 2 * k {
+                o_rd_data = eie[k];
+            }
+        }
+    }
+
+    always_ff (clk, rst) {
+        if_reset {
+            for k in 0..NW {
+                eip[k] = 64'd0;
+                eie[k] = 64'd0;
+            }
+            deliv = 1'b0;
+            thd   = '0;
+            top_q = '0;
+        } else {
+            for k in 0..NW {
+                // Bit 0 of word 0 is identity 0.
+                let keep: logic<64> = if k == 0 ? 64'hFFFF_FFFF_FFFF_FFFE : '1;
+                var p   : logic<64>;
+                p = eip[k];
+                if i_wr_v && i_wr_sel == 12'h080 + 2 * k {
+                    p = (p | (i_wr_data & ~i_wr_old)) & ~(i_wr_old & ~i_wr_data);
+                }
+                if i_claim && (i_claim_id >> 6) == k {
+                    p &= ~(64'd1 << i_claim_id[5:0]);
+                }
+                if set_ok && (i_set_id >> 6) == k {
+                    p |= 64'd1 << i_set_id[5:0];
+                }
+                eip[k] = p & keep;
+                if i_wr_v && i_wr_sel == 12'h0C0 + 2 * k {
+                    eie[k] = i_wr_data & keep;
+                }
+            }
+            if i_wr_v && i_wr_sel == 12'h070 {
+                deliv = i_wr_data[0];
+            }
+            if i_wr_v && i_wr_sel == 12'h072 {
+                thd = i_wr_data[IW - 1:0];
+            }
+            top_q = tree_onehot_enc::<N, IW>(first);
+        }
+    }
+
+    assign o_topei = top_q;
+    assign o_irq   = deliv && top_q != '0;
+}

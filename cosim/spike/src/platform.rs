@@ -201,6 +201,11 @@ pub struct Region {
 /// The harness memory maps (tb_platform_pkg MAP_ARCH and MAP_BOOT): memory
 /// regions and device windows. Device reads return the DUT's values; every
 /// other address is a hole and faults.
+/// IMSIC windows of the AIA map: a 4 KiB page per hart, seteipnum_le at
+/// offset 0.
+pub const IMSIC_M_BASE: u64 = 0x2400_0000;
+pub const IMSIC_S_BASE: u64 = 0x2800_0000;
+
 pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
     let dev = |base, size| Region { base, size, device: true };
     let mem = |base, size| Region { base, size, device: false };
@@ -216,6 +221,13 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             v.extend(devices);
             (v, 0)
         }
-        _ => bail!("unknown MAP {name:?} (arch or boot)"),
+        // The arch map and the IMSIC M and S windows (AIA).
+        "aia" => {
+            let mut v = vec![mem(DRAM_BASE, 4 << 20)];
+            v.extend(devices);
+            v.extend([dev(IMSIC_M_BASE, 0x10_0000), dev(IMSIC_S_BASE, 0x10_0000)]);
+            (v, DRAM_BASE)
+        }
+        _ => bail!("unknown MAP {name:?} (arch, boot or aia)"),
     })
 }

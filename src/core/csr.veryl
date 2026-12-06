@@ -47,7 +47,8 @@
 /// CSRIND and SRMCFG, hstateen0 CSRIND.
 /// Ssqosid: srmcfg keeps a 12-bit RCID and a 12-bit MCID (V = 1 accesses trap).
 /// Smcsrind/Sscsrind: miselect, siselect and vsiselect hold 0-0xFFF (the
-/// upper bits of a write are dropped). No miselect value is implemented.
+/// upper bits of a write are dropped). Without AIA no miselect value is
+/// implemented.
 /// Smcdeleg/Ssccfg: menvcfg.CDE; with siselect 0x40 + i, sireg is mcycle,
 /// minstret or mhpmcounter i and sireg2 is mhpmevent i with MINH read-only
 /// zero (decode allows only those). scountinhibit reads zero like
@@ -60,6 +61,21 @@
 /// set into a double trap into M (o_sdt, o_vsdt). SRET from HS clears SDT, as
 /// does an MRET or an SRET from M to U, VS or VU; vsstatus.SDT is cleared by
 /// an SRET from VS and by an xRET to VU.
+/// Smaia/Ssaia (AIA_EN): mireg with miselect and sireg with siselect in
+/// 0x70-0xFF reach the M and S interrupt files (imsic_file, outside: this
+/// file sends the writes and claims and takes the reads and topei); iprio
+/// (0x30-0x3F) reads zero. mtopei and stopei read {topei, 5'b0, topei}
+/// (bits 26:16 and 10:0) and a write claims the identity the instruction read
+/// (i_wr_old). mtopi, stopi and vstopi report the highest default-priority
+/// interrupt with IPRIO 1 (iprio read-only zero); vstopi follows hvictl
+/// (VTI, IID, DPR, IPRIOM, IPRIO). mvien holds SSIP and SEIP; with
+/// mideleg[n] = 0 and mvien[n] = 1, sip[n] is mvip[n] and sie[n] a separate
+/// bit, and that virtual interrupt is taken in HS like a delegated one. The
+/// software-writable SEIP of mip is mvip.SEIP; with mvien.SEIP, mip.SEIP is
+/// only the pin. mvip.STIP is mip.STIP while menvcfg.STCE is clear. With
+/// hvictl.VTI and an IID other than 1, 5 or 9, vstopi's IID is taken in VS.
+/// hvien and hviprio1/2 read zero; mstateen0 and hstateen0 hold AIA and IMSIC.
+/// GEILEN is 0: vstopei reads zero (decode makes every access trap).
 /// Debug Mode (Sdext): i_dm_enter saves the cause, the privilege, V and dpc
 /// and enters Debug Mode in M; i_dret_fire returns to dcsr.prv and dcsr.v
 /// (clearing MPRV below M). In Debug Mode MPRV applies only with
@@ -72,6 +88,7 @@ pub module csr #(
     param INSTRET_CNT_W: u32       = 1                       , // ops retired per cycle, up to 2^W - 1
     param MISA         : bit  <64> = 64'h8000_0000_0034_1181 ,
     param H_EN         : bit       = 1'b0                    ,
+    param AIA_EN       : bit       = 1'b0                    ,
 ) (
     clk: input clock,
     rst: input reset,
@@ -302,8 +319,8 @@ pub module csr #(
     o_hstatus_vtw: output logic                 ,
     o_pmm_vs     : output logic             <2> , // henvcfg.PMM
     o_pmm_hu     : output logic             <2> , // hstatus.HUPMM
-    o_mstateen   : output logic             <7> , // {mstateen0.SRMCFG, CSRIND, ENVCFG, mstateenN.SE for N = 3..0}
-    o_hstateen   : output logic             <7> , // the same bits of hstateen, ANDed with mstateen
+    o_mstateen   : output logic             <9> , // {mstateen0.IMSIC, AIA, SRMCFG, CSRIND, ENVCFG, mstateenN.SE for N = 3..0}
+    o_hstateen   : output logic             <9> , // the same bits of hstateen, ANDed with mstateen
     o_siselect   : output logic             <12>,
     o_vsiselect  : output logic             <12>,
     o_sdt        : output logic                 , // mstatus.SDT as read (menvcfg.DTE)
@@ -311,6 +328,25 @@ pub module csr #(
     o_mstatus_mie: output logic                 ,
     o_mstatus_sie: output logic                 ,
     o_vsstatus_sie: output logic                ,
+    o_miselect   : output logic             <12>,
+    o_mvien_sei  : output logic                 ,
+    o_hvictl_vti : output logic                 ,
+
+    /// The value the instruction of i_wr_* read (its CSR read at execute)
+    i_wr_old: input logic<64> = 64'd0,
+    /// AIA: the M and S interrupt files at miselect and siselect, and their
+    /// top identities
+    i_ifile_rd_m: input  logic<64> = 64'd0,
+    /// See i_ifile_rd_m.
+    i_ifile_rd_s: input  logic<64> = 64'd0,
+    /// See i_ifile_rd_m.
+    i_topei_m   : input  logic<11> = 11'd0,
+    /// See i_ifile_rd_m.
+    i_topei_s   : input  logic<11> = 11'd0,
+    /// A write of i_wr_* to the {S, M} file at its *iselect
+    o_ifile_wr  : output logic<2>         ,
+    /// A *topei write to the {S, M} file: claims i_wr_old[26:16]
+    o_ifile_claim: output logic<2>        ,
 
     // P10 Zihpm: per-cycle event bus. Each mhpmcounter selects one of these via
     // its mhpmevent[3:0] (1..8 → bit 0..7; 0 = counter frozen). Event meaning:
@@ -440,6 +476,19 @@ pub module csr #(
     const ADDR_SIREG2    : logic<12> = 12'h152;
     const ADDR_VSISELECT : logic<12> = 12'h250;
     const ADDR_MISELECT  : logic<12> = 12'h350;
+    const ADDR_MIREG     : logic<12> = 12'h351;
+    const ADDR_MTOPEI    : logic<12> = 12'h35C;
+    const ADDR_MTOPI     : logic<12> = 12'hFB0;
+    const ADDR_MVIEN     : logic<12> = 12'h308;
+    const ADDR_MVIP      : logic<12> = 12'h309;
+    const ADDR_STOPEI    : logic<12> = 12'h15C;
+    const ADDR_STOPI     : logic<12> = 12'hDB0;
+    const ADDR_HVIEN     : logic<12> = 12'h608;
+    const ADDR_HVICTL    : logic<12> = 12'h609;
+    const ADDR_HVIPRIO1  : logic<12> = 12'h646;
+    const ADDR_HVIPRIO2  : logic<12> = 12'h647;
+    const ADDR_VSTOPEI   : logic<12> = 12'h25C;
+    const ADDR_VSTOPI    : logic<12> = 12'hEB0;
     const ADDR_DCSR      : logic<12> = 12'h7B0;
     const ADDR_DPC       : logic<12> = 12'h7B1;
     const ADDR_DSCRATCH0 : logic<12> = 12'h7B2;
@@ -543,9 +592,19 @@ pub module csr #(
     var htimedelta: logic<64>;
     var henvcfg   : logic<64>;
     let henvcfg_eff: logic<64> = henvcfg & ~{~menvcfg[63:61], 1'b0, ~menvcfg[59], 59'd0};
-    var mstateen  : logic<7> ; // {SRMCFG, CSRIND, ENVCFG, SE3, SE2, SE1, SE0}
-    var hstateen  : logic<6> ; // no SRMCFG
-    let hstateen_eff: logic<7> = {1'b0, hstateen & mstateen[5:0]};
+    var mstateen  : logic<9> ; // {IMSIC, AIA, SRMCFG, CSRIND, ENVCFG, SE3, SE2, SE1, SE0}
+    var hstateen  : logic<8> ; // no SRMCFG: {IMSIC, AIA, -, CSRIND, ...}
+    let hstateen_eff: logic<9> = {hstateen[7:6] & mstateen[8:7], 1'b0, hstateen[5:0] & mstateen[5:0]};
+    // AIA: mvien {SEIP, SSIP}, mvip.SSIP while mvien.SSIP, the sie bits of
+    // the virtual S interrupts, and hvictl.
+    var mvien     : logic<2> ;
+    var mvip_ssip : logic    ;
+    var sie_v     : logic<2> ;
+    var hv_vti    : logic    ;
+    var hv_iid    : logic<12>;
+    var hv_dpr    : logic    ;
+    var hv_ipriom : logic    ;
+    var hv_iprio  : logic<8> ;
     var srmcfg    : logic<64>;
     var miselect  : logic<12>;
     var siselect  : logic<12>;
@@ -763,7 +822,16 @@ pub module csr #(
     // read-modify-write base of mip.
     let mip_pin : logic<64> = (if i_irq_sw_m ? 64'h0008 : 64'd0) | (if i_irq_timer_m ? 64'h0080 : 64'd0)
         | (if i_irq_ext_m ? 64'h0800 : 64'd0) | (if i_irq_ext_s ? 64'h0200 : 64'd0);
-    let mip_read: logic<64> = mip_sw | mip_pin;
+    // With mvien.SEIP the software-writable SEIP (mvip.SEIP) leaves mip.
+    let mip_swv : logic<64> = if mvien[1] ? mip_sw & ~64'h200 : mip_sw;
+    let mip_read: logic<64> = mip_swv | mip_pin;
+    // AIA virtual S interrupts: the bits mvien enables and mideleg does not
+    // delegate show mvip in sip and a separate bit in sie.
+    let vmask : logic<64> = ~mideleg & {54'd0, mvien[1], 7'd0, mvien[0], 1'b0};
+    let mvip_v: logic<64> = {54'd0, mip[9], 3'd0, !sstc_en && mip[5], 3'd0, if mvien[0] ? mvip_ssip : mip[1], 1'b0};
+    let sie_vv: logic<64> = {54'd0, sie_v[1], 7'd0, sie_v[0], 1'b0};
+    let sip_rd: logic<64> = (mip_read & SI_MASK & mideleg) | (mvip_v & vmask);
+    let sie_rd: logic<64> = (mie & SI_MASK & mideleg) | (sie_vv & vmask);
 
     // VSTIP is hvip.VSTIP ORed with the vstimecmp compare, which counts only
     // while menvcfg.STCE and henvcfg.STCE are set and fires when guest time
@@ -812,11 +880,16 @@ pub module csr #(
         sel: input logic<12>,
     ) -> logic<12> {
         return case a {
-            ADDR_SIREG : {7'b1011000, sel[4:0]},
-            ADDR_SIREG2: {7'b0011001, sel[4:0]},
+            ADDR_SIREG : if sel[11:5] == 7'd2 ? {7'b1011000, sel[4:0]} : a,
+            ADDR_SIREG2: if sel[11:5] == 7'd2 ? {7'b0011001, sel[4:0]} : a,
             default    : a,
         };
     }
+    // The top interrupt registers (assigned with the interrupt selection).
+    var mtopi : logic<64>;
+    var stopi : logic<64>;
+    var vstopi: logic<64>;
+
     // Port 0 reads i_rd_addr. Port 1 reads i_obs_addr for the retire
     // record only (observation); nothing in the design uses it.
     var rd_data_p: logic<64> [2];
@@ -845,14 +918,14 @@ pub module csr #(
                 ADDR_MISA      : rd_data_w = MISA;
                 // S-mode CSRs: sstatus/sie/sip are masked views; others standalone.
                 ADDR_SSTATUS   : rd_data_w = (mstatus_v & SSTATUS_MASK) | SSTATUS_XL_RO | {mstatus_sd, 63'd0};
-                ADDR_SIE       : rd_data_w = mie & SI_MASK & mideleg;
+                ADDR_SIE       : rd_data_w = sie_rd;
                 ADDR_STVEC     : rd_data_w = stvec;
                 ADDR_SCOUNTEREN: rd_data_w = scounteren;
                 ADDR_SSCRATCH  : rd_data_w = sscratch;
                 ADDR_SEPC      : rd_data_w = sepc;
                 ADDR_SCAUSE    : rd_data_w = scause;
                 ADDR_STVAL     : rd_data_w = stval;
-                ADDR_SIP       : rd_data_w = mip_read & SI_MASK & mideleg;
+                ADDR_SIP       : rd_data_w = sip_rd;
                 ADDR_SCOUNTOVF : rd_data_w = scountovf_val; // P10 Sscofpmf (read-only)
                 ADDR_STIMECMP  : rd_data_w = stimecmp;
                 ADDR_MENVCFG   : rd_data_w = menvcfg;
@@ -905,11 +978,13 @@ pub module csr #(
                 ADDR_CYCLE     : rd_data_w = mcycle; // alias
                 ADDR_INSTRET   : rd_data_w = minstret;
                 ADDR_DCSR      : rd_data_w = dcsr_rd;
-                ADDR_MSTATEEN0 : rd_data_w = {mstateen[0], mstateen[4], 1'b0, mstateen[5], 4'd0, mstateen[6], 55'd0};
+                ADDR_MSTATEEN0 : rd_data_w = {mstateen[0], mstateen[4], 1'b0, mstateen[5], mstateen[7], mstateen[8], 2'd0, mstateen[6],
+                    55'd0};
                 12'h30D        : rd_data_w = {mstateen[1], 63'd0};
                 12'h30E        : rd_data_w = {mstateen[2], 63'd0};
                 ADDR_MSTATEEN3 : rd_data_w = {mstateen[3], 63'd0};
-                ADDR_HSTATEEN0 : rd_data_w = {hstateen_eff[0], hstateen_eff[4], 1'b0, hstateen_eff[5], 60'd0};
+                ADDR_HSTATEEN0 : rd_data_w = {hstateen_eff[0], hstateen_eff[4], 1'b0, hstateen_eff[5], hstateen_eff[7], hstateen_eff[8],
+                    58'd0};
                 12'h60D        : rd_data_w = {hstateen_eff[1], 63'd0};
                 12'h60E        : rd_data_w = {hstateen_eff[2], 63'd0};
                 ADDR_HSTATEEN3 : rd_data_w = {hstateen_eff[3], 63'd0};
@@ -917,6 +992,16 @@ pub module csr #(
                 ADDR_SISELECT  : rd_data_w = {52'd0, siselect};
                 ADDR_VSISELECT : rd_data_w = {52'd0, vsiselect};
                 ADDR_MISELECT  : rd_data_w = {52'd0, miselect};
+                ADDR_MIREG     : rd_data_w = if miselect >= 12'h070 ? i_ifile_rd_m : 64'd0;
+                ADDR_SIREG     : rd_data_w = if siselect >= 12'h070 ? i_ifile_rd_s : 64'd0;
+                ADDR_MTOPEI    : rd_data_w = {37'd0, i_topei_m, 5'd0, i_topei_m};
+                ADDR_STOPEI    : rd_data_w = {37'd0, i_topei_s, 5'd0, i_topei_s};
+                ADDR_MTOPI     : rd_data_w = mtopi;
+                ADDR_STOPI     : rd_data_w = stopi;
+                ADDR_VSTOPI    : rd_data_w = vstopi;
+                ADDR_MVIEN     : rd_data_w = {54'd0, mvien[1], 7'd0, mvien[0], 1'b0};
+                ADDR_MVIP      : rd_data_w = mvip_v;
+                ADDR_HVICTL    : rd_data_w = {33'd0, hv_vti, 2'd0, hv_iid, 6'd0, hv_dpr, hv_ipriom, hv_iprio};
                 ADDR_DPC       : rd_data_w = dpc;
                 ADDR_DSCRATCH0 : rd_data_w = dscratch0;
                 ADDR_DSCRATCH1 : rd_data_w = dscratch1;
@@ -951,6 +1036,8 @@ pub module csr #(
                     ADDR_STVAL   : rd_data_w = vstval;
                     ADDR_SIP     : rd_data_w = vsip_view;
                     ADDR_SATP    : rd_data_w = vsatp;
+                    ADDR_STOPI   : rd_data_w = vstopi;
+                    ADDR_STOPEI  : rd_data_w = 64'd0;
                     // Phase 11-H Sstc-in-VS: the guest's stimecmp (0x14D) aliases
                     // vstimecmp when V=1.
                     ADDR_STIMECMP: rd_data_w = vstimecmp;
@@ -970,7 +1057,7 @@ pub module csr #(
     // M-mode global enable: MIE for M-priv; always enabled if priv < M.
     // S-mode global enable: SIE for S-priv (only when not delegated to M).
     let m_irqs_visible: logic<64> = mie_pend & ~mideleg;
-    let s_irqs_visible: logic<64> = mie_pend & mideleg;
+    let s_irqs_visible: logic<64> = (mie_pend & mideleg) | (mvip_v & sie_vv & vmask);
     let m_irq_gate    : logic     = (priv != csr_pkg::PrivLevel::MACHINE) || (mstatus[3] == 1'b1);
     // HS (supervisor) interrupts target HS-mode (priv=S, V=0). They are taken
     // whenever the hart runs strictly below HS — U-mode (V=0), or any V=1 mode
@@ -1051,7 +1138,6 @@ pub module csr #(
     let vs_pend_ssi: logic = hvip[2] && hideleg[2] && vsie[1];
     let vs_irq_gate: logic = virt && ((priv == csr_pkg::PrivLevel::USER)
         || (priv == csr_pkg::PrivLevel::SUPERVISOR && vsstatus[1] == 1'b1));
-    let vs_irq_active: logic = vs_irq_gate && (vs_pend_sei || vs_pend_sti || vs_pend_ssi);
     var vs_cause_w: logic<6>;
     always_comb {
         if vs_pend_sei {
@@ -1064,6 +1150,19 @@ pub module csr #(
             vs_cause_w = 6'd0;
         }
     }
+    // AIA vstopi. GEILEN is 0, so a VS external interrupt has priority
+    // hvictl.IPRIO when hvictl names it (IID 9) with a nonzero IPRIO, else 255.
+    let vs_any   : logic     = vs_pend_sei || vs_pend_sti || vs_pend_ssi;
+    let vsei_pr  : logic<8>  = if hv_iid == 12'd9 && hv_iprio != 8'd0 ? hv_iprio : 8'd255;
+    let vti_id   : logic<12> = if vs_pend_sei && (hv_iid == 12'd9 || hv_dpr) ? 12'd9 : hv_iid;
+    let vt_none  : logic     = if hv_vti ? !vs_pend_sei && hv_iid == 12'd9 : !vs_any;
+    let vt_id    : logic<12> = if hv_vti ? vti_id : {6'd0, vs_cause_w};
+    let vt_pr    : logic<8>  = if vt_id == 12'd9 ? vsei_pr : if hv_vti && (hv_iprio != 8'd0 || !hv_dpr) ? hv_iprio : 8'd255;
+    // hvictl injects IID into VS when vstopi reports it (not 1, 5 or 9: those
+    // come from vsip).
+    let vti_inj  : logic     = AIA_EN && hv_vti && hv_iid <: 12'd64 && hv_iid != 12'd1 && hv_iid != 12'd5 && hv_iid != 12'd9
+        && vt_id == hv_iid;
+    let vs_irq_active: logic = vs_irq_gate && (vs_any || vti_inj);
     // Priority across levels: M > HS > VS. A pending M- or HS-targeted interrupt
     // takes precedence (and, while V=1, forces a guest exit) over a VS interrupt.
     assign o_irq_pending = m_irq_active || s_irq_active || vs_irq_active;
@@ -1073,9 +1172,15 @@ pub module csr #(
         {1'b1, 57'd0, m_cause_w}
     : if s_irq_active ?
         {1'b1, 57'd0, s_cause_w}
-    :
+    : if vs_any ?
         {1'b1, 57'd0, vs_cause_w}
+    :
+        {1'b1, 57'd0, hv_iid[5:0]}
     ;
+    // IID in bits 27:16; IPRIO 1 (every iprio is read-only zero).
+    assign mtopi  = if AIA_EN && m_irqs_visible != 64'd0 ? {36'd0, 6'd0, m_cause_w, 16'd1} : 64'd0;
+    assign stopi  = if AIA_EN && (s_irqs_visible != 64'd0 || hs_vs_any) ? {36'd0, 6'd0, s_cause_w, 16'd1} : 64'd0;
+    assign vstopi = if AIA_EN && !vt_none ? {36'd0, vt_id, 8'd0, if hv_ipriom ? vt_pr : 8'd1} : 64'd0;
 
     // PMP per-entry config bytes (entry e -> pmpcfg[e/8] byte e%8) and the
     // pmpaddr write-lock. pmpaddr[e] is read-only if its own entry is locked, OR
@@ -1146,7 +1251,13 @@ pub module csr #(
 
     assign o_rd_data      = rd_data_w;
     assign o_obs_data     = rd_data_p[1];
-    assign o_rmw_data     = if i_rd_addr == ADDR_MIP ? mip_sw | (if H_EN && hvip[2] ? 64'h4 : 64'd0) : rd_data_w;
+    assign o_rmw_data     = if i_rd_addr == ADDR_MIP ? mip_swv | (if H_EN && hvip[2] ? 64'h4 : 64'd0) : rd_data_w;
+    assign o_miselect     = miselect;
+    assign o_mvien_sei    = mvien[1];
+    assign o_hvictl_vti   = hv_vti;
+    assign o_ifile_wr     = {AIA_EN && i_wr_en && !virt && i_wr_addr == ADDR_SIREG && siselect >= 12'h070, AIA_EN && i_wr_en
+        && i_wr_addr == ADDR_MIREG && miselect >= 12'h070};
+    assign o_ifile_claim  = {AIA_EN && i_wr_en && !virt && i_wr_addr == ADDR_STOPEI, AIA_EN && i_wr_en && i_wr_addr == ADDR_MTOPEI};
     assign o_mtvec        = mtvec;
     assign o_mepc         = mepc;
     assign o_stvec        = stvec;
@@ -1283,8 +1394,16 @@ pub module csr #(
             hcounteren = 64'd0;
             htimedelta = 64'd0;
             henvcfg    = 64'd0;
-            mstateen   = 7'd0;
-            hstateen   = 6'd0;
+            mstateen   = 9'd0;
+            hstateen   = 8'd0;
+            mvien      = 2'd0;
+            mvip_ssip  = 1'b0;
+            sie_v      = 2'd0;
+            hv_vti     = 1'b0;
+            hv_iid     = 12'd0;
+            hv_dpr     = 1'b0;
+            hv_ipriom  = 1'b0;
+            hv_iprio   = 8'd0;
             srmcfg     = 64'd0;
             miselect   = 12'd0;
             siselect   = 12'd0;
@@ -1525,7 +1644,8 @@ pub module csr #(
                     ADDR_MTINST    : mtinst   = i_wr_data;
                     ADDR_MTVAL2    : mtval2   = i_wr_data;
                     ADDR_MIP       : {
-                        mip = i_wr_data & MIP_WMASK;
+                        mip = (i_wr_data & MIP_WMASK & ~(if mvien[1] ? 64'h200 : 64'd0)) | (mip & (if mvien[1] ? 64'h200 :
+                            64'd0));
                         if H_EN {
                             hvip[2] = i_wr_data[2];
                         }
@@ -1552,8 +1672,35 @@ pub module csr #(
                     // S-mode CSRs (M5.D). sstatus/sie/sip write through to
                     // mstatus/mie/mip masked by visible bits.
                     ADDR_SSTATUS   : mstatus    = legal_mstatus((mstatus & ~SSTATUS_MASK) | (i_wr_data & SSTATUS_MASK), dte);
-                    ADDR_SIE       : mie        = (mie & ~(SI_MASK & mideleg)) | (i_wr_data & SI_MASK & mideleg);
-                    ADDR_SIP       : mip        = (mip & ~(SIP_WMASK & mideleg)) | (i_wr_data & SIP_WMASK & mideleg);
+                    ADDR_SIE       : {
+                        mie   = (mie & ~(SI_MASK & mideleg)) | (i_wr_data & SI_MASK & mideleg);
+                        sie_v = {if vmask[9] ? i_wr_data[9] : sie_v[1], if vmask[1] ? i_wr_data[1] : sie_v[0]};
+                    }
+                    ADDR_SIP       : {
+                        mip = (mip & ~(SIP_WMASK & mideleg)) | (i_wr_data & SIP_WMASK & mideleg);
+                        if vmask[1] {
+                            mvip_ssip = i_wr_data[1];
+                        }
+                    }
+                    ADDR_MVIEN     : mvien      = if AIA_EN ? {i_wr_data[9], i_wr_data[1]} : 2'd0;
+                    ADDR_MVIP      : if AIA_EN {
+                        mip[9] = i_wr_data[9];
+                        if !sstc_en {
+                            mip[5] = i_wr_data[5];
+                        }
+                        if mvien[0] {
+                            mvip_ssip = i_wr_data[1];
+                        } else {
+                            mip[1] = i_wr_data[1];
+                        }
+                    }
+                    ADDR_HVICTL    : if AIA_EN {
+                        hv_vti    = i_wr_data[30];
+                        hv_iid    = i_wr_data[27:16];
+                        hv_dpr    = i_wr_data[9];
+                        hv_ipriom = i_wr_data[8];
+                        hv_iprio  = i_wr_data[7:0];
+                    }
                     ADDR_STVEC     : stvec      = legal_tvec(stvec, i_wr_data);
                     ADDR_SCOUNTEREN: scounteren = {32'd0, i_wr_data[31:0]};
                     ADDR_SSCRATCH  : sscratch   = i_wr_data;
@@ -1646,12 +1793,16 @@ pub module csr #(
                                 mstateen[4] = i_wr_data[62];
                                 mstateen[5] = i_wr_data[60];
                                 mstateen[6] = i_wr_data[55];
+                                mstateen[7] = AIA_EN && i_wr_data[59];
+                                mstateen[8] = AIA_EN && i_wr_data[58];
                             }
                         } else if i_wr_addr >= ADDR_HSTATEEN0 && i_wr_addr <= ADDR_HSTATEEN3 {
                             hstateen[i_wr_addr[1:0]] = i_wr_data[63] && mstateen[i_wr_addr[1:0]];
                             if i_wr_addr == ADDR_HSTATEEN0 {
                                 hstateen[4] = i_wr_data[62] && mstateen[4];
                                 hstateen[5] = i_wr_data[60] && mstateen[5];
+                                hstateen[6] = i_wr_data[59] && mstateen[7];
+                                hstateen[7] = i_wr_data[58] && mstateen[8];
                             }
                         } else if i_wr_addr >= ADDR_PMPADDR0 && i_wr_addr <= ADDR_PMPADDR15 {
                             // pmpaddr WARL; a locked entry is read-only.
