@@ -300,6 +300,83 @@ cosim: AIA の map では spike の GEILEN を 1 にする。spike は processor
 - 性能: 2 段変換のミスは入れ子の表引きで最大 15 回ほどの読みになる。最初は機能と性能カウンタを作り、DMA エンジンの負荷で素通しと変換ありを比べてから、page walk cache、ミス中のヒット、複数のウォーカーなどを足す。資源量の調整はしない (Phase 16 と同じ方針)。
 - Linux の RISC-V IOMMU のドライバは 7.1 にある。7.1 の設定は今 `IOMMU_SUPPORT` を無効にしている。
 
+### 6.1 M2 の設計 (2026-12-06)
+
+#### 構成定数
+
+| 定数 | 値 | 既定 (開発中 → 完了時) | 意味 |
+|---|---|---|---|
+| `IO_SLOTS` | 0〜8 | 0 → 4 | I/O 側の同時に進む line 操作の数。0 なら I/O 経路を作らない |
+| `IO_SLV` | 0、1 | 0 → 1 | SoC の外から来る DMA を受ける AXI4 スレーブポート |
+| `DMA_EN` | 0、1 | 0 → 1 | SoC 内の DMA エンジン |
+| `IOMMU_EN` | 0、1 | 0 → 1 | I/O 経路の IOMMU。0 なら素通し |
+| `IOTLB_N` | 4〜64 | 16 | IOTLB の entry 数 (fully associative) |
+| `DID_W` | 1〜24 | 8 | device_id の幅 (AxUSER で運ぶ) |
+
+`IO_SLOTS` が 0 の構成は今の SoC と同じ回路になる (mem_ctrl のスロットも生成しない)。
+
+#### I/O コヒーレントな経路 (`io_home`)
+
+- mem_ctrl に I/O 用のスロットを `IO_SLOTS` 個足す。今ある SBA のスロットと同じく hart に属さないスロットで、SBA の 1 本は I/O スロットとは別に残す。
+- 読み: line 単位のコヒーレントな読み。I-cache の fill (`i_iread`) と同じく、所有されている line は recall engine で持ち主から戻し、L2 に当たればそこから、外れれば DRAM から 8 beat を読む。sharer を足さず、L2 に install しない (I/O 側はキャッシュを持たないので、ディレクトリは大きくならない)。
+- 書き: line 単位で strobe 付き。SBA の書き込みと同じく、所有されている line を戻すまで LOOKUP で待ち、スロットで line を押さえたまま SoC の書き込み channel を取る。書き込みは全ての sharer を無効化し、L2 に当たれば merge し、write buffer から DRAM へ出る (`i_w_nohart`)。書き込みの完了 (AXI の B) は write buffer が受け付けた時点とする。後から来るどの読みも write buffer を追い越さない (mem_ctrl の今の規則)。
+- 同じ line の操作は今の per-line serialization で順序が付く。I/O スロットどうしの順序は下の AXI スレーブが付ける。
+- 公平性: I/O スロットは accept の優先順位で hart のスロットの後に置き、書き込み channel のローテーションに 1 つの席として加わる。hart の進行を止めないことを N=4 の負荷試験で確かめる。
+
+#### AXI4 スレーブ (`io_axi_slv`)
+
+- 64 ビットのデータ、40 ビットのアドレス。INCR と WRAP を受け、FIXED は SLVERR を返す。AxSIZE は 8 バイト以下。
+- burst を line ごとの操作に分けて I/O スロットへ渡し、結果をつなげて返す。読みの戻りは AXI の規則どおり同じ ID の中で順序を守る (並べ直しの buffer を持ち、ID ごとの順を保つ)。異なる ID の間は追い越してよい。
+- 宛先の復号: DRAM は上の経路。IMSIC の窓への 4 バイトの書き込みは MSI として §4.3 の入口へ送る (APLIC、hart の store と同じ arbiter に 3 つ目の送り手として入る)。それ以外の番地 (ROM、他の MMIO、何も無い番地) は DECERR を返す。
+- exclusive access は持たない (EXOKAY を返さないので、仕様どおり失敗として見える)。
+- AxUSER で `{pv, pid[7:0], did[DID_W-1:0]}` を運ぶ。IOMMU が無い構成では使わない。
+- SoC 内の DMA エンジンと IOMMU の表引きと、外部のスレーブポートの 3 つが、IOMMU の後ろで 1 本の I/O 経路に合流する。
+
+#### DMA エンジン (`dma_engine`)
+
+- SoC の MMIO に 4 KiB のレジスタ窓を持つ (`0x1001_0000`)。チャネルは 2 本 (一方に負荷、他方で遅延を測る使い方ができる)。
+- ディスクリプタはメモリ上の連結リストで、エンジン自身が I/O 経路で読む。1 つのディスクリプタが 1 つの操作を表す。
+  - copy: src から dst へ len バイト。
+  - fill: dst に 64 ビットの値を len バイト書く。
+  - stride: src (または dst) を elem バイトずつ stride おきに count 回。
+  - random: LFSR が作る line 番地へ、指定した窓の中で count 回の読み (または書き)。帯域と遅延の測定用で、データは捨てる。
+- 同時に出す要求の数をチャネルごとに設定できる (1〜`IO_SLOTS`)。
+- 数えるもの: 転送バイト数、経過サイクル、要求ごとの遅延の和と最大値、IOMMU の変換を待ったサイクル。
+- 完了の通知: APLIC の割込みソース 1 本 (ワイヤ) と、MSI (アドレスとデータのレジスタを持ち、完了時に書く)。MSI は IOMMU の MSI 変換の検証に使う。
+- device_id はチャネルごとのレジスタ (既定はチャネル番号)、PASID もチャネルごとのレジスタで持つ。実際のデバイスは device_id を自分で選べないが、IOMMU の検証で複数の device context を引くために書けるようにする。M ドメインからだけ書けるように、レジスタ窓の後半を M 専用の別ページに置く (`0x1001_1000`、PMP で S から隠す)。
+- 番地はエンジンから見た IOVA (IOMMU が無い、または Bare なら PA)。エラー (DECERR、SLVERR、IOMMU の fault) はチャネルを止め、状態レジスタに残す。
+
+#### IOMMU (`iommu`)
+
+- RISC-V IOMMU 仕様 1.0 に従う。レジスタ窓は 4 KiB で QEMU virt と同じ `0x0301_0000` に置く。
+- capabilities: Sv39 と Sv39x4、MSI_FLAT、PD8 (8 ビットの PASID)、HPM。持たないもの: Sv48 以上、MSI_MRIF、ATS、page request、AMO_HWAD (A/D は表に立っている必要があり、無ければ fault)、ビッグエンディアン。
+- 割込みの出し方 (IGS) は WSI。cq、fq、pmu の 3 本を APLIC のソースにつなぐ。
+- 構造: 要求は IOTLB を引き、外れたら 1 つのウォーカーが DDT (1、2、3 段)、PDT、1 段目と G 段の表を入れ子で引く。表引きとキューの読み書きは I/O 経路を通るので、hart のキャッシュとコヒーレントになる。device context と process context はそれぞれ小さなキャッシュ (DDTC、PDTC) に持つ。
+- IOTLB の tag は `{GSCID, PSCID, IOVA の page 番号, 段の種類}`。2 段の結果は合成した 1 entry として持つ。
+- 外れている間、同じ device の後ろの要求は待つ (最初はミス中のヒットを持たない)。
+- コマンドキュー: IOTINVAL.VMA、IOTINVAL.GVMA、IODIR.INVAL_DDT、IODIR.INVAL_PDT、IOFENCE.C (AV と WSI を含む)。それ以外は不正命令として cqcsr に記録する。
+- fault キュー: 仕様の fault record を書き、fqcsr と ipsr を立てる。
+- MSI 変換: device context の `msiptp` が flat モードのとき、IMSIC の窓に当たる GPA の書き込みを MSI の page table で変換する。
+- HPM: `iohpmcycles` と `iohpmctr` 1〜7。事象は仕様の番号 (untranslated 要求、IOTLB ミス、DDT walk、PDT walk、1 段目と G 段の walk)。
+- リセット時の `ddtp.iommu_mode` は Bare (§6 の決定)。Off にした後の要求は全て fault になる。
+
+#### Linux
+
+- `test/linux` の 7.1 に `CONFIG_RISCV_IOMMU` と `CONFIG_DMATEST` を入れ、DTB に IOMMU (`riscv,iommu`) と DMA エンジンのノード (`iommus = <&iommu 0>`) を足した AIA 構成のイメージを作る。
+- DMA エンジンのドライバ (dmaengine の提供側、memcpy だけ) を `test/linux` に置く。ベンダの compatible は `heliodor,dma`。
+- boot の中で dmatest を短く走らせ、結果を数えて pass/fail を決める。N=1 と N=2 で回す。
+
+#### 手順
+
+1. I/O 経路: mem_ctrl の I/O スロットと AXI スレーブ。tb 側の AXI マスタのモデル (Veryl のテストベンチ) から、hart の書き込みと読みに混ぜて DMA の読み書きを当てるテストを作る。IO_SLOTS = 0 の構成でサイクル数が変わらないこと、N=4 boot を確かめる。
+2. DMA エンジン: ベアメタルのテストで各操作の値を確かめ、帯域と遅延を数える。hart が同じ line を書きながら DMA が読む、DMA が書いた line を hart が flag で待って読む、の 2 つのコヒーレンスの試験を N=2、N=4 で回す。
+3. IOMMU の機能: レジスタ、DDT と PDT、2 段の表引き、IOTLB、キュー、MSI 変換、HPM。ベアメタルのテストのファームウェアが表を組む (Bare、1 段、2 段、fault、無効化の各場合)。
+4. Linux: ドライバ、IOMMU 付きの 7.1 AIA イメージ、dmatest。N=1、N=2 (W2、W4)。
+5. 性能: DMA エンジンの負荷で Bare と変換ありを比べ、遅延の内訳を見てから、page walk cache、ミス中のヒット、複数のウォーカーなどを足すかを決める (§6 の方針)。
+6. 既定を on にし、基準を取り直す。
+
+各手順で、既定の構成 (I/O 経路なし) の default、lockstep、N=2 の値が変わらないことを確かめる。mem_ctrl を変える手順 1 と既定を切り替える手順 6 では N=4 boot も回す。I/O 経路を on にした構成では、DMA の負荷をかけたまま N=4 の litmus と boot が通ることを確かめる。
+
 ## 7. M3 RAS (概要)
 
 - 保護の方式: L1I、ITLB、DTLB、STLB、BTB はパリティ (誤りなら無効化して取り直す)。L1D のタグは複製が 6 つあるのでパリティ。L1D のデータと L2 (タグ、データ、ディレクトリ) は SECDED。訂正は普段の読みの経路に入れず、誤りを見つけたときだけ再実行する。
