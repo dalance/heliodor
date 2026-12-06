@@ -32,6 +32,12 @@
 /// IO_SLOTS I/O slots, coherent with the harts' caches, and a write to an
 /// IMSIC window is an MSI. An I/O write takes the write channel like an SBA
 /// write, as one seat in the write rotation.
+///
+/// With DMA_EN, the DMA engine (dma_engine, registers at 0x1001_0000 and
+/// its M page at 0x1001_1000) is a second AXI4 master on the I/O path:
+/// io_axi_mux merges it with the external port in front of io_axi_slv
+/// (the slave-side ID is {source, ID}). Its channels' wire interrupts are
+/// sources DMA_SRC and DMA_SRC + 1 of the interrupt controller.
 pub module heliodor_soc_smp #(
     param N_HARTS    : u32                            = 2                    ,
     param RESET_PC   : u64                            = 64'h8000_0000        ,
@@ -83,6 +89,10 @@ pub module heliodor_soc_smp #(
     const IO_PN   : u32 = if IO_SLOTS == 0 ? 1 : IO_SLOTS,
     const IOS_W   : u32 = if IO_SLOTS >= 2 ? $clog2(IO_SLOTS) : 1,
     const IO_UW   : u32 = 1 + 8 + DID_W,
+    // The DMA engine (needs IO_SLOTS >= 1), and the ID width of io_axi_slv:
+    // one more bit than the port's when the engine shares it.
+    param DMA_EN  : bit = 1'b0,
+    const SLV_ID_W: u32 = if DMA_EN ? IO_ID_W + 1 : IO_ID_W,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
@@ -284,16 +294,25 @@ pub module heliodor_soc_smp #(
         return a == 8'h0c || (AIA && a == 8'h0d);
     }
 
+    // The DMA engine's window: its S and M pages.
+    function dma_win (
+        a: input logic<32>,
+    ) -> logic {
+        return DMA_EN && a[31:13] == soc_pkg::DMA_BASE[31:13];
+    }
+
     // Per-hart MMIO address decode.
     var in_io   : logic [N_HARTS]; // the D slot's address is an internal device
     var in_ext  : logic [N_HARTS]; // the D slot's address is behind the external MMIO port
     var in_clint: logic [N_HARTS];
     var in_uart : logic [N_HARTS];
+    var in_dma  : logic [N_HARTS];
     var in_plic : logic [N_HARTS];
     var in_imsic: logic [N_HARTS];
     var in_dram_w : logic [N_HARTS];
     var in_clint_w: logic [N_HARTS];
     var in_uart_w : logic [N_HARTS];
+    var in_dma_w  : logic [N_HARTS];
     var in_plic_w : logic [N_HARTS];
     var in_imsic_w: logic [N_HARTS];
     var in_dm_w: logic [N_HARTS];
@@ -310,11 +329,13 @@ pub module heliodor_soc_smp #(
         // The device windows split the target IO only, so an EXT region
         // never aliases a device.
         assign in_clint[h]   = in_io[h] && c_dmem_addr[h][31:24] == 8'h02;
-        assign in_uart[h]    = in_io[h] && c_dmem_addr[h][31:28] == 4'h1;
+        assign in_uart[h]    = in_io[h] && c_dmem_addr[h][31:28] == 4'h1 && !dma_win(c_dmem_addr[h][31:0]);
+        assign in_dma[h]     = in_io[h] && dma_win(c_dmem_addr[h][31:0]);
         assign in_plic[h]    = in_io[h] && irqc_win(c_dmem_addr[h][31:24]);
         // S23: the write channel carries its own address.
         assign in_clint_w[h] = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h02;
-        assign in_uart_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:28] == 4'h1;
+        assign in_uart_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:28] == 4'h1 && !dma_win(c_dmemw_addr[h][31:0]);
+        assign in_dma_w[h]   = in_io_w[h] && dma_win(c_dmemw_addr[h][31:0]);
         assign in_plic_w[h]  = in_io_w[h] && irqc_win(c_dmemw_addr[h][31:24]);
         // IMSIC M and S windows (bits 31:24 0x24 and 0x28).
         assign in_imsic[h]   = AIA && in_io[h] && (c_dmem_addr[h][31:24] == 8'h24
@@ -473,7 +494,8 @@ pub module heliodor_soc_smp #(
     let sba_wown : logic                = sba_wsel || (sba_iocyc && sba_req.write);
     let sba_addr : logic           <64> = sba_req.addr as 64;
     let sba_clint: logic                = sba_iocyc && sba_req.addr[31:24] == 8'h02;
-    let sba_uart : logic                = sba_iocyc && sba_req.addr[31:28] == 4'h1;
+    let sba_uart : logic                = sba_iocyc && sba_req.addr[31:28] == 4'h1 && !dma_win(sba_req.addr[31:0]);
+    let sba_dma  : logic                = sba_iocyc && dma_win(sba_req.addr[31:0]);
     let sba_plic : logic                = sba_iocyc && irqc_win(sba_req.addr[31:24]);
     assign bus_dramr_addr = if sba_iocyc ? sba_addr : bus_o_raddr;
     assign bus_dramw_addr = if sba_wown ? sba_addr : if io_wown ? io_addr[io_wk] : bus_o_waddr;
@@ -588,6 +610,11 @@ pub module heliodor_soc_smp #(
     var uart_ren_w : logic;
     var plic_wen_w : logic;
     var plic_ren_w : logic;
+    var dma_wen_w  : logic;
+    var dma_ren_w  : logic;
+    var dma_wstrb  : logic<8>;
+    var dma_rdata  : logic<64>;
+    var dma_irq    : logic<2>;
     // P9.2 Phase B: write-grant OWNERSHIP VETO. A non-WB write whose target
     // line is OWNED by a hart other than the writer must wait: the owner's
     // dirty copy is the only truth and its later writeback would bury this
@@ -960,7 +987,17 @@ pub module heliodor_soc_smp #(
         uart_ren_w  = 1'b0;
         plic_wen_w  = 1'b0;
         plic_ren_w  = 1'b0;
+        dma_wen_w   = 1'b0;
+        dma_ren_w   = 1'b0;
+        dma_wstrb   = 8'd0;
         for h in 0..N_HARTS {
+            if c_dmem_wen[h] && in_dma_w[h] {
+                dma_wen_w = 1'b1;
+                dma_wstrb = dma_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
+            }
+            if c_dmem_ren[h] && in_dma[h] {
+                dma_ren_w = 1'b1;
+            }
             if c_dmem_wen[h] && in_clint_w[h] {
                 clint_wen_w = 1'b1;
             }
@@ -986,6 +1023,11 @@ pub module heliodor_soc_smp #(
         uart_ren_w  |= sba_uart && !sba_req.write;
         plic_wen_w  |= sba_plic && sba_req.write;
         plic_ren_w  |= sba_plic && !sba_req.write;
+        dma_wen_w   |= sba_dma && sba_req.write;
+        dma_ren_w   |= sba_dma && !sba_req.write;
+        if sba_dma && sba_req.write {
+            dma_wstrb = sba_req.strb;
+        }
     }
 
     // mtime tick, combinational from hart 0's registered retire records: a
@@ -1089,7 +1131,7 @@ pub module heliodor_soc_smp #(
     var ap_msi_s  : logic              ;
     var ap_msi_g  : logic<6>           ;
     var ap_msi_id : logic<IMSIC_IW>    ;
-    let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src;
+    let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src | ({30'd0, dma_irq} << soc_pkg::DMA_SRC);
     let plic_addr : logic<25> = if plic_wen_w ? bus_dramw_addr[24:0] : bus_dramr_addr[24:0];
     var imsic_wen : logic              ;
     if AIA :g_aplic {
@@ -1171,11 +1213,283 @@ pub module heliodor_soc_smp #(
         assign core_msi_v[h] = (msi_ok && msi_hart == h) || (ap_fire && ap_msi_h == h);
     }
 
-    // The I/O slave port.
-    if IO_SLV :g_io_slv {
+    // The I/O slave's AXI4 port s_*: the external port, or with DMA_EN the
+    // external port and the DMA engine merged by io_axi_mux.
+    var s_awvalid: logic          ;
+    var s_awready: logic          ;
+    var s_awid   : logic<SLV_ID_W>;
+    var s_awaddr : pma_pkg::Pa    ;
+    var s_awlen  : logic<8>       ;
+    var s_awsize : logic<3>       ;
+    var s_awburst: logic<2>       ;
+    var s_awuser : logic<IO_UW>   ;
+    var s_wvalid : logic          ;
+    var s_wready : logic          ;
+    var s_wdata  : logic<64>      ;
+    var s_wstrb  : logic<8>       ;
+    var s_wlast  : logic          ;
+    var s_bvalid : logic          ;
+    var s_bready : logic          ;
+    var s_bid    : logic<SLV_ID_W>;
+    var s_bresp  : logic<2>       ;
+    var s_arvalid: logic          ;
+    var s_arready: logic          ;
+    var s_arid   : logic<SLV_ID_W>;
+    var s_araddr : pma_pkg::Pa    ;
+    var s_arlen  : logic<8>       ;
+    var s_arsize : logic<3>       ;
+    var s_arburst: logic<2>       ;
+    var s_aruser : logic<IO_UW>   ;
+    var s_rvalid : logic          ;
+    var s_rready : logic          ;
+    var s_rid    : logic<SLV_ID_W>;
+    var s_rdata  : logic<64>      ;
+    var s_rresp  : logic<2>       ;
+    var s_rlast  : logic          ;
+    if DMA_EN :g_dma {
+        var d_awvalid: logic         ;
+        var d_awready: logic         ;
+        var d_awid   : logic<IO_ID_W>;
+        var d_awaddr : pma_pkg::Pa   ;
+        var d_awlen  : logic<8>      ;
+        var d_awsize : logic<3>      ;
+        var d_awburst: logic<2>      ;
+        var d_awuser : logic<IO_UW>  ;
+        var d_wvalid : logic         ;
+        var d_wready : logic         ;
+        var d_wdata  : logic<64>     ;
+        var d_wstrb  : logic<8>      ;
+        var d_wlast  : logic         ;
+        var d_bvalid : logic         ;
+        var d_bready : logic         ;
+        var d_bid    : logic<IO_ID_W>;
+        var d_bresp  : logic<2>      ;
+        var d_arvalid: logic         ;
+        var d_arready: logic         ;
+        var d_arid   : logic<IO_ID_W>;
+        var d_araddr : pma_pkg::Pa   ;
+        var d_arlen  : logic<8>      ;
+        var d_arsize : logic<3>      ;
+        var d_arburst: logic<2>      ;
+        var d_aruser : logic<IO_UW>  ;
+        var d_rvalid : logic         ;
+        var d_rready : logic         ;
+        var d_rid    : logic<IO_ID_W>;
+        var d_rdata  : logic<64>     ;
+        var d_rresp  : logic<2>      ;
+        var d_rlast  : logic         ;
+        inst u_dma: dma_engine #(
+            NCH  : 2       ,
+            MAXO : IO_PN   ,
+            ID_W : IO_ID_W ,
+            DID_W: DID_W   ,
+        ) (
+            clk                                ,
+            rst      : sys_rst                            ,
+            i_wen    : dma_wen_w                          ,
+            i_waddr  : bus_dramw_addr[12:0]               ,
+            i_wdata  : bus_dram_wdata[bus_dramw_addr[5:3]],
+            i_wstrb  : dma_wstrb                          ,
+            i_raddr  : bus_dramr_addr[12:0]               ,
+            o_rdata  : dma_rdata                          ,
+            i_xwait  : 2'b00                              ,
+            o_irq    : dma_irq                            ,
+            o_awvalid: d_awvalid                          ,
+            i_awready: d_awready                          ,
+            o_awid   : d_awid                             ,
+            o_awaddr : d_awaddr                           ,
+            o_awlen  : d_awlen                            ,
+            o_awsize : d_awsize                           ,
+            o_awburst: d_awburst                          ,
+            o_awuser : d_awuser                           ,
+            o_wvalid : d_wvalid                           ,
+            i_wready : d_wready                           ,
+            o_wdata  : d_wdata                            ,
+            o_wstrb  : d_wstrb                            ,
+            o_wlast  : d_wlast                            ,
+            i_bvalid : d_bvalid                           ,
+            o_bready : d_bready                           ,
+            i_bid    : d_bid                              ,
+            i_bresp  : d_bresp                            ,
+            o_arvalid: d_arvalid                          ,
+            i_arready: d_arready                          ,
+            o_arid   : d_arid                             ,
+            o_araddr : d_araddr                           ,
+            o_arlen  : d_arlen                            ,
+            o_arsize : d_arsize                           ,
+            o_arburst: d_arburst                          ,
+            o_aruser : d_aruser                           ,
+            i_rvalid : d_rvalid                           ,
+            o_rready : d_rready                           ,
+            i_rid    : d_rid                              ,
+            i_rdata  : d_rdata                            ,
+            i_rresp  : d_rresp                            ,
+            i_rlast  : d_rlast                            ,
+        );
+        var m0_awready: logic         ;
+        var m0_wready : logic         ;
+        var m0_bvalid : logic         ;
+        var m0_bid    : logic<IO_ID_W>;
+        var m0_bresp  : logic<2>      ;
+        var m0_arready: logic         ;
+        var m0_rvalid : logic         ;
+        var m0_rid    : logic<IO_ID_W>;
+        var m0_rdata  : logic<64>     ;
+        var m0_rresp  : logic<2>      ;
+        var m0_rlast  : logic         ;
+        // The external port takes part only with IO_SLV.
+        inst u_iomux: io_axi_mux #(
+            ID_W  : IO_ID_W,
+            USER_W: IO_UW  ,
+        ) (
+            clk           ,
+            rst       : sys_rst               ,
+            i0_awvalid: IO_SLV && i_io_awvalid,
+            o0_awready: m0_awready            ,
+            i0_awid   : i_io_awid             ,
+            i0_awaddr : i_io_awaddr           ,
+            i0_awlen  : i_io_awlen            ,
+            i0_awsize : i_io_awsize           ,
+            i0_awburst: i_io_awburst          ,
+            i0_awuser : i_io_awuser           ,
+            i0_wvalid : IO_SLV && i_io_wvalid ,
+            o0_wready : m0_wready             ,
+            i0_wdata  : i_io_wdata            ,
+            i0_wstrb  : i_io_wstrb            ,
+            i0_wlast  : i_io_wlast            ,
+            o0_bvalid : m0_bvalid             ,
+            i0_bready : IO_SLV && i_io_bready ,
+            o0_bid    : m0_bid                ,
+            o0_bresp  : m0_bresp              ,
+            i0_arvalid: IO_SLV && i_io_arvalid,
+            o0_arready: m0_arready            ,
+            i0_arid   : i_io_arid             ,
+            i0_araddr : i_io_araddr           ,
+            i0_arlen  : i_io_arlen            ,
+            i0_arsize : i_io_arsize           ,
+            i0_arburst: i_io_arburst          ,
+            i0_aruser : i_io_aruser           ,
+            o0_rvalid : m0_rvalid             ,
+            i0_rready : IO_SLV && i_io_rready ,
+            o0_rid    : m0_rid                ,
+            o0_rdata  : m0_rdata              ,
+            o0_rresp  : m0_rresp              ,
+            o0_rlast  : m0_rlast              ,
+            i1_awvalid: d_awvalid             ,
+            o1_awready: d_awready             ,
+            i1_awid   : d_awid                ,
+            i1_awaddr : d_awaddr              ,
+            i1_awlen  : d_awlen               ,
+            i1_awsize : d_awsize              ,
+            i1_awburst: d_awburst             ,
+            i1_awuser : d_awuser              ,
+            i1_wvalid : d_wvalid              ,
+            o1_wready : d_wready              ,
+            i1_wdata  : d_wdata               ,
+            i1_wstrb  : d_wstrb               ,
+            i1_wlast  : d_wlast               ,
+            o1_bvalid : d_bvalid              ,
+            i1_bready : d_bready              ,
+            o1_bid    : d_bid                 ,
+            o1_bresp  : d_bresp               ,
+            i1_arvalid: d_arvalid             ,
+            o1_arready: d_arready             ,
+            i1_arid   : d_arid                ,
+            i1_araddr : d_araddr              ,
+            i1_arlen  : d_arlen               ,
+            i1_arsize : d_arsize              ,
+            i1_arburst: d_arburst             ,
+            i1_aruser : d_aruser              ,
+            o1_rvalid : d_rvalid              ,
+            i1_rready : d_rready              ,
+            o1_rid    : d_rid                 ,
+            o1_rdata  : d_rdata               ,
+            o1_rresp  : d_rresp               ,
+            o1_rlast  : d_rlast               ,
+            o_awvalid : s_awvalid             ,
+            i_awready : s_awready             ,
+            o_awid    : s_awid                ,
+            o_awaddr  : s_awaddr              ,
+            o_awlen   : s_awlen               ,
+            o_awsize  : s_awsize              ,
+            o_awburst : s_awburst             ,
+            o_awuser  : s_awuser              ,
+            o_wvalid  : s_wvalid              ,
+            i_wready  : s_wready              ,
+            o_wdata   : s_wdata               ,
+            o_wstrb   : s_wstrb               ,
+            o_wlast   : s_wlast               ,
+            i_bvalid  : s_bvalid              ,
+            o_bready  : s_bready              ,
+            i_bid     : s_bid                 ,
+            i_bresp   : s_bresp               ,
+            o_arvalid : s_arvalid             ,
+            i_arready : s_arready             ,
+            o_arid    : s_arid                ,
+            o_araddr  : s_araddr              ,
+            o_arlen   : s_arlen               ,
+            o_arsize  : s_arsize              ,
+            o_arburst : s_arburst             ,
+            o_aruser  : s_aruser              ,
+            i_rvalid  : s_rvalid              ,
+            o_rready  : s_rready              ,
+            i_rid     : s_rid                 ,
+            i_rdata   : s_rdata               ,
+            i_rresp   : s_rresp               ,
+            i_rlast   : s_rlast               ,
+        );
+        assign o_io_awready = IO_SLV && m0_awready;
+        assign o_io_wready  = IO_SLV && m0_wready;
+        assign o_io_bvalid  = IO_SLV && m0_bvalid;
+        assign o_io_bid     = m0_bid;
+        assign o_io_bresp   = m0_bresp;
+        assign o_io_arready = IO_SLV && m0_arready;
+        assign o_io_rvalid  = IO_SLV && m0_rvalid;
+        assign o_io_rid     = m0_rid;
+        assign o_io_rdata   = m0_rdata;
+        assign o_io_rresp   = m0_rresp;
+        assign o_io_rlast   = m0_rlast;
+    } else {
+        assign dma_rdata    = 64'd0;
+        assign dma_irq      = 2'b00;
+        assign s_awvalid    = i_io_awvalid;
+        assign o_io_awready = s_awready;
+        assign s_awid       = i_io_awid;
+        assign s_awaddr     = i_io_awaddr;
+        assign s_awlen      = i_io_awlen;
+        assign s_awsize     = i_io_awsize;
+        assign s_awburst    = i_io_awburst;
+        assign s_awuser     = i_io_awuser;
+        assign s_wvalid     = i_io_wvalid;
+        assign o_io_wready  = s_wready;
+        assign s_wdata      = i_io_wdata;
+        assign s_wstrb      = i_io_wstrb;
+        assign s_wlast      = i_io_wlast;
+        assign o_io_bvalid  = s_bvalid;
+        assign s_bready     = i_io_bready;
+        assign o_io_bid     = s_bid;
+        assign o_io_bresp   = s_bresp;
+        assign s_arvalid    = i_io_arvalid;
+        assign o_io_arready = s_arready;
+        assign s_arid       = i_io_arid;
+        assign s_araddr     = i_io_araddr;
+        assign s_arlen      = i_io_arlen;
+        assign s_arsize     = i_io_arsize;
+        assign s_arburst    = i_io_arburst;
+        assign s_aruser     = i_io_aruser;
+        assign o_io_rvalid  = s_rvalid;
+        assign s_rready     = i_io_rready;
+        assign o_io_rid     = s_rid;
+        assign o_io_rdata   = s_rdata;
+        assign o_io_rresp   = s_rresp;
+        assign o_io_rlast   = s_rlast;
+    }
+
+    // The I/O slave.
+    if IO_SLV || DMA_EN :g_io_slv {
         inst u_io: io_axi_slv #(
             IO_SLOTS   : IO_SLOTS   ,
-            ID_W       : IO_ID_W    ,
+            ID_W       : SLV_ID_W   ,
             DID_W      : DID_W      ,
             AIA        : AIA        ,
             PMA_N      : PMA_N      ,
@@ -1183,37 +1497,37 @@ pub module heliodor_soc_smp #(
         ) (
             clk                       ,
             rst       : sys_rst       ,
-            i_awvalid : i_io_awvalid  ,
-            o_awready : o_io_awready  ,
-            i_awid    : i_io_awid     ,
-            i_awaddr  : i_io_awaddr   ,
-            i_awlen   : i_io_awlen    ,
-            i_awsize  : i_io_awsize   ,
-            i_awburst : i_io_awburst  ,
-            i_awuser  : i_io_awuser   ,
-            i_wvalid  : i_io_wvalid   ,
-            o_wready  : o_io_wready   ,
-            i_wdata   : i_io_wdata    ,
-            i_wstrb   : i_io_wstrb    ,
-            i_wlast   : i_io_wlast    ,
-            o_bvalid  : o_io_bvalid   ,
-            i_bready  : i_io_bready   ,
-            o_bid     : o_io_bid      ,
-            o_bresp   : o_io_bresp    ,
-            i_arvalid : i_io_arvalid  ,
-            o_arready : o_io_arready  ,
-            i_arid    : i_io_arid     ,
-            i_araddr  : i_io_araddr   ,
-            i_arlen   : i_io_arlen    ,
-            i_arsize  : i_io_arsize   ,
-            i_arburst : i_io_arburst  ,
-            i_aruser  : i_io_aruser   ,
-            o_rvalid  : o_io_rvalid   ,
-            i_rready  : i_io_rready   ,
-            o_rid     : o_io_rid      ,
-            o_rdata   : o_io_rdata    ,
-            o_rresp   : o_io_rresp    ,
-            o_rlast   : o_io_rlast    ,
+            i_awvalid : s_awvalid     ,
+            o_awready : s_awready     ,
+            i_awid    : s_awid        ,
+            i_awaddr  : s_awaddr      ,
+            i_awlen   : s_awlen       ,
+            i_awsize  : s_awsize      ,
+            i_awburst : s_awburst     ,
+            i_awuser  : s_awuser      ,
+            i_wvalid  : s_wvalid      ,
+            o_wready  : s_wready      ,
+            i_wdata   : s_wdata       ,
+            i_wstrb   : s_wstrb       ,
+            i_wlast   : s_wlast       ,
+            o_bvalid  : s_bvalid      ,
+            i_bready  : s_bready      ,
+            o_bid     : s_bid         ,
+            o_bresp   : s_bresp       ,
+            i_arvalid : s_arvalid     ,
+            o_arready : s_arready     ,
+            i_arid    : s_arid        ,
+            i_araddr  : s_araddr      ,
+            i_arlen   : s_arlen       ,
+            i_arsize  : s_arsize      ,
+            i_arburst : s_arburst     ,
+            i_aruser  : s_aruser      ,
+            o_rvalid  : s_rvalid      ,
+            i_rready  : s_rready      ,
+            o_rid     : s_rid         ,
+            o_rdata   : s_rdata       ,
+            o_rresp   : s_rresp       ,
+            o_rlast   : s_rlast       ,
             o_req     : io_req        ,
             o_addr    : io_addr       ,
             o_wr      : io_wr         ,
@@ -1238,17 +1552,17 @@ pub module heliodor_soc_smp #(
         assign io_msi_v    = 1'b0;
         assign io_msi_addr = '0;
         assign io_msi_data = 32'd0;
-        assign o_io_awready = 1'b0;
-        assign o_io_wready  = 1'b0;
-        assign o_io_bvalid  = 1'b0;
-        assign o_io_bid     = '0;
-        assign o_io_bresp   = 2'b00;
-        assign o_io_arready = 1'b0;
-        assign o_io_rvalid  = 1'b0;
-        assign o_io_rid     = '0;
-        assign o_io_rdata   = 64'd0;
-        assign o_io_rresp   = 2'b00;
-        assign o_io_rlast   = 1'b0;
+        assign s_awready   = 1'b0;
+        assign s_wready    = 1'b0;
+        assign s_bvalid    = 1'b0;
+        assign s_bid       = '0;
+        assign s_bresp     = 2'b00;
+        assign s_arready   = 1'b0;
+        assign s_rvalid    = 1'b0;
+        assign s_rid       = '0;
+        assign s_rdata     = 64'd0;
+        assign s_rresp     = 2'b00;
+        assign s_rlast     = 1'b0;
     }
 
     // The external MMIO port. The granted write is the granted hart's (the
@@ -1323,12 +1637,14 @@ pub module heliodor_soc_smp #(
     // Device-side access observation. The enables are hart-exclusive (only
     // the granted hart's are set), so the AND-OR over harts selects it; the
     // strobes come from the hart because the bus zeroes them outside DRAM.
-    let io_ren  : logic     = clint_ren_w || uart_ren_w || plic_ren_w;
-    let io_wen  : logic     = clint_wen_w || uart_wen_w || plic_wen_w;
+    let io_ren  : logic     = clint_ren_w || uart_ren_w || plic_ren_w || dma_ren_w;
+    let io_wen  : logic     = clint_wen_w || uart_wen_w || plic_wen_w || dma_wen_w;
     let io_rdat : logic<64> = if clint_ren_w ?
         clint_rdata
     : if plic_ren_w ?
         plic_rdata
+    : if dma_ren_w ?
+        dma_rdata
     :
         {56'd0, uart_rdata} << {bus_dramr_addr[2:0], 3'd0}
     ;
@@ -1340,10 +1656,10 @@ pub module heliodor_soc_smp #(
         io_whart = 3'd0;
         io_wstrb = 8'd0;
         for h in 0..N_HARTS {
-            if c_dmem_ren[h] && (in_clint[h] || in_uart[h] || in_plic[h]) {
+            if c_dmem_ren[h] && (in_clint[h] || in_uart[h] || in_plic[h] || in_dma[h]) {
                 io_rhart = io_rhart | (h as 3);
             }
-            if c_dmem_wen[h] && (in_clint_w[h] || in_uart_w[h] || in_plic_w[h]) {
+            if c_dmem_wen[h] && (in_clint_w[h] || in_uart_w[h] || in_plic_w[h] || in_dma_w[h]) {
                 io_whart = io_whart | (h as 3);
                 io_wstrb = io_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
             }
@@ -1504,6 +1820,8 @@ pub module heliodor_soc_smp #(
             {56'd0, uart_rdata} << {c_dmem_addr[h][2:0], 3'd0}
         : if in_plic[h] ?
             plic_rdata
+        : if in_dma[h] ?
+            dma_rdata
         : if in_imsic[h] ?
             64'd0
         : if in_dm[h] ?

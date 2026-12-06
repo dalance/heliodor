@@ -1,0 +1,261 @@
+// The SoC's DMA engine (dma_engine, behind io_axi_mux on the I/O path)
+// against the bare-metal programs of test/dma: dma_ops.S checks every op,
+// the counters, the wire and MSI completions and the errors on one hart;
+// dma_coh.S the coherence of DMA reads with a hart's writes and of DMA
+// writes with harts polling a flag, on 2 and 4 harts; dma_bw.S prints
+// bandwidth and latency.
+
+package dma_tb_pkg {
+    import io_tb_pkg::*;
+
+    const OKAY: logic<2> = 2'b00;
+    const INCR: logic<2> = 2'b01;
+
+    function wait_op (
+        n: input logic<64>,
+    ) -> IoOp {
+        return IoOp'{kind: OpKind::WAIT, id: 0, addr: 0, len: 0, size: 0, burst: 0, strb: 0, tag: 0, val: n, resp: 0, chk: 0, nowait: 0};
+    }
+
+    // Traffic of the external master next to the engine's, on lines
+    // dma_ops.S leaves alone.
+    const SLV_N  : u32           = 16;
+    const SLV_OPS: IoOp [SLV_N] = '{
+        wait_op(64'd1500),
+        wr(4'd1, 40'h8006_0000, 8'd15, 3'd3, INCR, 8'hff, 32'he1e1_e1e1, 64'd0, OKAY),
+        wr(4'd2, 40'h8006_0100, 8'd7, 3'd3, INCR, 8'hff, 32'he2e2_e2e2, 64'd0, OKAY),
+        fence(),
+        rd(4'd3, 40'h8006_0000, 8'd15, 3'd3, INCR, 32'he1e1_e1e1, OKAY, 1'b1),
+        rd(4'd1, 40'h8006_0100, 8'd7, 3'd3, INCR, 32'he2e2_e2e2, OKAY, 1'b1),
+        fence(),
+        wait_op(64'd3000),
+        wr(4'd4, 40'h8006_0000, 8'd31, 3'd3, INCR, 8'hff, 32'he3e3_e3e3, 64'd0, OKAY),
+        rd(4'd5, 40'h8006_0100, 8'd7, 3'd3, INCR, 32'he2e2_e2e2, OKAY, 1'b1),
+        fence(),
+        rd(4'd6, 40'h8006_0000, 8'd31, 3'd3, INCR, 32'he3e3_e3e3, OKAY, 1'b1),
+        fence(),
+        OP_END,
+        OP_END,
+        OP_END
+    };
+}
+
+module dma_harness #(
+    param N_HARTS : u32                   = 1                     ,
+    param DRAM_HEX: string                = "test/dma/dma_ops.hex",
+    param IO_SLV  : bit                   = 1'b0                  ,
+    param CFG     : axi4_tb_pkg::SlaveCfg = axi4_tb_pkg::FIXED    ,
+    param CORE    : soc_pkg::CoreSel      = tb_core_sel::CORE_W2  ,
+) (
+    clk     : input  clock    ,
+    rst     : input  reset    ,
+    o_pass  : output logic    ,
+    o_fail  : output logic    ,
+    o_cycles: output logic<64>,
+) {
+    inst u_h: boot_soc_harness #(
+        N_HARTS    : N_HARTS                        ,
+        DRAM_HEX   : DRAM_HEX                       ,
+        ROM_EN     : 1'b0                           ,
+        PMA_N      : tb_platform_pkg::MAP_AIA_DMA_N ,
+        PMA_REGIONS: tb_platform_pkg::MAP_AIA_DMA   ,
+        RESET_PC   : 64'h8000_0000                  ,
+        PASS_BY_X3 : 1'b0                           ,
+        TOHOST_PA  : 64'h8000_3000                  ,
+        CORE       : CORE                           ,
+        AXI_CFG    : CFG                            ,
+        IRQ_ARCH   : soc_pkg::IrqArch::AIA          ,
+        IO_SLOTS   : 4                              ,
+        IO_SLV     : IO_SLV                         ,
+        IO_N       : dma_tb_pkg::SLV_N              ,
+        IO_OPS     : dma_tb_pkg::SLV_OPS            ,
+        DMA_EN     : 1'b1                           ,
+    ) (
+        clk             ,
+        rst             ,
+        o_pass          ,
+        o_fail          ,
+        o_x3     : _    ,
+        o_cycles        ,
+        o_instret: _    ,
+        o_last_pc: _    ,
+        o_ret_cnt: _    ,
+        o_traps  : _    ,
+    );
+}
+
+#[test(test_dma_ops)]
+module test_dma_ops {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: dma_harness (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_dma_ops: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_dma_ops: wrong value, status, trap, checker or timeout");
+        $finish ();
+    }
+}
+
+// The same with the external slave port's master running next to the
+// engine through io_axi_mux, and a stalling DRAM slave.
+#[test(test_dma_ops_slv)]
+module test_dma_ops_slv {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: dma_harness #(
+        IO_SLV: 1'b1                     ,
+        CFG   : axi4_tb_pkg::BACKPRESSURE,
+    ) (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_dma_ops_slv: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_dma_ops_slv: wrong value, status, response, trap, checker or timeout");
+        $finish ();
+    }
+}
+
+#[test(test_dma_coh_2hart)]
+module test_dma_coh_2hart {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: dma_harness #(
+        N_HARTS : 2                      ,
+        DRAM_HEX: "test/dma/dma_coh2.hex",
+    ) (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_dma_coh_2hart: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_dma_coh_2hart: stale or decreasing data, trap, checker or timeout");
+        $finish ();
+    }
+}
+
+#[test(test_dma_coh_4hart)]
+module test_dma_coh_4hart {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: dma_harness #(
+        N_HARTS : 4                      ,
+        DRAM_HEX: "test/dma/dma_coh4.hex",
+    ) (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_dma_coh_4hart: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_dma_coh_4hart: stale or decreasing data, trap, checker or timeout");
+        $finish ();
+    }
+}
+
+// Prints the bandwidth and latency cases of dma_bw.S (UART lines).
+#[test(test_dma_bw)]
+#[ignore]
+module test_dma_bw {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var pass  : logic    ;
+    var fail  : logic    ;
+    var cycles: logic<64>;
+
+    inst h: dma_harness #(
+        N_HARTS : 2                     ,
+        DRAM_HEX: "test/dma/dma_bw.hex" ,
+    ) (
+        clk             ,
+        rst             ,
+        o_pass  : pass  ,
+        o_fail  : fail  ,
+        o_cycles: cycles,
+    );
+
+    initial {
+        rst.assert(clk);
+        for _i in 0..300 {
+            clk.next(10000);
+            if pass || fail {
+                break;
+            }
+        }
+        clk.next(10);
+        $display("test_dma_bw: cycles=%d pass=%b fail=%b", cycles, pass, fail);
+        $assert (pass, "test_dma_bw: status, trap, checker or timeout");
+        $finish ();
+    }
+}

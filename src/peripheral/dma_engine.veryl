@@ -1,0 +1,915 @@
+/// A DMA engine for the I/O path: NCH channels that run linked lists of
+/// descriptors through one AXI4 master (64-bit data, PALEN-bit address).
+/// Built to load the I/O path and measure it: copy, fill, strided and
+/// random line traffic, with byte, cycle and latency counters.
+///
+/// # Registers
+///
+/// A 4 KiB S page at offset 0 and a 4 KiB M page at offset 0x1000 (the M
+/// page holds what only M sets; PMP hides it from S). Channel c's block is
+/// at 0x100 * c in each page. Every register is 64 bits; byte strobes
+/// apply, so 32-bit halves can be written alone. Reserved offsets read 0.
+///
+/// S page, per channel:
+///
+/// | Offset | Name     | Access | Meaning |
+/// |--------|----------|--------|---------|
+/// | 0x00   | CTRL     | RW     | [0] START (write 1 while idle: clears STATUS and the counters, runs the list at DESC; reads 0), [1] IE (wire interrupt), [2] MSIE (MSI on stop) |
+/// | 0x08   | STATUS   | R/W1C  | [0] BUSY, [1] DONE (W1C), [2] ERR (W1C), [5:4] the error's AXI response, [10:8] its place: 0 descriptor fetch, 1 read, 2 write, 3 MSI, 4 bad descriptor |
+/// | 0x10   | DESC     | RW     | the first descriptor (64-byte aligned); while busy, reads the current one |
+/// | 0x18   | MAXOUT   | RW     | requests in flight, 1 to MAXO (0 counts as 1, larger as MAXO); reset MAXO |
+/// | 0x20   | MSIADDR  | RW     | MSI address |
+/// | 0x28   | MSIDATA  | RW     | [31:0] MSI data |
+/// | 0x30   | ERRADDR  | R      | the address of the access that failed |
+/// | 0x40   | BYTES    | R      | bytes moved (a request's bytes once it completes) |
+/// | 0x48   | CYCLES   | R      | cycles busy |
+/// | 0x50   | REQS     | R      | requests completed |
+/// | 0x58   | LATSUM   | R      | sum of request latencies |
+/// | 0x60   | LATMAX   | R      | largest request latency |
+/// | 0x68   | XWAIT    | R      | cycles waiting for address translation |
+///
+/// M page, per channel: 0x00 DEVID ([DID_W-1:0], reset the channel number),
+/// 0x08 PASID ([7:0] PASID, [8] PV). They ride on AxUSER as {pv, pid, did}.
+///
+/// # Descriptors
+///
+/// A descriptor is one 64-byte aligned line, eight dwords: NEXT (the next
+/// descriptor, 0 ends the list), CTRL, SRC, DST, LEN, STRIDE, PATTERN, SEED.
+/// CTRL: [1:0] op, [4] DIR, [9:8] log2 of ELEM / 8 (ELEM 8 to 64 bytes),
+/// [21:16] WIN, [63:32] COUNT.
+///
+/// - op 0, copy: LEN bytes from SRC to DST (all three multiples of 8)
+/// - op 1, fill: LEN bytes of PATTERN at DST (multiples of 8)
+/// - op 2, stride: COUNT elements of ELEM bytes; DIR 0 reads SRC + i *
+///   STRIDE and writes DST + i * ELEM, DIR 1 reads SRC + i * ELEM and writes
+///   DST + i * STRIDE (SRC, DST and STRIDE multiples of ELEM)
+/// - op 3, random: COUNT line accesses at lines chosen by a 32-bit LFSR
+///   (seeded by SEED, 0 as 1) in a window of 2^WIN lines from SRC (DIR 0,
+///   reads, data dropped) or DST (DIR 1, writes of PATTERN)
+///
+/// A descriptor that breaks these rules stops the channel with place 4.
+///
+/// # Requests
+///
+/// A request is one AXI burst inside a line, or a copy's read and write
+/// (both inside a line): copies are cut at the line boundaries of both
+/// sides. Requests of a channel issue and complete in order (one AXI ID per
+/// channel); the channel keeps up to MAXOUT in flight and fetches the next
+/// descriptor once every request of the current one has completed. A
+/// request's latency runs from its first address handshake to its last
+/// response (the last R of a read, the B of a write).
+///
+/// # Stop
+///
+/// The channel stops at the end of the list or at the first error
+/// response; after an error it issues nothing new and waits for what is in
+/// flight. Then, with MSIE, it writes MSIDATA to MSIADDR (one 4-byte beat,
+/// after every earlier write has completed), and sets DONE (no error) or
+/// ERR. The wire interrupt is IE && (DONE || ERR).
+pub module dma_engine #(
+    param NCH   : u32 = 2                            ,
+    param MAXO  : u32 = 4                            ,
+    param ID_W  : u32 = 4                            ,
+    param DID_W : u32 = 8                            ,
+    const USER_W: u32 = 1 + 8 + DID_W                ,
+    const CW    : u32 = if NCH >= 2 ? $clog2(NCH) : 1,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    // Register port: a write of the strobed bytes at i_waddr, the dword at
+    // i_raddr (offsets in the 8 KiB window).
+    i_wen  : input  logic    ,
+    i_waddr: input  logic<13>,
+    i_wdata: input  logic<64>,
+    i_wstrb: input  logic<8> ,
+    i_raddr: input  logic<13>,
+    o_rdata: output logic<64>,
+
+    // A channel's request waits for address translation.
+    i_xwait: input  logic<NCH>,
+    o_irq  : output logic<NCH>,
+
+    // AXI4 master.
+    o_awvalid: output logic              ,
+    i_awready: input  logic              ,
+    o_awid   : output logic      <ID_W>  ,
+    o_awaddr : output pma_pkg::Pa        ,
+    o_awlen  : output logic      <8>     ,
+    o_awsize : output logic      <3>     ,
+    o_awburst: output logic      <2>     ,
+    o_awuser : output logic      <USER_W>,
+    o_wvalid : output logic              ,
+    i_wready : input  logic              ,
+    o_wdata  : output logic      <64>    ,
+    o_wstrb  : output logic      <8>     ,
+    o_wlast  : output logic              ,
+    i_bvalid : input  logic              ,
+    o_bready : output logic              ,
+    i_bid    : input  logic      <ID_W>  ,
+    i_bresp  : input  logic      <2>     ,
+    o_arvalid: output logic              ,
+    i_arready: input  logic              ,
+    o_arid   : output logic      <ID_W>  ,
+    o_araddr : output pma_pkg::Pa        ,
+    o_arlen  : output logic      <8>     ,
+    o_arsize : output logic      <3>     ,
+    o_arburst: output logic      <2>     ,
+    o_aruser : output logic      <USER_W>,
+    i_rvalid : input  logic              ,
+    o_rready : output logic              ,
+    i_rid    : input  logic      <ID_W>  ,
+    i_rdata  : input  logic      <64>    ,
+    i_rresp  : input  logic      <2>     ,
+    i_rlast  : input  logic              ,
+) {
+    // The requesting channel at or after r, cyclically.
+    function rr_pick (
+        req: input logic<NCH>,
+        r  : input logic<CW> ,
+    ) -> logic<CW> {
+        var p: logic<CW>;
+        var i: u32      ;
+        p = '0;
+        for k in 0..NCH {
+            i = r as u32 + NCH - 1 - k;
+            if i >= NCH {
+                i -= NCH;
+            }
+            if req[i] {
+                p = i as CW;
+            }
+        }
+        return p;
+    }
+
+    var now: logic<32>;
+    always_ff (clk, rst) {
+        if_reset {
+            now = 32'd0;
+        } else {
+            now = now + 32'd1;
+        }
+    }
+
+    var ch_rdata : logic      <64>     [NCH];
+    var ch_ar_req: logic      <NCH>         ;
+    var ch_araddr: pma_pkg::Pa         [NCH];
+    var ch_arlen : logic      <8>      [NCH];
+    var ch_aw_req: logic      <NCH>         ;
+    var ch_awaddr: pma_pkg::Pa         [NCH];
+    var ch_awlen : logic      <8>      [NCH];
+    var ch_awsize: logic      <3>      [NCH];
+    var ch_wdata : logic      <64>     [NCH];
+    var ch_wstrb : logic      <8>      [NCH];
+    var ch_user  : logic      <USER_W> [NCH];
+
+    // AR: one channel's request is presented until the slave takes it.
+    var ar_v     : logic    ;
+    var ar_c     : logic<CW>;
+    var ar_r     : logic<CW>; // the channel after the last one served
+    var ar_pick  : logic    ;
+    var ar_pick_c: logic<CW>;
+    assign ar_pick   = ch_ar_req != '0;
+    assign ar_pick_c = rr_pick(ch_ar_req, ar_r);
+    let ar_hs: logic = ar_v && i_arready;
+    assign o_arvalid = ar_v;
+    assign o_arid    = ar_c as ID_W;
+    assign o_araddr  = ch_araddr[ar_c];
+    assign o_arlen   = ch_arlen[ar_c];
+    assign o_arsize  = 3'd3;
+    assign o_arburst = 2'b01;
+    assign o_aruser  = ch_user[ar_c];
+    always_ff (clk, rst) {
+        if_reset {
+            ar_v = 1'b0;
+            ar_c = '0;
+            ar_r = '0;
+        } else if !ar_v {
+            if ar_pick {
+                ar_v = 1'b1;
+                ar_c = ar_pick_c;
+                ar_r = if ar_pick_c == (NCH - 1) as CW ? '0 : ar_pick_c + 1;
+            }
+        } else if ar_hs {
+            ar_v = 1'b0;
+        }
+    }
+
+    // AW and W: a channel's AW, then its W beats; the next AW may follow
+    // the last beat at once.
+    const WS_IDLE  : logic<2>  = 2'd0;
+    const WS_AW    : logic<2>  = 2'd1;
+    const WS_W     : logic<2>  = 2'd2;
+    var   ws       : logic<2> ;
+    var   aw_c     : logic<CW>;
+    var   aw_r     : logic<CW>;
+    var   w_beat   : logic<3> ;
+    var   w_len    : logic<3> ;
+    var   aw_pick  : logic    ;
+    var   aw_pick_c: logic<CW>;
+    assign aw_pick   = ch_aw_req != '0;
+    assign aw_pick_c = rr_pick(ch_aw_req, aw_r);
+    let aw_hs: logic = ws == WS_AW && i_awready;
+    let w_hs : logic = ws == WS_W && i_wready;
+    let w_end: logic = w_hs && w_beat == w_len;
+    let aw_ld: logic = (ws == WS_IDLE || w_end) && aw_pick;
+    assign o_awvalid = ws == WS_AW;
+    assign o_awid    = aw_c as ID_W;
+    assign o_awaddr  = ch_awaddr[aw_c];
+    assign o_awlen   = ch_awlen[aw_c];
+    assign o_awsize  = ch_awsize[aw_c];
+    assign o_awburst = 2'b01;
+    assign o_awuser  = ch_user[aw_c];
+    assign o_wvalid  = ws == WS_W;
+    assign o_wdata   = ch_wdata[aw_c];
+    assign o_wstrb   = ch_wstrb[aw_c];
+    assign o_wlast   = w_beat == w_len;
+    always_ff (clk, rst) {
+        if_reset {
+            ws     = WS_IDLE;
+            aw_c   = '0;
+            aw_r   = '0;
+            w_beat = 3'd0;
+            w_len  = 3'd0;
+        } else if aw_ld {
+            ws   = WS_AW;
+            aw_c = aw_pick_c;
+            aw_r = if aw_pick_c == (NCH - 1) as CW ? '0 : aw_pick_c + 1;
+        } else if aw_hs {
+            ws     = WS_W;
+            w_beat = 3'd0;
+            w_len  = ch_awlen[aw_c][2:0];
+        } else if w_end {
+            ws = WS_IDLE;
+        } else if w_hs {
+            w_beat = w_beat + 3'd1;
+        }
+    }
+
+    assign o_rready = 1'b1;
+    assign o_bready = 1'b1;
+
+    for c in 0..NCH :g_ch {
+        inst u_ch: dma_chan #(
+            CH   : c    ,
+            MAXO : MAXO ,
+            DID_W: DID_W,
+        ) (
+            clk                                        ,
+            rst                                        ,
+            i_wen    : i_wen && i_waddr[11:8] == c as 4,
+            i_wm     : i_waddr[12]                     ,
+            i_woff   : i_waddr[7:3]                    ,
+            i_wdata                                    ,
+            i_wstrb                                    ,
+            i_rm     : i_raddr[12]                     ,
+            i_roff   : i_raddr[7:3]                    ,
+            o_rdata  : ch_rdata[c]                     ,
+            i_now    : now                             ,
+            i_xwait  : i_xwait[c]                      ,
+            o_ar_req : ch_ar_req[c]                    ,
+            o_araddr : ch_araddr[c]                    ,
+            o_arlen  : ch_arlen[c]                     ,
+            i_ar_pend: ar_v && ar_c == c as CW,
+            i_ar_hs  : ar_hs && ar_c == c as CW,
+            o_aw_req : ch_aw_req[c]                    ,
+            o_awaddr : ch_awaddr[c]                    ,
+            o_awlen  : ch_awlen[c]                     ,
+            o_awsize : ch_awsize[c]                    ,
+            i_aw_pend: ws == WS_AW && aw_c == c as CW,
+            i_aw_hs  : aw_hs && aw_c == c as CW,
+            i_wbeat  : w_beat                          ,
+            o_wdata  : ch_wdata[c]                     ,
+            o_wstrb  : ch_wstrb[c]                     ,
+            i_r_v    : i_rvalid && i_rid == c as ID_W,
+            i_r_data : i_rdata                         ,
+            i_r_resp : i_rresp                         ,
+            i_r_last : i_rlast                         ,
+            i_b_v    : i_bvalid && i_bid == c as ID_W,
+            i_b_resp : i_bresp                         ,
+            o_user   : ch_user[c]                      ,
+            o_irq    : o_irq[c]                        ,
+        );
+    }
+    assign o_rdata = if i_raddr[11:8] <: NCH ? ch_rdata[i_raddr[11:8] as CW] : 64'd0;
+}
+
+/// One channel of dma_engine (see there for the registers and the
+/// descriptors). The requests of a descriptor share a kind: read then
+/// write (copy, stride), read only, or write only (fill, random writes).
+/// An entry moves through counts in order: waiting for its AR, reading,
+/// waiting for its AW, waiting for its B.
+module dma_chan #(
+    param CH    : u32 = 0                              ,
+    param MAXO  : u32 = 4                              ,
+    param DID_W : u32 = 8                              ,
+    const USER_W: u32 = 1 + 8 + DID_W                  ,
+    const EW    : u32 = if MAXO >= 2 ? $clog2(MAXO) : 1,
+    const NW    : u32 = $clog2(MAXO + 1)               ,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    i_wen  : input  logic    ,
+    i_wm   : input  logic    ,
+    i_woff : input  logic<5> ,
+    i_wdata: input  logic<64>,
+    i_wstrb: input  logic<8> ,
+    i_rm   : input  logic    ,
+    i_roff : input  logic<5> ,
+    o_rdata: output logic<64>,
+
+    i_now  : input logic<32>,
+    i_xwait: input logic    ,
+
+    // The AR this channel wants (stable until i_ar_hs once the engine
+    // presents it, i_ar_pend).
+    o_ar_req : output logic         ,
+    o_araddr : output pma_pkg::Pa   ,
+    o_arlen  : output logic      <8>,
+    i_ar_pend: input  logic         ,
+    i_ar_hs  : input  logic         ,
+    // The AW, likewise, and the data of W beat i_wbeat of the last AW taken.
+    o_aw_req : output logic          ,
+    o_awaddr : output pma_pkg::Pa    ,
+    o_awlen  : output logic      <8> ,
+    o_awsize : output logic      <3> ,
+    i_aw_pend: input  logic          ,
+    i_aw_hs  : input  logic          ,
+    i_wbeat  : input  logic      <3> ,
+    o_wdata  : output logic      <64>,
+    o_wstrb  : output logic      <8> ,
+    // This channel's R beats and Bs.
+    i_r_v   : input logic    ,
+    i_r_data: input logic<64>,
+    i_r_resp: input logic<2> ,
+    i_r_last: input logic    ,
+    i_b_v   : input logic    ,
+    i_b_resp: input logic<2> ,
+
+    o_user: output logic<USER_W>,
+    o_irq : output logic        ,
+) {
+    // Phases.
+    const P_IDLE : logic<3> = 3'd0;
+    const P_FREQ : logic<3> = 3'd1; // the descriptor's AR
+    const P_FDAT : logic<3> = 3'd2; // its R beats
+    const P_DEC  : logic<3> = 3'd3; // checks it, sets up the generator
+    const P_RUN  : logic<3> = 3'd4;
+    const P_DRAIN: logic<3> = 3'd5; // stopped by an error, waits for what is in flight
+    const P_MSIQ : logic<3> = 3'd6; // the MSI's AW and W
+    const P_MSIB : logic<3> = 3'd7; // its B
+
+    // Request kinds.
+    const K_RW: logic<2> = 2'd0;
+    const K_R : logic<2> = 2'd1;
+    const K_W : logic<2> = 2'd2;
+
+    // Error places.
+    const E_FETCH: logic<3> = 3'd0;
+    const E_READ : logic<3> = 3'd1;
+    const E_WRITE: logic<3> = 3'd2;
+    const E_MSI  : logic<3> = 3'd3;
+    const E_DESC : logic<3> = 3'd4;
+
+    function inc (
+        p: input logic<EW>,
+    ) -> logic<EW> {
+        return if p == (MAXO - 1) as EW ? '0 : p + 1;
+    }
+
+    function wmerge (
+        a   : input logic<64>,
+        d   : input logic<64>,
+        strb: input logic<8> ,
+    ) -> logic<64> {
+        var m: logic<64>;
+        for b in 0..8 {
+            m[b * 8+:8] = if strb[b] ? d[b * 8+:8] : a[b * 8+:8];
+        }
+        return m;
+    }
+
+    // Registers.
+    var r_ie     : logic             ;
+    var r_msie   : logic             ;
+    var r_done   : logic             ;
+    var r_err    : logic             ;
+    var r_eresp  : logic      <2>    ;
+    var r_ewhere : logic      <3>    ;
+    var r_eaddr  : pma_pkg::Pa       ;
+    var r_desc   : pma_pkg::Pa       ;
+    var r_maxout : logic      <64>   ;
+    var r_msiaddr: logic      <64>   ;
+    var r_msidata: logic      <32>   ;
+    var r_bytes  : logic      <64>   ;
+    var r_cycles : logic      <64>   ;
+    var r_reqs   : logic      <64>   ;
+    var r_latsum : logic      <64>   ;
+    var r_latmax : logic      <32>   ;
+    var r_xwait  : logic      <64>   ;
+    var r_devid  : logic      <DID_W>;
+    var r_pasid  : logic      <9>    ;
+
+    var ph  : logic      <3>;
+    var stop: logic         ; // an error in this run
+    var cur : pma_pkg::Pa   ; // the current descriptor
+
+    // The descriptor.
+    var d_next  : pma_pkg::Pa    ;
+    var d_ctrl  : logic      <64>;
+    var d_src   : pma_pkg::Pa    ;
+    var d_dst   : pma_pkg::Pa    ;
+    var d_len   : logic      <64>;
+    var d_stride: pma_pkg::Pa    ;
+    var d_pat   : logic      <64>;
+    var d_seed  : logic      <32>;
+    var fb      : logic      <3> ;
+
+    // The generator.
+    var knd   : logic      <2> ;
+    var g_op  : logic      <2> ;
+    var g_dir : logic          ;
+    var g_esz : logic      <7> ; // ELEM in bytes
+    var g_mask: logic      <32>; // window lines - 1
+    var g_src : pma_pkg::Pa    ;
+    var g_dst : pma_pkg::Pa    ;
+    var g_left: logic      <64>; // bytes (copy, fill) or elements
+    var g_lfsr: logic      <32>;
+
+    // Entries.
+    var e_src: pma_pkg::Pa     [MAXO]    ;
+    var e_dst: pma_pkg::Pa     [MAXO]    ;
+    var e_bts: logic      <4>  [MAXO]    ; // beats
+    var e_ts : logic      <32> [MAXO]    ;
+    var e_dat: logic      <64> [MAXO * 8];
+    var tl   : logic      <EW>           ; // next to allocate
+    var ar_p : logic      <EW>           ;
+    var rd_p : logic      <EW>           ;
+    var aw_p : logic      <EW>           ;
+    var b_p  : logic      <EW>           ;
+    var rb   : logic      <3>            ;
+    var w_e  : logic      <EW>           ; // the entry of the last AW taken
+    var w_msi: logic                     ; // the last AW taken was the MSI
+    var n_q  : logic      <NW>           ;
+    var n_ar : logic      <NW>           ;
+    var n_rd : logic      <NW>           ;
+    var n_aw : logic      <NW>           ;
+    var n_b  : logic      <NW>           ;
+
+    let kmax: logic<NW> = if r_maxout == 64'd0 ? 1 as NW : if r_maxout >= MAXO as 64 ? MAXO as NW : r_maxout[NW - 1:0];
+
+    // The next request of the generator.
+    var c_n   : logic      <7> ; // bytes
+    var c_src : pma_pkg::Pa    ;
+    var c_dst : pma_pkg::Pa    ;
+    var n_src : pma_pkg::Pa    ;
+    var n_dst : pma_pkg::Pa    ;
+    var n_lft : logic      <64>;
+    var n_lfs : logic      <32>;
+    let s_room: logic      <7>  = 7'd64 - {1'b0, g_src[5:0]};
+    let d_room: logic      <7>  = 7'd64 - {1'b0, g_dst[5:0]};
+    let ra    : pma_pkg::Pa     = (if g_dir ? g_dst : g_src) + ({8'd0, g_lfsr & g_mask} << 6);
+    always_comb {
+        c_n   = 7'd64;
+        c_src = g_src;
+        c_dst = g_dst;
+        n_src = g_src;
+        n_dst = g_dst;
+        n_lft = g_left - 64'd1;
+        n_lfs = g_lfsr;
+        case g_op {
+            2'd0: {
+                c_n = if s_room <: d_room ? s_room : d_room;
+                if g_left <: {57'd0, c_n} {
+                    c_n = g_left[6:0];
+                }
+                n_src = g_src + {33'd0, c_n};
+                n_dst = g_dst + {33'd0, c_n};
+                n_lft = g_left - {57'd0, c_n};
+            }
+            2'd1: {
+                c_n = d_room;
+                if g_left <: {57'd0, c_n} {
+                    c_n = g_left[6:0];
+                }
+                n_dst = g_dst + {33'd0, c_n};
+                n_lft = g_left - {57'd0, c_n};
+            }
+            2'd2: {
+                c_n   = g_esz;
+                n_src = g_src + (if g_dir ? {33'd0, g_esz} : d_stride);
+                n_dst = g_dst + (if g_dir ? d_stride : {33'd0, g_esz});
+            }
+            default: {
+                c_src = ra;
+                c_dst = ra;
+                n_lfs = (g_lfsr >> 1) ^ (if g_lfsr[0] ? 32'h8020_0003 : 32'd0);
+            }
+        }
+    }
+
+    let alloc: logic = ph == P_RUN && g_left != 64'd0 && n_q <: kmax;
+
+    // The descriptor's checks.
+    let dc_op : logic<2> = d_ctrl[1:0];
+    let dc_esz: logic<7> = 7'd8 << d_ctrl[9:8];
+    let dc_em7: logic<7> = dc_esz - 7'd1;
+    let dc_em : logic<6> = dc_em7[5:0];
+    let dc_win: logic<6> = d_ctrl[21:16];
+    let dc_bad: logic    = d_ctrl[3:2] != 2'd0
+        || (case dc_op {
+            2'd0   : ((d_src | d_dst | d_len[39:0]) & 40'h7) != 40'd0,
+            2'd1   : ((d_dst | d_len[39:0]) & 40'h7) != 40'd0,
+            2'd2   : ((d_src[5:0] | d_dst[5:0] | d_stride[5:0]) & dc_em) != 6'd0,
+            default: (if d_ctrl[4] ? d_dst[5:0] : d_src[5:0]) != 6'd0 || dc_win >: 6'd26,
+        });
+
+    // AR and AW.
+    assign o_ar_req = ph == P_FREQ || (ph == P_RUN && n_ar != '0);
+    assign o_araddr = if ph == P_FREQ ? cur : e_src[ar_p];
+    assign o_arlen  = if ph == P_FREQ ? 8'd7 : {4'd0, e_bts[ar_p] - 4'd1};
+    assign o_aw_req = ph == P_MSIQ || (ph == P_RUN && n_aw != '0);
+    assign o_awaddr = if ph == P_MSIQ ? r_msiaddr[pma_pkg::PALEN - 1:0] : e_dst[aw_p];
+    assign o_awlen  = if ph == P_MSIQ ? 8'd0 : {4'd0, e_bts[aw_p] - 4'd1};
+    assign o_awsize = if ph == P_MSIQ ? 3'd2 : 3'd3;
+    assign o_wdata  = if w_msi ? {r_msidata, r_msidata} : if knd == K_W ? d_pat : e_dat[{w_e, i_wbeat}];
+    assign o_wstrb  = if !w_msi ? 8'hff : if r_msiaddr[2] ? 8'hf0 : 8'h0f;
+    assign o_user   = {r_pasid[8], r_pasid[7:0], r_devid};
+    assign o_irq    = r_ie && (r_done || r_err);
+
+    // Responses.
+    let r_ent : logic     = i_r_v && ph != P_FDAT;
+    let r_eend: logic     = r_ent && i_r_last;
+    let b_ent : logic     = i_b_v && ph != P_MSIB;
+    let ar_ent: logic     = i_ar_hs && ph != P_FREQ;
+    let aw_ent: logic     = i_aw_hs && ph != P_MSIQ;
+    let ret_v : logic     = b_ent || (r_eend && knd == K_R);
+    let ret_e : logic<EW> = if b_ent ? b_p : rd_p;
+    let lat   : logic<32> = i_now - e_ts[ret_e];
+
+    // The first error of the run.
+    var ev_v    : logic         ;
+    var ev_resp : logic      <2>;
+    var ev_where: logic      <3>;
+    var ev_addr : pma_pkg::Pa   ;
+    always_comb {
+        ev_v     = 1'b0;
+        ev_resp  = 2'b00;
+        ev_where = E_FETCH;
+        ev_addr  = cur;
+        if ph == P_DEC && dc_bad {
+            ev_v     = 1'b1;
+            ev_where = E_DESC;
+        }
+        if i_r_v && i_r_resp != 2'b00 {
+            ev_v     = 1'b1;
+            ev_resp  = i_r_resp;
+            ev_where = if ph == P_FDAT ? E_FETCH : E_READ;
+            ev_addr  = if ph == P_FDAT ? cur : e_src[rd_p];
+        }
+        if i_b_v && i_b_resp != 2'b00 {
+            ev_v     = 1'b1;
+            ev_resp  = i_b_resp;
+            ev_where = if ph == P_MSIB ? E_MSI : E_WRITE;
+            ev_addr  = if ph == P_MSIB ? r_msiaddr[pma_pkg::PALEN - 1:0] : e_dst[b_p];
+        }
+    }
+
+    let wm_desc : logic<64> = wmerge(r_desc as 64, i_wdata, i_wstrb);
+    let wm_msid : logic<64> = wmerge({32'd0, r_msidata}, i_wdata, i_wstrb);
+    let wm_devid: logic<64> = wmerge(r_devid as 64, i_wdata, i_wstrb);
+    let wm_pasid: logic<64> = wmerge({55'd0, r_pasid}, i_wdata, i_wstrb);
+    let start   : logic     = i_wen && !i_wm && i_woff == 5'd0 && i_wstrb[0] && i_wdata[0] && ph == P_IDLE;
+    let drained : logic     = n_rd == '0 && n_b == '0 && !i_ar_pend && !i_aw_pend;
+    let run_end : logic     = ph == P_RUN && g_left == 64'd0 && n_q == '0;
+    // The list ends, or the run stops: the MSI, or idle.
+    let fin: logic = (start && r_desc[pma_pkg::PALEN - 1:6] == '0) || (run_end && d_next[pma_pkg::PALEN - 1:6] == '0)
+        || (ph == P_DRAIN && drained);
+
+    always_ff (clk, rst) {
+        if_reset {
+            r_ie      = 1'b0;
+            r_msie    = 1'b0;
+            r_done    = 1'b0;
+            r_err     = 1'b0;
+            r_eresp   = 2'b00;
+            r_ewhere  = 3'd0;
+            r_eaddr   = '0;
+            r_desc    = '0;
+            r_maxout  = MAXO as 64;
+            r_msiaddr = 64'd0;
+            r_msidata = 32'd0;
+            r_bytes   = 64'd0;
+            r_cycles  = 64'd0;
+            r_reqs    = 64'd0;
+            r_latsum  = 64'd0;
+            r_latmax  = 32'd0;
+            r_xwait   = 64'd0;
+            r_devid   = CH as DID_W;
+            r_pasid   = 9'd0;
+            ph        = P_IDLE;
+            stop      = 1'b0;
+            cur       = '0;
+            d_next    = '0;
+            d_ctrl    = 64'd0;
+            d_src     = '0;
+            d_dst     = '0;
+            d_len     = 64'd0;
+            d_stride  = '0;
+            d_pat     = 64'd0;
+            d_seed    = 32'd0;
+            fb        = 3'd0;
+            knd       = K_RW;
+            g_op      = 2'd0;
+            g_dir     = 1'b0;
+            g_esz     = 7'd8;
+            g_mask    = 32'd0;
+            g_src     = '0;
+            g_dst     = '0;
+            g_left    = 64'd0;
+            g_lfsr    = 32'd1;
+            tl        = '0;
+            ar_p      = '0;
+            rd_p      = '0;
+            aw_p      = '0;
+            b_p       = '0;
+            rb        = 3'd0;
+            w_e       = '0;
+            w_msi     = 1'b0;
+            n_q       = '0;
+            n_ar      = '0;
+            n_rd      = '0;
+            n_aw      = '0;
+            n_b       = '0;
+        } else {
+            // Register writes.
+            if i_wen && !i_wm {
+                case i_woff {
+                    5'd0: {
+                        if i_wstrb[0] {
+                            r_ie   = i_wdata[1];
+                            r_msie = i_wdata[2];
+                        }
+                    }
+                    5'd1: {
+                        if i_wstrb[0] {
+                            r_done = r_done && !i_wdata[1];
+                            r_err  = r_err && !i_wdata[2];
+                        }
+                    }
+                    5'd2: {
+                        r_desc = wm_desc[pma_pkg::PALEN - 1:0];
+                    }
+                    5'd3: {
+                        r_maxout = wmerge(r_maxout, i_wdata, i_wstrb);
+                    }
+                    5'd4: {
+                        r_msiaddr = wmerge(r_msiaddr, i_wdata, i_wstrb);
+                    }
+                    5'd5: {
+                        r_msidata = wm_msid[31:0];
+                    }
+                    default: {}
+                }
+            }
+            if i_wen && i_wm {
+                case i_woff {
+                    5'd0: {
+                        r_devid = wm_devid[DID_W - 1:0];
+                    }
+                    5'd1: {
+                        r_pasid = wm_pasid[8:0];
+                    }
+                    default: {}
+                }
+            }
+
+            if ph != P_IDLE {
+                r_cycles = r_cycles + 64'd1;
+                if i_xwait {
+                    r_xwait = r_xwait + 64'd1;
+                }
+            }
+
+            // The generator.
+            if alloc {
+                tl     = inc(tl);
+                g_src  = n_src;
+                g_dst  = n_dst;
+                g_left = n_lft;
+                g_lfsr = n_lfs;
+            }
+
+            // AR and R.
+            if i_ar_hs {
+                if ph == P_FREQ {
+                    ph = P_FDAT;
+                    fb = 3'd0;
+                } else {
+                    ar_p = inc(ar_p);
+                }
+            }
+            if i_r_v && ph == P_FDAT {
+                case fb {
+                    3'd0: {
+                        d_next = i_r_data[pma_pkg::PALEN - 1:0];
+                    }
+                    3'd1: {
+                        d_ctrl = i_r_data;
+                    }
+                    3'd2: {
+                        d_src = i_r_data[pma_pkg::PALEN - 1:0];
+                    }
+                    3'd3: {
+                        d_dst = i_r_data[pma_pkg::PALEN - 1:0];
+                    }
+                    3'd4: {
+                        d_len = i_r_data;
+                    }
+                    3'd5: {
+                        d_stride = i_r_data[pma_pkg::PALEN - 1:0];
+                    }
+                    3'd6: {
+                        d_pat = i_r_data;
+                    }
+                    default: {
+                        d_seed = i_r_data[31:0];
+                    }
+                }
+                fb = fb + 3'd1;
+                if i_r_last {
+                    ph = if stop || i_r_resp != 2'b00 ? P_DRAIN : P_DEC;
+                }
+            }
+            if r_ent {
+                rb = rb + 3'd1;
+                if i_r_last {
+                    rb   = 3'd0;
+                    rd_p = inc(rd_p);
+                }
+            }
+
+            // AW and B.
+            if i_aw_hs {
+                if ph == P_MSIQ {
+                    ph    = P_MSIB;
+                    w_msi = 1'b1;
+                } else {
+                    w_msi = 1'b0;
+                    w_e   = aw_p;
+                    aw_p  = inc(aw_p);
+                }
+            }
+            if b_ent {
+                b_p = inc(b_p);
+            }
+
+            n_q  = n_q + (alloc as NW) - (ret_v as NW);
+            n_ar = n_ar + ((alloc && knd != K_W) as NW) - (ar_ent as NW);
+            n_rd = n_rd + (ar_ent as NW) - (r_eend as NW);
+            n_aw = n_aw + (((alloc && knd == K_W) || (r_eend && knd == K_RW)) as NW) - (aw_ent as NW);
+            n_b  = n_b + (aw_ent as NW) - (b_ent as NW);
+
+            if ret_v {
+                r_bytes  = r_bytes + {57'd0, e_bts[ret_e], 3'd0};
+                r_reqs   = r_reqs + 64'd1;
+                r_latsum = r_latsum + {32'd0, lat};
+                if lat >: r_latmax {
+                    r_latmax = lat;
+                }
+            }
+
+            // The descriptor's set-up.
+            if ph == P_DEC && !dc_bad {
+                ph     = P_RUN;
+                g_op   = dc_op;
+                g_dir  = d_ctrl[4];
+                g_esz  = dc_esz;
+                g_mask = (32'd1 << dc_win) - 32'd1;
+                g_src  = d_src;
+                g_dst  = d_dst;
+                g_left = if dc_op[1] ? {32'd0, d_ctrl[63:32]} : d_len;
+                g_lfsr = if d_seed == 32'd0 ? 32'd1 : d_seed;
+                knd    = case dc_op {
+                    2'd0   : K_RW,
+                    2'd1   : K_W,
+                    2'd2   : K_RW,
+                    default: if d_ctrl[4] ? K_W : K_R,
+                };
+            }
+            if run_end && d_next[pma_pkg::PALEN - 1:6] != '0 {
+                cur = d_next;
+                ph  = P_FREQ;
+            }
+
+            // Errors.
+            if ev_v {
+                if !stop {
+                    r_eresp  = ev_resp;
+                    r_ewhere = ev_where;
+                    r_eaddr  = ev_addr;
+                }
+                stop  = 1'b1;
+                r_err = 1'b1;
+                if ph == P_RUN || ph == P_DEC {
+                    ph = P_DRAIN;
+                }
+            }
+
+            if start {
+                r_done   = 1'b0;
+                r_err    = 1'b0;
+                r_eresp  = 2'b00;
+                r_ewhere = 3'd0;
+                r_eaddr  = '0;
+                r_bytes  = 64'd0;
+                r_cycles = 64'd0;
+                r_reqs   = 64'd0;
+                r_latsum = 64'd0;
+                r_latmax = 32'd0;
+                r_xwait  = 64'd0;
+                stop     = 1'b0;
+                cur      = r_desc;
+                if r_desc[pma_pkg::PALEN - 1:6] != '0 {
+                    ph = P_FREQ;
+                }
+            }
+            // A kind skips some of the pointers: all restart at 0 when
+            // nothing is in flight.
+            if fin || run_end {
+                tl   = '0;
+                ar_p = '0;
+                rd_p = '0;
+                aw_p = '0;
+                b_p  = '0;
+                rb   = 3'd0;
+                n_q  = '0;
+                n_ar = '0;
+                n_rd = '0;
+                n_aw = '0;
+                n_b  = '0;
+            }
+            if fin {
+                if r_msie {
+                    ph = P_MSIQ;
+                } else {
+                    ph     = P_IDLE;
+                    r_done = !(stop && !start) && !ev_v;
+                }
+            }
+            if i_b_v && ph == P_MSIB {
+                ph     = P_IDLE;
+                r_done = !stop && !ev_v;
+            }
+        }
+    }
+
+    // The entries' payload has no reset: an entry is written before use.
+    always_ff (clk) {
+        if alloc {
+            e_src[tl] = c_src;
+            e_dst[tl] = c_dst;
+            e_bts[tl] = c_n[6:3] as 4;
+        }
+        if ar_ent {
+            e_ts[ar_p] = i_now;
+        }
+        if aw_ent && knd == K_W {
+            e_ts[aw_p] = i_now;
+        }
+        if r_ent && knd == K_RW {
+            e_dat[{rd_p, rb}] = i_r_data;
+        }
+    }
+
+    // Register reads.
+    always_comb {
+        o_rdata = 64'd0;
+        if i_rm {
+            case i_roff {
+                5'd0   : o_rdata = r_devid as 64;
+                5'd1   : o_rdata = {55'd0, r_pasid};
+                default: {}
+            }
+        } else {
+            case i_roff {
+                5'd0   : o_rdata = {61'd0, r_msie, r_ie, 1'b0};
+                5'd1   : o_rdata = {53'd0, r_ewhere, 2'b00, r_eresp, 1'b0, r_err, r_done, ph != P_IDLE};
+                5'd2   : o_rdata = (if ph == P_IDLE ? r_desc : cur) as 64;
+                5'd3   : o_rdata = r_maxout;
+                5'd4   : o_rdata = r_msiaddr;
+                5'd5   : o_rdata = {32'd0, r_msidata};
+                5'd6   : o_rdata = r_eaddr as 64;
+                5'd8   : o_rdata = r_bytes;
+                5'd9   : o_rdata = r_cycles;
+                5'd10  : o_rdata = r_reqs;
+                5'd11  : o_rdata = r_latsum;
+                5'd12  : o_rdata = {32'd0, r_latmax};
+                5'd13  : o_rdata = r_xwait;
+                default: {}
+            }
+        }
+    }
+}

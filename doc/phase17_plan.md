@@ -327,6 +327,7 @@ cosim: AIA の map では spike の GEILEN を 1 にする。spike は processor
 
 - 64 ビットのデータ、40 ビットのアドレス。INCR と WRAP を受け、FIXED は SLVERR を返す。AxSIZE は 8 バイト以下。
 - burst を line ごとの操作に分けて I/O スロットへ渡し、結果をつなげて返す。読みの戻りは AXI の規則どおり同じ ID の中で順序を守る (並べ直しの buffer を持ち、ID ごとの順を保つ)。異なる ID の間は追い越してよい。
+- 同じ line への読みは AR の順にデータを取る。先の読みが mem_ctrl に受け付けられるまで、同じ line の後の読みを出さない (2026-12-07、DMA エンジンのコヒーレンスの試験で、同じ line への読みが並んで出ると後の読みが古い値を返すことが見つかった)。
 - 宛先の復号: DRAM は上の経路。IMSIC の窓への 4 バイトの書き込みは MSI として §4.3 の入口へ送る (APLIC、hart の store と同じ arbiter に 3 つ目の送り手として入る)。それ以外の番地 (ROM、他の MMIO、何も無い番地) は DECERR を返す。
 - exclusive access は持たない (EXOKAY を返さないので、仕様どおり失敗として見える)。
 - AxUSER で `{pv, pid[7:0], did[DID_W-1:0]}` を運ぶ。IOMMU が無い構成では使わない。
@@ -345,6 +346,38 @@ cosim: AIA の map では spike の GEILEN を 1 にする。spike は processor
 - 完了の通知: APLIC の割込みソース 1 本 (ワイヤ) と、MSI (アドレスとデータのレジスタを持ち、完了時に書く)。MSI は IOMMU の MSI 変換の検証に使う。
 - device_id はチャネルごとのレジスタ (既定はチャネル番号)、PASID もチャネルごとのレジスタで持つ。実際のデバイスは device_id を自分で選べないが、IOMMU の検証で複数の device context を引くために書けるようにする。M ドメインからだけ書けるように、レジスタ窓の後半を M 専用の別ページに置く (`0x1001_1000`、PMP で S から隠す)。
 - 番地はエンジンから見た IOVA (IOMMU が無い、または Bare なら PA)。エラー (DECERR、SLVERR、IOMMU の fault) はチャネルを止め、状態レジスタに残す。
+
+##### レジスタとディスクリプタ (手順 2 で実装、2026-12-07)
+
+S のページ (`0x1001_0000`) と M のページ (`0x1001_1000`) のどちらも、チャネル c の組は `0x100 * c` に置く。レジスタは全て 64 ビットで、バイトの strobe が効く。予約の番地は 0 を読む。
+
+| オフセット | 名前 | 種類 | 意味 |
+|---|---|---|---|
+| S `0x00` | `CTRL` | RW | [0] START (idle のときに 1 を書くと STATUS とカウンタを消して `DESC` から走る。読むと 0)、[1] IE (ワイヤの割込み)、[2] MSIE (止まったときに MSI) |
+| S `0x08` | `STATUS` | R/W1C | [0] BUSY、[1] DONE (W1C)、[2] ERR (W1C)、[5:4] エラーの AXI 応答、[10:8] エラーの場所 (0 ディスクリプタの読み、1 読み、2 書き、3 MSI、4 不正なディスクリプタ) |
+| S `0x10` | `DESC` | RW | 最初のディスクリプタ (64 バイト境界)。走っている間は今のディスクリプタを読む |
+| S `0x18` | `MAXOUT` | RW | 同時に出す要求の数。0 は 1、`IO_SLOTS` を超える値は `IO_SLOTS` として扱う。リセット値は `IO_SLOTS` |
+| S `0x20` | `MSIADDR` | RW | MSI の番地 |
+| S `0x28` | `MSIDATA` | RW | [31:0] MSI のデータ |
+| S `0x30` | `ERRADDR` | R | 失敗したアクセスの番地 (不正なディスクリプタならその番地) |
+| S `0x40` | `BYTES` | R | 転送したバイト数 (要求が終わった時点で足す) |
+| S `0x48` | `CYCLES` | R | 走っていたサイクル数 |
+| S `0x50` | `REQS` | R | 終わった要求の数 |
+| S `0x58` | `LATSUM` | R | 要求ごとの遅延の和 |
+| S `0x60` | `LATMAX` | R | 遅延の最大値 |
+| S `0x68` | `XWAIT` | R | 変換を待ったサイクル数 (IOMMU が無い間は 0) |
+| M `0x00` | `DEVID` | RW | device_id (`DID_W` ビット、リセット値はチャネル番号) |
+| M `0x08` | `PASID` | RW | [7:0] PASID、[8] PV |
+
+`DEVID` と `PASID` は AxUSER の `{pv, pid, did}` に載る。
+
+- ディスクリプタは 64 バイト境界の 1 line で、8 つの dword: `NEXT` (0 で終わり)、`CTRL`、`SRC`、`DST`、`LEN`、`STRIDE`、`PATTERN`、`SEED`。`CTRL` は [1:0] 操作、[4] DIR、[9:8] log2(ELEM / 8) (ELEM は 8〜64 バイト)、[21:16] WIN、[63:32] COUNT。
+- copy は `SRC`、`DST`、`LEN` が 8 の倍数。fill は `DST` と `LEN` が 8 の倍数。stride は `SRC`、`DST`、`STRIDE` が ELEM の倍数で、DIR 0 が src 側、DIR 1 が dst 側に stride をかける。random は DIR 0 が `SRC` からの読み (データは捨てる)、DIR 1 が `DST` への `PATTERN` の書きで、窓は 2^WIN line、LFSR は 32 ビット (`SEED` が 0 なら 1)。規則に合わないディスクリプタは場所 4 のエラーで止まる。
+- 要求は line の中に収まる 1 つの burst (copy と stride は読みと書きの組)。copy は両側の line 境界で切る。チャネルごとに AXI の ID を 1 つ使い、要求は順に出て順に終わる。次のディスクリプタは今のディスクリプタの要求が全て終わってから読む。遅延は最初のアドレスの handshake から最後の応答 (読みの最後の R、書きの B) まで。
+- 止まるとき (リストの終わり、または最初のエラー応答の後に飛んでいる要求を待ち終えたとき)、MSIE なら `MSIDATA` を `MSIADDR` に 4 バイトで書き (先の書き込みが全て終わってから)、その後 DONE (エラーなし) か ERR を立てる。ワイヤの割込みは IE && (DONE || ERR) のレベル。
+- APLIC のソース番号: チャネル 0 が 12、チャネル 1 が 13 (`soc_pkg::DMA_SRC`)。
+- SoC の中では `io_axi_mux` が外部のスレーブポート (ソース 0) と DMA エンジン (ソース 1) を `io_axi_slv` の前で合流させる。スレーブ側の ID は `{ソース, ID}` で 1 ビット広がる。AR と AW はラウンドロビンで、出した要求は受け付けられるまで替えない。W は受け付けた AW の順に通す。
+- テスト: `test/dma` (`dma_ops.S`、`dma_coh.S`、`dma_bw.S`) と `tb/test_dma.veryl`。PMA の表は `tb_platform_pkg::MAP_AIA_DMA`。
 
 #### IOMMU (`iommu`)
 
