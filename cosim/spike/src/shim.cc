@@ -243,7 +243,10 @@ void* hc_new(const hc_cfg_t* c, const hc_region_t* r, size_t n) {
     auto* s = new plat_sim_t(*c, r, n);
     for (unsigned i = 0; i < s->nharts(); i++) {
       auto* p = s->proc(i);
+      // The processor built its IMSIC with spike's default GEILEN; rebuilt
+      // before reset, which makes the CSRs that refer to it.
       p->geilen = unsigned(c->geilen);
+      if (p->imsic) p->imsic = std::make_shared<imsic_t>(p, p->extension_enabled('H') ? p->geilen : 0);
       p->set_max_vaddr_bits(unsigned(c->max_vaddr_bits));
       p->enable_log_commits();
       p->reset();
@@ -446,11 +449,15 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
   }
 }
 
-// An MSI: pends identity id in hart t's M (s_file = 0) or S file.
-void hc_msi(void* h, unsigned t, unsigned s_file, uint32_t id) {
+// An MSI: pends identity id in hart t's M (s_file = 0) or S file, or with
+// s_file its guest file `guest`.
+void hc_msi(void* h, unsigned t, unsigned s_file, unsigned guest, uint32_t id) {
   auto* p = S(h)->proc(t);
   if (!p->imsic) return;
-  auto f = s_file ? p->imsic->s : p->imsic->m;
+  imsic_file_t_p f;
+  if (!s_file) f = p->imsic->m;
+  else if (!guest) f = p->imsic->s;
+  else if (p->imsic->vgein_valid(guest)) f = p->imsic->vs[guest];
   if (f) f->pendei(id);
 }
 

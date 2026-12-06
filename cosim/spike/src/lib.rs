@@ -93,7 +93,7 @@ unsafe extern "C" {
     fn hc_get_xlate(h: *mut c_void, t: u32) -> u64;
     fn hc_get_vcsr(h: *mut c_void, t: u32, which: u32) -> u64;
     fn hc_step(h: *mut c_void, t: u32, irq: i32, dut: *const HcDutMem, out: *mut HcStep, flags: u64);
-    fn hc_msi(h: *mut c_void, t: u32, s_file: u32, id: u32);
+    fn hc_msi(h: *mut c_void, t: u32, s_file: u32, guest: u32, id: u32);
 }
 
 /// Owns one spike instance. The host serializes calls into an instance, and
@@ -478,7 +478,7 @@ impl Engine {
             pmp_granularity: 1 << a.u64("PMP_GRANULARITY")?,
             trigger_count: p.triggers.unwrap_or(a.u64("SDTRIG_NUM_TRIGGERS")?),
             max_vaddr_bits: a.max_vaddr_bits(),
-            geilen: a.u64("NUM_EXTERNAL_GUEST_INTERRUPTS")?,
+            geilen: if self.aia { platform::AIA_GEILEN } else { a.u64("NUM_EXTERNAL_GUEST_INTERRUPTS")? },
             mstatus_reset_mask: platform::MSTATUS_RESET_MASK,
             mstatus_reset_val: platform::MSTATUS_RESET_VAL,
             reset_pc,
@@ -502,7 +502,7 @@ impl Engine {
         }
         // Delegation bits the configuration and spike disagree on, found by
         // probing spike's reset and writable masks.
-        let geilen = a.u64("NUM_EXTERNAL_GUEST_INTERRUPTS")?;
+        let geilen = if self.aia { platform::AIA_GEILEN } else { a.u64("NUM_EXTERNAL_GUEST_INTERRUPTS")? };
         self.medeleg_skip = a.mask("MEDELEG_DELEGATABLE")? ^ probe_writable(h, 0x302);
         let ro1 = unsafe { hc_get_csr(h, 0, 0x303) };
         let want_ro1 = if a.has("H") { (1 << 2) | (1 << 6) | (1 << 10) | if geilen > 0 { 1 << 12 } else { 0 } } else { 0 };
@@ -610,12 +610,14 @@ impl Engine {
             platform::IMSIC_S_BASE => 1,
             _ => return,
         };
-        let hart = (pa >> 12) & 0xff;
-        if pa & 0xfff != 0 || hart as usize >= self.harts.len() {
+        let page = (pa >> 12) & 0xff;
+        let gw = (platform::AIA_GEILEN + 1).next_power_of_two().trailing_zeros();
+        let (hart, guest) = if s_file == 1 { (page >> gw, page & ((1 << gw) - 1)) } else { (page, 0) };
+        if pa & 0xfff != 0 || hart as usize >= self.harts.len() || guest > platform::AIA_GEILEN {
             return;
         }
         let id = (wdata >> (8 * (pa & 7))) as u32;
-        unsafe { hc_msi(self.spike.0, hart as u32, s_file, id) };
+        unsafe { hc_msi(self.spike.0, hart as u32, s_file, guest as u32, id) };
     }
 
     /// `vs`: the handler runs with V = 1, so the interrupt went to VS. A VS

@@ -67,6 +67,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
     param AIA_EN   : bit = 1'b0,
     /// Identities of an interrupt file, 64 * k - 1
     param IMSIC_IDS: u32 = 255 ,
+    /// Guest interrupt files (hgeip, VGEIN), 0 to 63, with AIA_EN
+    param GEILEN   : u32 = 0   ,
 ) (
     clk     : input clock,
     rst     : input reset,
@@ -132,10 +134,13 @@ pub module heliodor_core::<CFG: core_cfg> #(
     i_irq_ext_m  : input logic    ,
     /// See i_irq_timer_m.
     i_irq_ext_s  : input logic    ,
-    /// AIA: a seteipnum write to this hart's M (i_msi_s = 0) or S file
+    /// AIA: a seteipnum write to this hart's M (i_msi_s = 0) or S file,
+    /// or with i_msi_s to guest file i_msi_guest (0: the S file)
     i_msi_v      : input logic     = 1'b0 ,
     /// See i_msi_v.
     i_msi_s      : input logic     = 1'b0 ,
+    /// See i_msi_v.
+    i_msi_guest  : input logic<6>  = 6'd0 ,
     /// See i_msi_v.
     i_msi_id     : input logic<32> = 32'd0,
     /// Time CSR source
@@ -2084,7 +2089,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
             ) (
                 clk                                                              ,
                 rst                                                              ,
-                i_set_v   : i_msi_v && i_msi_s == (f == 1)                       ,
+                i_set_v   : i_msi_v && i_msi_s == (f == 1) && i_msi_guest == 6'd0,
                 i_set_id  : i_msi_id                                             ,
                 i_rd_sel  : if f == 0 ? dec_csr.miselect : dec_csr.siselect      ,
                 o_rd_data : ifile_rd[f]                                          ,
@@ -2104,6 +2109,60 @@ pub module heliodor_core::<CFG: core_cfg> #(
         assign topei     = '{11'd0, 11'd0};
         assign ifile_irq = 2'b00;
     }
+    // Guest files 1 to GEILEN, at vsiselect; the one hstatus.VGEIN selects
+    // is vsireg and vstopei.
+    const GL: u32 = if AIA_EN ? GEILEN : 0;
+    var vgein      : logic<6>      ;
+    var gfile_rd   : logic<64>     ;
+    var vtopei     : logic<11>     ;
+    var gfile_irq  : logic<64>     ;
+    var gfile_wr   : logic         ;
+    var gfile_claim: logic         ;
+    assign dec_csr.vgein_ok = vgein != 6'd0 && vgein <= GL;
+    if GL >: 0 :g_guest {
+        const IW: u32 = $clog2(IMSIC_IDS + 1);
+        var g_rd : logic<64> [GL + 1];
+        var g_top: logic<11> [GL + 1];
+        var g_irq: logic     [GL + 1];
+        assign g_rd[0]  = 64'd0;
+        assign g_top[0] = 11'd0;
+        assign g_irq[0] = 1'b0;
+        for g in 1..GL + 1 :g_file {
+            var top: logic<IW>;
+            inst u_file: imsic_file #(
+                IDS: IMSIC_IDS,
+            ) (
+                clk                                              ,
+                rst                                              ,
+                i_set_v   : i_msi_v && i_msi_s && i_msi_guest == g,
+                i_set_id  : i_msi_id                             ,
+                i_rd_sel  : dec_csr.vsiselect                    ,
+                o_rd_data : g_rd[g]                              ,
+                i_wr_v    : gfile_wr && vgein == g               ,
+                i_wr_sel  : dec_csr.vsiselect                    ,
+                i_wr_data : csr_cm.wr_data                       ,
+                i_wr_old  : csr_cm.wr_old                        ,
+                i_claim   : gfile_claim && vgein == g            ,
+                i_claim_id: csr_cm.wr_old[16+:IW]                ,
+                o_topei   : top                                  ,
+                o_irq     : g_irq[g]                             ,
+            );
+            assign g_top[g] = top as 11;
+        }
+        always_comb {
+            gfile_irq = 64'd0;
+            for g in 1..GL + 1 {
+                gfile_irq[g] = g_irq[g];
+            }
+        }
+        let sel  : logic<6> = if vgein <= GL ? vgein : 6'd0;
+        assign gfile_rd = g_rd[sel];
+        assign vtopei   = g_top[sel];
+    } else :g_no_guest {
+        assign gfile_rd  = 64'd0;
+        assign vtopei    = 11'd0;
+        assign gfile_irq = 64'd0;
+    }
     let irq_ext_m: logic = if AIA_EN ? ifile_irq[0] : i_irq_ext_m;
     let irq_ext_s: logic = if AIA_EN ? ifile_irq[1] : i_irq_ext_s;
 
@@ -2112,6 +2171,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         MISA         : MISA        ,
         H_EN         : 1'b1        ,
         AIA_EN       : AIA_EN      ,
+        GEILEN       : GL          ,
     ) (
         clk                                 ,
         rst                                 ,
@@ -2241,6 +2301,12 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_topei_s      : topei[1]           ,
         o_ifile_wr     : ifile_wr           ,
         o_ifile_claim  : ifile_claim        ,
+        i_gfile_irq    : gfile_irq          ,
+        i_gfile_rd     : gfile_rd           ,
+        i_vtopei       : vtopei             ,
+        o_vgein        : vgein              ,
+        o_gfile_wr     : gfile_wr           ,
+        o_gfile_claim  : gfile_claim        ,
         o_sdt          : sdt                ,
         o_vsdt         : vsdt               ,
         o_mstatus_mie  : bp_mie             ,

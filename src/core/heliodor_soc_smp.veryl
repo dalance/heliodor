@@ -58,7 +58,12 @@ pub module heliodor_soc_smp #(
     // target IO).
     param IRQ_ARCH : soc_pkg::IrqArch = soc_pkg::IrqArch::PLIC,
     param IMSIC_IDS: u32              = 255                    ,
+    // Guest interrupt files per hart (AIA)
+    param GEILEN   : u32              = 1                      ,
     const AIA      : bit              = if IRQ_ARCH == soc_pkg::IrqArch::AIA ? 1'b1 : 1'b0,
+    const GL       : u32              = if AIA ? GEILEN : 0,
+    // Pages per hart in the S window: the S file, then the guest files
+    const GW       : u32              = $clog2(GL + 1),
     const IMSIC_IW : u32              = $clog2(IMSIC_IDS + 1),
     const AP_HIW   : u32              = if N_HARTS >: 1 ? $clog2(N_HARTS) : 1,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
@@ -937,8 +942,10 @@ pub module heliodor_soc_smp #(
     //
     // AIA: the APLIC (M domain 0x0C00_0000, S domain 0x0D00_0000) and an
     // IMSIC per hart in the cores. A write to seteipnum_le (offset 0 of a
-    // hart's 4 KiB page) of an IMSIC window is an MSI to that hart's M or S
-    // file; the rest of the windows reads zero and drops writes. Writes are
+    // 4 KiB page) of an IMSIC window is an MSI: in the M window page h is
+    // hart h's M file, in the S window page (h << GW) + g is hart h's S file
+    // (g = 0) or guest file g. The rest of the windows reads zero and drops
+    // writes. Writes are
     // serialised like every MMIO write, so a store's MSI is alone in its
     // cycle and the APLIC's MSI waits for it.
     var plic_rdata: logic<64>          ;
@@ -947,6 +954,7 @@ pub module heliodor_soc_smp #(
     var ap_msi_v  : logic              ;
     var ap_msi_h  : logic<AP_HIW>      ;
     var ap_msi_s  : logic              ;
+    var ap_msi_g  : logic<6>           ;
     var ap_msi_id : logic<IMSIC_IW>    ;
     let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src;
     let plic_addr : logic<25> = if plic_wen_w ? bus_dramw_addr[24:0] : bus_dramr_addr[24:0];
@@ -958,6 +966,7 @@ pub module heliodor_soc_smp #(
             EIIDW  : IMSIC_IW            ,
             M_BASE : soc_pkg::IMSIC_M_BASE,
             S_BASE : soc_pkg::IMSIC_S_BASE,
+            GEILEN : GL                  ,
         ) (
             clk                                             ,
             rst       : sys_rst                             ,
@@ -969,6 +978,7 @@ pub module heliodor_soc_smp #(
             o_msi_v   : ap_msi_v                            ,
             o_msi_hart: ap_msi_h                            ,
             o_msi_s   : ap_msi_s                            ,
+            o_msi_guest: ap_msi_g                           ,
             o_msi_id  : ap_msi_id                           ,
             i_msi_rdy : !imsic_wen                          ,
         );
@@ -994,6 +1004,7 @@ pub module heliodor_soc_smp #(
         assign ap_msi_v  = 1'b0;
         assign ap_msi_h  = '0;
         assign ap_msi_s  = 1'b0;
+        assign ap_msi_g  = 6'd0;
         assign ap_msi_id = '0;
     }
 
@@ -1006,13 +1017,17 @@ pub module heliodor_soc_smp #(
         }
     }
     let msi_page: logic<12> = bus_dramw_addr[23:12];
-    let msi_ok  : logic     = imsic_wen && bus_dramw_addr[11:0] == 12'd0 && msi_page <: N_HARTS;
+    let msi_sw  : logic     = bus_dramw_addr[27];
+    let msi_hart: logic<12> = if msi_sw ? msi_page >> GW : msi_page;
+    let msi_gst : logic<12> = if msi_sw ? msi_page & ((12'd1 << GW) - 12'd1) : 12'd0;
+    let msi_ok  : logic     = imsic_wen && bus_dramw_addr[11:0] == 12'd0 && msi_hart <: N_HARTS && msi_gst <= GL;
     let ap_fire : logic     = ap_msi_v && !imsic_wen;
-    let msi_s   : logic     = if imsic_wen ? bus_dramw_addr[27] : ap_msi_s;
+    let msi_s   : logic     = if imsic_wen ? msi_sw : ap_msi_s;
+    let msi_g   : logic<6>  = if imsic_wen ? msi_gst[5:0] : ap_msi_g;
     let msi_id  : logic<32> = if imsic_wen ? bus_dram_wdata[bus_dramw_addr[5:3]][31:0] : ap_msi_id as 32;
     var core_msi_v: logic [N_HARTS];
     for h in 0..N_HARTS :gen_msi {
-        assign core_msi_v[h] = (msi_ok && msi_page == h) || (ap_fire && ap_msi_h == h);
+        assign core_msi_v[h] = (msi_ok && msi_hart == h) || (ap_fire && ap_msi_h == h);
     }
 
     // The external MMIO port. The granted write is the granted hart's (the
@@ -1340,6 +1355,7 @@ pub module heliodor_soc_smp #(
                 BP_ORACLE_FILE: BP_ORACLE_FILE,
                 AIA_EN        : AIA           ,
                 IMSIC_IDS     : IMSIC_IDS     ,
+                GEILEN        : GL            ,
             ) (
                 clk                                            ,
                 rst                  : core_rst[h]             ,
@@ -1387,6 +1403,7 @@ pub module heliodor_soc_smp #(
                 i_irq_ext_s          : plic_irq_s[h]           ,
                 i_msi_v              : core_msi_v[h]           ,
                 i_msi_s              : msi_s                   ,
+                i_msi_guest          : msi_g                   ,
                 i_msi_id             : msi_id                  ,
                 i_mtime              : clint_mtime             ,
                 o_retire             : ret                     ,
@@ -1425,6 +1442,7 @@ pub module heliodor_soc_smp #(
                 BP_ORACLE_FILE: BP_ORACLE_FILE,
                 AIA_EN        : AIA           ,
                 IMSIC_IDS     : IMSIC_IDS     ,
+                GEILEN        : GL            ,
             ) (
                 clk                                            ,
                 rst                  : core_rst[h]             ,
@@ -1472,6 +1490,7 @@ pub module heliodor_soc_smp #(
                 i_irq_ext_s          : plic_irq_s[h]           ,
                 i_msi_v              : core_msi_v[h]           ,
                 i_msi_s              : msi_s                   ,
+                i_msi_guest          : msi_g                   ,
                 i_msi_id             : msi_id                  ,
                 i_mtime              : clint_mtime             ,
                 o_retire             : ret                     ,

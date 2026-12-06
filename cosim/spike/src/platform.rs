@@ -205,6 +205,9 @@ pub struct Region {
 /// offset 0.
 pub const IMSIC_M_BASE: u64 = 0x2400_0000;
 pub const IMSIC_S_BASE: u64 = 0x2800_0000;
+/// Guest interrupt files per hart of the AIA map (the SoC's GEILEN); a hart's
+/// S and guest files take 2^ceil(log2(1 + GEILEN)) pages of the S window.
+pub const AIA_GEILEN: u64 = 1;
 
 pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
     let dev = |base, size| Region { base, size, device: true };

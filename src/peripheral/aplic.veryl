@@ -28,7 +28,10 @@
 /// - the MSI addresses are fixed: the msiaddrcfg registers read the IMSIC
 ///   bases with L set and ignore writes. An MSI carries the target hart and
 ///   level instead of an address. Hart index values of N_HARTS and above
-///   are kept; the SoC drops their MSIs
+///   are kept; the SoC drops their MSIs. LHXS is the guest index width
+///   (the S and guest files of a hart are 2^LHXS pages)
+/// - a target in the S domain holds a guest index 0 to GEILEN (a larger
+///   value writes 0); in the M domain it reads zero. genmsi has none
 /// - a source is active in at most one domain (M's D bit picks which), so one
 ///   pending bit, enable bit and target per source serve both domains; the
 ///   other domain reads zeros
@@ -48,6 +51,8 @@ pub module aplic #(
     param S_BASE: logic<32> = 32'h2800_0000,
     /// Hart index width
     param HIW: u32 = if N_HARTS >: 1 ? $clog2(N_HARTS) : 1,
+    /// Guest interrupt files per hart
+    param GEILEN: u32 = 0,
 ) (
     clk: input clock,
     rst: input reset,
@@ -65,6 +70,8 @@ pub module aplic #(
     o_msi_hart: output logic<HIW>  ,
     /// The MSI goes to the S file (else the M file)
     o_msi_s  : output logic       ,
+    /// The guest file (with o_msi_s; 0 is the S file)
+    o_msi_guest: output logic<6>  ,
     o_msi_id : output logic<EIIDW>,
     i_msi_rdy: input  logic       ,
 ) {
@@ -72,6 +79,8 @@ pub module aplic #(
     const NWD : u32 = (NS + 31) / 32;
     const WW  : u32 = NWD * 32;
     const LHXW: u32 = $clog2(N_HARTS);
+    const LHXS: u32 = $clog2(GEILEN + 1);
+    const GIW : u32 = if LHXS >: 0 ? LHXS : 1;
 
     var m_d  : logic<NS>         ;
     var m_sm : logic<3>     [NS] ;
@@ -81,6 +90,7 @@ pub module aplic #(
     var rin_q: logic<NS>         ;
     var thart: logic<HIW>   [NS] ;
     var teiid: logic<EIIDW> [NS] ;
+    var tgst : logic<GIW>   [NS] ;
     var ie   : logic<2>          ;
 
     var gm_busy: logic<2>          ;
@@ -89,6 +99,7 @@ pub module aplic #(
     var mq_v   : logic             ;
     var mq_hart: logic<HIW>        ;
     var mq_s   : logic             ;
+    var mq_gst : logic<GIW>        ;
     var mq_id  : logic<EIIDW>      ;
     /// The genmsi (per domain) that the MSI register holds
     var mq_g: logic<2>;
@@ -177,7 +188,7 @@ pub module aplic #(
         } else if !dom && off == 14'h1BC0 {
             rval32 = M_BASE >> 12;
         } else if !dom && off == 14'h1BC4 {
-            rval32 = 32'h8000_0000 | (LHXW << 12);
+            rval32 = 32'h8000_0000 | (LHXS << 20) | (LHXW << 12);
         } else if !dom && off == 14'h1BC8 {
             rval32 = S_BASE >> 12;
         }
@@ -188,7 +199,7 @@ pub module aplic #(
                 : (if m_d[i] ? 32'h0000_0400 : {29'd0, m_sm[i]});
             }
             if is_tgt && src == i && act_d[i] {
-                rval32 = ({thart[i], 18'd0} as 32) | (teiid[i] as 32);
+                rval32 = ({thart[i], 18'd0} as 32) | (if dom ? ({tgst[i], 12'd0} as 32) : 32'd0) | (teiid[i] as 32);
             }
         }
         o_rdata = if i_addr[2] ? {rval32, 32'd0} : {32'd0, rval32};
@@ -198,6 +209,7 @@ pub module aplic #(
     let first   : logic<NS>    = tree_first::<NS>(ready);
     let src_hart: logic<HIW>   = tree_onehot_mux::<NS, HIW>(first, thart);
     let src_eiid: logic<EIIDW> = tree_onehot_mux::<NS, EIIDW>(first, teiid);
+    let src_gst : logic<GIW>   = tree_onehot_mux::<NS, GIW>(first, tgst);
     let src_s   : logic        = (first & m_d) != '0;
     let can_load: logic        = !mq_v || i_msi_rdy;
     let ld_gm   : logic<2>     = gm_busy & ~mq_g;
@@ -215,6 +227,7 @@ pub module aplic #(
                 s_sm[i]  = 3'd0;
                 thart[i] = '0;
                 teiid[i] = '0;
+                tgst[i]  = '0;
             }
             ie      = 2'b00;
             gm_busy = 2'b00;
@@ -225,6 +238,7 @@ pub module aplic #(
             mq_v    = 1'b0;
             mq_hart = '0;
             mq_s    = 1'b0;
+            mq_gst  = '0;
             mq_id   = '0;
             mq_g    = 2'b00;
         } else {
@@ -272,6 +286,7 @@ pub module aplic #(
                 if wr && is_tgt && src == i && act_d[i] {
                     thart[i] = wval[18+:HIW];
                     teiid[i] = wval[EIIDW - 1:0];
+                    tgst[i]  = if dom && LHXS >: 0 && wval[17:12] <= GEILEN ? wval[12+:GIW] : '0;
                 }
             }
             if wr && is_dcfg {
@@ -297,18 +312,21 @@ pub module aplic #(
                     mq_v    = 1'b1;
                     mq_hart = gm_hart[0];
                     mq_s    = 1'b0;
+                    mq_gst  = '0;
                     mq_id   = gm_eiid[0];
                     mq_g    = 2'b01;
                 } else if ld_gm[1] {
                     mq_v    = 1'b1;
                     mq_hart = gm_hart[1];
                     mq_s    = 1'b1;
+                    mq_gst  = '0;
                     mq_id   = gm_eiid[1];
                     mq_g    = 2'b10;
                 } else if ld_src {
                     mq_v    = 1'b1;
                     mq_hart = src_hart;
                     mq_s    = src_s;
+                    mq_gst  = if src_s ? src_gst : '0;
                     mq_id   = src_eiid;
                 }
             }
@@ -318,5 +336,6 @@ pub module aplic #(
     assign o_msi_v    = mq_v;
     assign o_msi_hart = mq_hart;
     assign o_msi_s    = mq_s;
+    assign o_msi_guest = mq_gst as 6;
     assign o_msi_id   = mq_id;
 }

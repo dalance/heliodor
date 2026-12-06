@@ -220,6 +220,38 @@ SoC (`IRQ_ARCH` = AIA): PLIC を置かず APLIC を置く (§4.10 の決定を�
 - directed (`test/aia/aplic.S`、AIA 構成の SoC): 外部割込みの線 (`EXT_IRQ_SRC` の代わりにテストから動かせるソース) を S ドメインへ委譲し、IMSIC の S ファイルで受けて claim する。M ドメインのソースは M ファイルへ届く。`genmsi`。
 - 7.1 の AIA 版の N=1、N=2 boot (W2)。PLIC 構成の既存ゲートはサイクル数が変わらないこと。
 
+### 4.8.5 手順 4 の設計: ゲスト用の割込みファイル (2026-12-06)
+
+参照は §4.8.3 と同じく AIA 仕様と spike `b86c9bba` (`csrs.cc` の `hstatus`、`hgeip`、`vstopi`、`aia_ireg_proxy_csr_t`、`vstopei_csr_t`)。
+
+構成:
+
+- コアの引数 `GEILEN` (既定 0、`AIA_EN` のときだけ効く)。SoC の引数 `GEILEN` (既定 1) を AIA 構成でコアへ渡す。
+- ゲスト用ファイル 1〜GEILEN を `imsic_file` で作る。読み書きの選択は `vsiselect`。`hstatus.VGEIN` で選んだファイルが `vsireg`/`vstopei` (VS からは `sireg`/`stopei`) になる。
+
+CSR (spike と同じ選択):
+
+- `hstatus.VGEIN` は WLRL。GEILEN を超える値の書き込みは前の値を残す。
+- `hgeip` のビット g はファイル g の割込み信号 (eidelivery かつ topei ≠ 0)。`hgeie` はビット 1〜GEILEN が書ける。`mip`/`hip`.SGEIP は `hgeip & hgeie` の OR で、`mideleg`.SGEIP は read-only 1、`mie`/`hie`.SGEIE は書ける。SGEI は HS で取り、既定の優先度は STI の次、VS の割込みの前。
+- VSEIP は `hvip.VSEIP` と、VGEIN が選んだファイルの割込み信号の OR (`hgeie` に依らない)。`vstopi` で VGEIN ≠ 0 の VS 外部割込みの IPRIO は 255。
+- 合法性 (デコード): `vsireg` (HS/M) と VS の `sireg` は、VGEIN がファイルを指し、`vsiselect` が 0x70、0x72、0x80〜0xFF の偶数のときだけ届く。VS からは `hstateen0`.IMSIC も要る。`vstopei` (HS/M) と VS の `stopei` は VGEIN がファイルを指すときだけ。外れは HS/M で不正命令、VS で仮想命令。`vsireg2-6` は今と同じく無い。
+- retire 時の書き込み番地の変換 (`sireg` の 0x40〜0x5F をカウンタへ写す) は V = 0 のときだけにする。VS の `sireg` が retire するようになり、HS の `siselect` で HS のカウンタを書き換えてしまうのを防ぐ。
+
+MSI の経路:
+
+- IMSIC の S の窓は hart あたり 2^⌈log2(1 + GEILEN)⌉ ページで、ページ (h << GW) + g が hart h の S ファイル (g = 0) かゲスト用ファイル g。GEILEN = 1 で hart あたり 2 ページ。M の窓は変えない。
+- APLIC: S ドメインの `target` が guest index (0〜GEILEN、超える値は 0) を持ち、MSI に載せる。M ドメインと `genmsi` は 0。`mmsiaddrcfgh`.LHXS = ⌈log2(1 + GEILEN)⌉。
+- ホストの 7.1 の DT の IMSIC に `riscv,guest-index-bits` = <1> と 2 ページ/hart の大きさを書く (Linux は S ファイルの番地をこれで計算する)。
+
+cosim: AIA の map では spike の GEILEN を 1 にする。spike は processor の構築時に既定の GEILEN (31) で IMSIC を作るので、shim で GEILEN を設定した後に IMSIC を作り直す。ゲスト用ページへの store は spike のゲスト用ファイルを pend させる。
+
+検証:
+
+- `aplic` の単体テストに S の target の guest index と LHXS を足す。
+- directed `test/aia/guest.S` (1 hart、cosim 付き): hgeie の幅、mideleg.SGEIP、VGEIN の WLRL、VGEIN = 0 の vstopei、vsireg による eidelivery と eie、ゲスト用ページへの MSI で hgeip、hip.VSEIP、vstopei、HS で取る SGEI、VS へ届く外部割込みと stopei の claim、VS からの sireg、VGEIN = 0 や hstateen0.IMSIC = 0 での仮想命令と不正命令。
+- hvlinux の AIA 版 (`test_soc_hvlinux_aia`、`make -C test/hv aia GUEST=Image`): hypervisor を `-DAIA` で作り、VGEIN = 1 にしてゲストの IMSIC のページ (ゲスト物理 0x2800_0000) を hart 0 のゲスト用ファイル 1 へ G-stage で写す。ゲストの DT に `ssaia` と IMSIC を置く。ファームウェアは mstateen0 と hstateen0 の AIA、IMSIC、CSRIND を立てる。
+- 7.1 の AIA 版 N=1、N=2 boot を新しい DT で取り直す。PLIC 構成の既存ゲートはサイクル数が変わらないこと。
+
 ### 4.9 ファームウェアと DTB
 
 - `test/linux/fw/linux_boot_fw.S` に AIA の初期化を足す: mstateen0 の AIA、IMSIC、CSRIND を立てる、APLIC M ドメインで全ソースを S ドメインへ委譲し `smsiaddrcfg` を設定して lock する。IPI は今の SBI (CLINT の msip) のまま動く。Linux 7.1 は IMSIC があると IPI に IMSIC を使う。

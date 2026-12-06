@@ -32,8 +32,8 @@
 ///
 /// H extension (H_EN): a trap into HS or M writes htval/mtval2 from i_htval
 /// and htinst/mtinst from i_tinst on every trap (zero unless a guest-page
-/// fault), and hstatus.SPVP only when it leaves V = 1. GEILEN is 0: hgeie,
-/// hgeip and hstatus.VGEIN are read-only zero. henvcfg.STCE, PBMTE and ADUE
+/// fault), and hstatus.SPVP only when it leaves V = 1. Without AIA, GEILEN
+/// is 0: hgeie, hgeip and hstatus.VGEIN are read-only zero. henvcfg.STCE, PBMTE and ADUE
 /// read zero while the menvcfg bit is clear. hgatp keeps MODE Bare or Sv39x4
 /// (a write of another MODE keeps MODE and writes the other fields) and reads
 /// PPN[1:0] as zero; vsatp keeps MODE Bare or Sv39 like satp, and vstvec
@@ -75,7 +75,13 @@
 /// only the pin. mvip.STIP is mip.STIP while menvcfg.STCE is clear. With
 /// hvictl.VTI and an IID other than 1, 5 or 9, vstopi's IID is taken in VS.
 /// hvien and hviprio1/2 read zero; mstateen0 and hstateen0 hold AIA and IMSIC.
-/// GEILEN is 0: vstopei reads zero (decode makes every access trap).
+/// Guest interrupt files (GEILEN, with AIA_EN): hgeip is i_gfile_irq,
+/// hgeie and mie/hie.SGEIE are writable and mideleg.SGEIP is read-only one.
+/// hstatus.VGEIN is WLRL: a write of a number above GEILEN keeps the old
+/// value. The file VGEIN selects (o_vgein) is vsireg and, from VS, sireg;
+/// vstopei and, from VS, stopei read and claim its top identity; its
+/// interrupt is ORed into VSEIP. A VS external interrupt from a guest file
+/// has vstopi IPRIO 255.
 /// Debug Mode (Sdext): i_dm_enter saves the cause, the privilege, V and dpc
 /// and enters Debug Mode in M; i_dret_fire returns to dcsr.prv and dcsr.v
 /// (clearing MPRV below M). In Debug Mode MPRV applies only with
@@ -89,6 +95,7 @@ pub module csr #(
     param MISA         : bit  <64> = 64'h8000_0000_0034_1181 ,
     param H_EN         : bit       = 1'b0                    ,
     param AIA_EN       : bit       = 1'b0                    ,
+    param GEILEN       : u32       = 0                       , // guest interrupt files (with AIA_EN)
 ) (
     clk: input clock,
     rst: input reset,
@@ -347,6 +354,18 @@ pub module csr #(
     o_ifile_wr  : output logic<2>         ,
     /// A *topei write to the {S, M} file: claims i_wr_old[26:16]
     o_ifile_claim: output logic<2>        ,
+    /// The guest files' interrupts (bit g for file g, 1 to GEILEN)
+    i_gfile_irq: input  logic<64> = 64'd0,
+    /// The file hstatus.VGEIN selects (o_vgein) at vsiselect, and its top
+    /// identity
+    i_gfile_rd : input  logic<64> = 64'd0,
+    /// See i_gfile_rd.
+    i_vtopei   : input  logic<11> = 11'd0,
+    o_vgein    : output logic<6>         ,
+    /// A write of i_wr_* to the selected guest file at vsiselect
+    o_gfile_wr : output logic            ,
+    /// A vstopei write: claims i_wr_old[26:16] in the selected guest file
+    o_gfile_claim: output logic          ,
 
     // P10 Zihpm: per-cycle event bus. Each mhpmcounter selects one of these via
     // its mhpmevent[3:0] (1..8 → bit 0..7; 0 = counter frozen). Event meaning:
@@ -375,7 +394,10 @@ pub module csr #(
     const ADDR_MIDELEG : logic<12> = 12'h303;
     // Phase 11-H B: VS-interrupt bits (VSSIP=2, VSTIP=6, VSEIP=10) are read-only
     // one in mideleg when the H extension is implemented.
-    const MIDELEG_RO1  : logic<64> = (64'd1 << 2) | (64'd1 << 6) | (64'd1 << 10);
+    // SGEIP (12) too with guest interrupt files.
+    const GL         : u32       = if AIA_EN ? GEILEN : 0;
+    const SGEI       : logic<64> = if GL >: 0 ? 64'h1000 : 64'd0;
+    const MIDELEG_RO1: logic<64> = (64'd1 << 2) | (64'd1 << 6) | (64'd1 << 10) | SGEI;
     const ADDR_MIE     : logic<12> = 12'h304;
     const ADDR_MTVEC   : logic<12> = 12'h305;
     const ADDR_MSCRATCH: logic<12> = 12'h340;
@@ -475,6 +497,7 @@ pub module csr #(
     const ADDR_SIREG     : logic<12> = 12'h151;
     const ADDR_SIREG2    : logic<12> = 12'h152;
     const ADDR_VSISELECT : logic<12> = 12'h250;
+    const ADDR_VSIREG    : logic<12> = 12'h251;
     const ADDR_MISELECT  : logic<12> = 12'h350;
     const ADDR_MIREG     : logic<12> = 12'h351;
     const ADDR_MTOPEI    : logic<12> = 12'h35C;
@@ -681,10 +704,10 @@ pub module csr #(
     const SSTATUS_WMASK: logic<64> = 64'h0000_0000_010c_6722;
     const MIP_WMASK    : logic<64> = 64'h0000_0000_0000_2222;
     // mie: the S and M interrupts and LCOFIE, and VSSIE, VSTIE and VSEIE with H
-    // (GEILEN is 0, so SGEIE reads zero).
-    const MIE_WMASK: logic<64> = if H_EN ? 64'h0000_0000_0000_2eee : 64'h0000_0000_0000_2aaa;
-    // hie and hip are views of the VS bits of mie and mip.
-    const HIE_MASK: logic<64> = 64'h0000_0000_0000_0444;
+    // (SGEIE only with guest interrupt files).
+    const MIE_WMASK: logic<64> = if H_EN ? 64'h0000_0000_0000_2eee | SGEI : 64'h0000_0000_0000_2aaa;
+    // hie and hip are views of the VS bits and SGEI of mie and mip.
+    const HIE_MASK: logic<64> = 64'h0000_0000_0000_0444 | SGEI;
     // medeleg: every standard exception but ecall from M (11).
     const MEDELEG_WMASK: logic<64> = 64'h0000_0000_00fc_b7ff;
     // vstart holds element indices below VLMAX = VLEN (LMUL 8, SEW 8).
@@ -699,7 +722,8 @@ pub module csr #(
     // from HS, VS and M and the guest-page and virtual-instruction faults.
     const HENVCFG_WMASK: logic<64> = 64'he800_0003_0000_00f1;
     const SRMCFG_WMASK : logic<64> = 64'h0000_0000_0fff_0fff;
-    const HSTATUS_WMASK: logic<64> = 64'h0003_0000_0070_03c0;
+    const HSTATUS_WMASK: logic<64> = 64'h0003_0000_0070_03c0 | (if GL >: 0 ? 64'h0003_f000 : 64'd0);
+    const HGEIE_WMASK  : logic<64> = ((64'd1 << GL) - 64'd1) << 1;
     const HIDELEG_WMASK: logic<64> = 64'h0000_0000_0000_0444;
 
     // WARL legalization of a mstatus (or sstatus-merged) write value. SDT
@@ -840,6 +864,14 @@ pub module csr #(
     let vstip_hw : logic     = vsstc_en && ((i_mtime + htimedelta) >= vstimecmp);
     let vstip_eff: logic     = vstip_hw || hvip[6];
 
+    // Guest interrupt files: hgeip, SGEIP, and the file VGEIN selects, whose
+    // interrupt is ORed into VSEIP.
+    let vgein  : logic<6>  = hstatus[17:12];
+    let hgeip  : logic<64> = i_gfile_irq & HGEIE_WMASK;
+    let sgeip  : logic     = (hgeip & hgeie) != 64'd0;
+    let vseip_g: logic     = vgein != 6'd0 && hgeip[vgein];
+    let vseip  : logic     = hvip[10] || vseip_g;
+
     // Phase 11-H3b: vsip is the guest's S-view of the pending VS interrupts; it
     // has no storage of its own. Each guest sip bit aliases the corresponding
     // VS interrupt in hvip — vsip.SSIP(1)=hvip.VSSIP(2), vsip.STIP(5)=hvip.VSTIP
@@ -847,19 +879,20 @@ pub module csr #(
     // delegated to VS by hideleg (else the guest reads 0). vsip.SSIP is writable
     // and clears/sets hvip.VSSIP (see the SIP/VSIP write path); STIP/SEIP are
     // read-only here. STIP reflects the effective VSTIP (the vstimecmp hardware
-    // source when Sstc-in-VS is on, else hvip.VSTIP); the SEIP/hgeip
-    // guest-external hardware source is still deferred.
+    // source when Sstc-in-VS is on, else hvip.VSTIP) and SEIP the effective
+    // VSEIP.
     let vsip_view: logic<64> = (if hideleg[2] && hvip[2] ? 64'h0002 : 64'd0)
         | (if hideleg[6] && vstip_eff ? 64'h0020 : 64'd0)
-        | (if hideleg[10] && hvip[10] ? 64'h0200 : 64'd0);
-    // hip is the HS-mode view of the pending VS interrupts: VSSIP(2)/VSEIP(10)
-    // reflect hvip and VSTIP(6) reflects the effective VSTIP (vstimecmp hardware
-    // source when Sstc-in-VS is on, else hvip.VSTIP); SGEIP(12) is the OR of
-    // hgeip&hgeie (no guest-external irqs yet, so 0). It has no storage — VSSIP is
+        | (if hideleg[10] && vseip ? 64'h0200 : 64'd0);
+    // hip is the HS-mode view of the pending VS interrupts: VSSIP(2) reflects
+    // hvip, VSTIP(6) the effective VSTIP (vstimecmp hardware source when
+    // Sstc-in-VS is on, else hvip.VSTIP), VSEIP(10) the effective VSEIP, and
+    // SGEIP(12) is the OR of hgeip & hgeie. It has no storage — VSSIP is
     // writable through the hvip alias.
     let hip_view: logic<64> = (if hvip[2] ? 64'h0004 : 64'd0)
         | (if vstip_eff ? 64'h0040 : 64'd0)
-        | (if hvip[10] ? 64'h0400 : 64'd0);
+        | (if vseip ? 64'h0400 : 64'd0)
+        | (if sgeip ? 64'h1000 : 64'd0);
 
     // P10 Sscofpmf: scountovf aggregates the mhpmevent[n].OF (bit 63) of
     // counters 3..31 into bit n, masked by mcounteren[n] (a counter the
@@ -938,8 +971,8 @@ pub module csr #(
                 ADDR_HIE       : rd_data_w = mie & HIE_MASK;
                 ADDR_HIP       : rd_data_w = hip_view;
                 ADDR_HVIP      : rd_data_w = hvip;
-                ADDR_HGEIE     : rd_data_w = 64'd0; // GEILEN = 0
-                ADDR_HGEIP     : rd_data_w = 64'd0; // no guest external irqs yet (RO)
+                ADDR_HGEIE     : rd_data_w = hgeie;
+                ADDR_HGEIP     : rd_data_w = hgeip;
                 ADDR_HTVAL     : rd_data_w = htval;
                 ADDR_HTINST    : rd_data_w = htinst;
                 ADDR_HCOUNTEREN: rd_data_w = hcounteren;
@@ -994,8 +1027,10 @@ pub module csr #(
                 ADDR_MISELECT  : rd_data_w = {52'd0, miselect};
                 ADDR_MIREG     : rd_data_w = if miselect >= 12'h070 ? i_ifile_rd_m : 64'd0;
                 ADDR_SIREG     : rd_data_w = if siselect >= 12'h070 ? i_ifile_rd_s : 64'd0;
+                ADDR_VSIREG    : rd_data_w = i_gfile_rd;
                 ADDR_MTOPEI    : rd_data_w = {37'd0, i_topei_m, 5'd0, i_topei_m};
                 ADDR_STOPEI    : rd_data_w = {37'd0, i_topei_s, 5'd0, i_topei_s};
+                ADDR_VSTOPEI   : rd_data_w = {37'd0, i_vtopei, 5'd0, i_vtopei};
                 ADDR_MTOPI     : rd_data_w = mtopi;
                 ADDR_STOPI     : rd_data_w = stopi;
                 ADDR_VSTOPI    : rd_data_w = vstopi;
@@ -1037,7 +1072,8 @@ pub module csr #(
                     ADDR_SIP     : rd_data_w = vsip_view;
                     ADDR_SATP    : rd_data_w = vsatp;
                     ADDR_STOPI   : rd_data_w = vstopi;
-                    ADDR_STOPEI  : rd_data_w = 64'd0;
+                    ADDR_SIREG   : rd_data_w = i_gfile_rd;
+                    ADDR_STOPEI  : rd_data_w = {37'd0, i_vtopei, 5'd0, i_vtopei};
                     // Phase 11-H Sstc-in-VS: the guest's stimecmp (0x14D) aliases
                     // vstimecmp when V=1.
                     ADDR_STIMECMP: rd_data_w = vstimecmp;
@@ -1072,10 +1108,11 @@ pub module csr #(
     // VSTIP=6, VSSIP=2) at the HS level, sharing the s_irq_gate. (When hideleg[n]
     // IS set, the interrupt is delivered into VS instead — see vs_pend_* below.)
     // Inert at V=0: hvip=0 and vstip_eff=0, so all three are 0 → byte-identical.
-    let hs_vs_pend_sei: logic = hvip[10] && !hideleg[10] && mie[10];
+    let hs_vs_pend_sei: logic = vseip && !hideleg[10] && mie[10];
     let hs_vs_pend_sti: logic = vstip_eff && !hideleg[6] && mie[6];
     let hs_vs_pend_ssi: logic = hvip[2] && !hideleg[2] && mie[2];
-    let hs_vs_any     : logic = hs_vs_pend_sei || hs_vs_pend_ssi || hs_vs_pend_sti;
+    let hs_sgei       : logic = sgeip && mie[12];
+    let hs_vs_any     : logic = hs_vs_pend_sei || hs_vs_pend_ssi || hs_vs_pend_sti || hs_sgei;
     let m_irq_active  : logic     = m_irq_gate && (m_irqs_visible != 64'd0);
     let s_irq_active  : logic     = s_irq_gate && ((s_irqs_visible != 64'd0) || hs_vs_any);
     // Priority order (high → low): MEI MSI MTI SEI SSI STI
@@ -1099,9 +1136,9 @@ pub module csr #(
             m_cause_w = 6'd0;
         }
     }
-    // Priority (high → low): SEI SSI STI, then the non-delegated VS interrupts
-    // taken by HS (VSEI=10, VSSI=2, VSTI=6), then LCOFI (13). Per the RISC-V
-    // major-interrupt order. The hs_vs_* terms are 0 at V=0 (byte-identical).
+    // Priority (high → low): SEI SSI STI, SGEI, then the non-delegated VS
+    // interrupts taken by HS (VSEI=10, VSSI=2, VSTI=6), then LCOFI (13). Per
+    // the RISC-V major-interrupt order.
     var s_cause_w: logic<6>;
     always_comb {
         if s_irqs_visible[9] {
@@ -1110,6 +1147,8 @@ pub module csr #(
             s_cause_w = 6'd1;
         } else if s_irqs_visible[5] {
             s_cause_w = 6'd5;
+        } else if hs_sgei {
+            s_cause_w = 6'd12;
         } else if hs_vs_pend_sei {
             s_cause_w = 6'd10; // VSEIP taken by HS (hideleg[10]=0)
         } else if hs_vs_pend_ssi {
@@ -1131,7 +1170,7 @@ pub module csr #(
     // 2/6/10, and globally gated by V=1 with (VU, or VS and vsstatus.SIE). The
     // delivered cause is converted to the standard supervisor number the guest
     // expects (VSEIP→9, VSTIP→5, VSSIP→1), priority SEI>SSI>STI as for HS.
-    let vs_pend_sei: logic = hvip[10] && hideleg[10] && vsie[9];
+    let vs_pend_sei: logic = vseip && hideleg[10] && vsie[9];
     // Phase 11-H Sstc-in-VS: the guest timer pending uses the effective VSTIP
     // (hardware vstimecmp when Sstc-for-guest is on, else software hvip.VSTIP).
     let vs_pend_sti: logic = vstip_eff && hideleg[6] && vsie[5];
@@ -1150,10 +1189,10 @@ pub module csr #(
             vs_cause_w = 6'd0;
         }
     }
-    // AIA vstopi. GEILEN is 0, so a VS external interrupt has priority
+    // AIA vstopi. With VGEIN = 0 a VS external interrupt has priority
     // hvictl.IPRIO when hvictl names it (IID 9) with a nonzero IPRIO, else 255.
     let vs_any   : logic     = vs_pend_sei || vs_pend_sti || vs_pend_ssi;
-    let vsei_pr  : logic<8>  = if hv_iid == 12'd9 && hv_iprio != 8'd0 ? hv_iprio : 8'd255;
+    let vsei_pr  : logic<8>  = if vgein == 6'd0 && hv_iid == 12'd9 && hv_iprio != 8'd0 ? hv_iprio : 8'd255;
     let vti_id   : logic<12> = if vs_pend_sei && (hv_iid == 12'd9 || hv_dpr) ? 12'd9 : hv_iid;
     let vt_none  : logic     = if hv_vti ? !vs_pend_sei && hv_iid == 12'd9 : !vs_any;
     let vt_id    : logic<12> = if hv_vti ? vti_id : {6'd0, vs_cause_w};
@@ -1258,6 +1297,9 @@ pub module csr #(
     assign o_ifile_wr     = {AIA_EN && i_wr_en && !virt && i_wr_addr == ADDR_SIREG && siselect >= 12'h070, AIA_EN && i_wr_en
         && i_wr_addr == ADDR_MIREG && miselect >= 12'h070};
     assign o_ifile_claim  = {AIA_EN && i_wr_en && !virt && i_wr_addr == ADDR_STOPEI, AIA_EN && i_wr_en && i_wr_addr == ADDR_MTOPEI};
+    assign o_vgein        = vgein;
+    assign o_gfile_wr     = GL >: 0 && i_wr_en && (if virt ? i_wr_addr == ADDR_SIREG : i_wr_addr == ADDR_VSIREG);
+    assign o_gfile_claim  = GL >: 0 && i_wr_en && (if virt ? i_wr_addr == ADDR_STOPEI : i_wr_addr == ADDR_VSTOPEI);
     assign o_mtvec        = mtvec;
     assign o_mepc         = mepc;
     assign o_stvec        = stvec;
@@ -1310,7 +1352,7 @@ pub module csr #(
     assign o_vstart       = vstart;
 
     // A sireg2 write keeps mhpmevent.MINH.
-    let wr_a   : logic<12> = ireg_addr(i_wr_addr, siselect);
+    let wr_a   : logic<12> = if virt ? i_wr_addr : ireg_addr(i_wr_addr, siselect);
     let wr_minh: logic     = mhpmevent[siselect[4:0]][62];
     let wr_d   : logic<64> = if i_wr_addr == ADDR_SIREG2 ? {i_wr_data[63], wr_minh, i_wr_data[61:0]} : i_wr_data;
 
@@ -1719,6 +1761,9 @@ pub module csr #(
                         if i_wr_data[49:48] == 2'b01 {
                             hstatus[49:48] = 2'b00;
                         }
+                        if i_wr_data[17:12] >: GL {
+                            hstatus[17:12] = vgein;
+                        }
                     }
                     // Phase 11-H B: hedeleg bits for exceptions always taken in HS
                     // or M are read-only zero — ecall-from-VS (10), instruction /
@@ -1735,7 +1780,7 @@ pub module csr #(
                     ADDR_HIP       : hvip[2]    = i_wr_data[2];
                     // hvip writable bits are VSSIP(2)/VSTIP(6)/VSEIP(10) only.
                     ADDR_HVIP      : hvip       = i_wr_data & 64'h0000_0000_0000_0444;
-                    ADDR_HGEIE     : {}
+                    ADDR_HGEIE     : hgeie      = i_wr_data & HGEIE_WMASK;
                     ADDR_HTVAL     : htval      = i_wr_data;
                     ADDR_HTINST    : htinst     = i_wr_data;
                     ADDR_HCOUNTEREN: hcounteren = {32'd0, i_wr_data[31:0]};

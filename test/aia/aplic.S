@@ -1,5 +1,5 @@
 /* AIA directed test of the APLIC in MSI delivery mode, one hart.
- *   1 domaincfg and the fixed msiaddrcfg values
+ *   1 domaincfg and the fixed msiaddrcfg values (LHXS 1: one guest file)
  *   2 a detached source of the M domain: setipnum sends its MSI to the
  *     M file, and forwarding clears the APLIC pending bit
  *   3 a source delegated to the S domain reaches the S file
@@ -67,7 +67,7 @@ _start:
     lwu  t1, 0(t0)
     CHECK(t1, 0x24000)
     lw   t1, 4(t0)
-    CHECK(t1, 0xFFFFFFFF80000000)
+    CHECK(t1, 0xFFFFFFFF80100000)
     lwu  t1, 8(t0)
     CHECK(t1, 0x28000)
 

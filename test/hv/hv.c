@@ -14,7 +14,12 @@
  * The G-stage maps guest-physical 0x80000000 -> host 0x80400000 (offset +4 MiB),
  * so the guest's RAM never overlaps the hypervisor. The guest kernel loads at
  * guest-physical 0x80200000 (host 0x80600000); its DTB at guest-physical
- * 0x81000000 (host 0x81400000). */
+ * 0x81000000 (host 0x81400000).
+ *
+ * With -DAIA the guest also gets guest interrupt file 1 of hart 0: hstatus.VGEIN
+ * = 1, and the G-stage maps the guest's IMSIC page (guest-physical 0x28000000,
+ * see guest_aia.dts) to that file's page, host 0x28001000, through two more
+ * tables at 0x80025000 (L1) and 0x80026000 (L0). */
 
 typedef unsigned long u64;
 
@@ -28,6 +33,10 @@ typedef unsigned long u64;
 #define G_ROOT           0x80020000UL
 #define G_L1             0x80024000UL
 #define GUEST_MEGAPAGES  14                     /* 14 * 2 MiB = 28 MiB guest RAM */
+#define GUEST_IMSIC_GPA  0x28000000UL
+#define HOST_GFILE_PA    0x28001000UL           /* hart 0, guest file 1 */
+#define G_IO_L1          0x80025000UL
+#define G_IO_L0          0x80026000UL
 
 /* --- SBI extension / function IDs --- */
 #define SBI_DBCN  0x4442434EUL
@@ -165,6 +174,15 @@ void hv_main(unsigned long hartid, unsigned long dtb) {
     volatile u64 *root = (volatile u64 *) G_ROOT;
     for (int i = 0; i < 2048; i++) root[i] = 0;
     root[2] = ((G_L1 >> 12) << 10) | 0x01;     /* non-leaf -> L1 (GPA bits[31:30]=10) */
+#ifdef AIA
+    volatile u64 *io1 = (volatile u64 *) G_IO_L1;
+    volatile u64 *io0 = (volatile u64 *) G_IO_L0;
+    for (int i = 0; i < 512; i++) io1[i] = io0[i] = 0;
+    io0[0] = ((HOST_GFILE_PA >> 12) << 10) | 0xD7;          /* V|R|W|U|A|D page */
+    io1[(GUEST_IMSIC_GPA >> 21) & 0x1ff] = ((G_IO_L0 >> 12) << 10) | 0x01;
+    root[0] = ((G_IO_L1 >> 12) << 10) | 0x01;               /* GPA bits[31:30]=00 */
+    CSRS("0x600", 1UL << 12);                   /* hstatus.VGEIN = 1 */
+#endif
 
     CSRW("0x680", 0x8000000000080020UL);       /* hgatp = Sv39x4, PPN=0x80020 */
     CSRW("0x24d", 0xFFFFFFFFFFFFFFFFUL);        /* vstimecmp = max (timer disarmed) */

@@ -40,8 +40,15 @@ _start:
     csrw 0x30A, t0                   # menvcfg
     # mstateen0: SE0(63) | ENVCFG(62), so the hypervisor reaches henvcfg,
     # senvcfg and hstateen0; hstateen0 the same, so the guest keeps senvcfg.
+    # With -DAIA also CSRIND(60), AIA(59) and IMSIC(58), for the guest's
+    # interrupt file.
     li   t0, 3
     slli t0, t0, 62
+#ifdef AIA
+    li   t1, 7
+    slli t1, t1, 58
+    or   t0, t0, t1
+#endif
     csrw 0x30C, t0                   # mstateen0
     csrw 0x60C, t0                   # hstateen0
     # Every counter (time in particular) readable below M.

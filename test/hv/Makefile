@@ -3,6 +3,8 @@
 # Produces:
 #   hvfw.hex     - minimal M-mode firmware (SoC firmware ROM)
 #   hv_dram.hex  - HS-mode hypervisor (+ guest, added later) flat DRAM image
+#   `make aia GUEST=...` - hvfw_aia.hex and hv_dram_aia.hex, the same with the
+#                  guest's AIA interrupt file
 #
 # GUEST is the guest payload to embed at host offset 0x600000 (guest-physical
 # 0x80200000). Override with `make GUEST=/path/to/Image GUEST_DTB=/path/to/dtb`.
@@ -48,10 +50,28 @@ guest_bare.bin: guest_bare.elf
 hv_dram.hex: hv.bin $(GUEST) $(if $(GUEST_DTB),$(GUEST_DTB),)
 	$(MKHEX) $@ 0:hv.bin 0x600000:$(GUEST) $(if $(GUEST_DTB),0x1400000:$(GUEST_DTB),)
 
+# ---- AIA variant: the guest gets guest interrupt file 1 (hv.c, hvfw.S and
+# guest_aia.dts with AIA); the same layout as hv_dram.hex ----
+hvfw_aia.elf: hvfw.S hvfw.ld
+	$(CC) $(FWFLAGS) -DAIA -T hvfw.ld -o $@ hvfw.S
+hvfw_aia.hex: hvfw_aia.elf
+	$(OBJCOPY) -O binary $< hvfw_aia.bin
+	$(BIN2HEX) hvfw_aia.bin $@
+hv_aia.elf: hv_start.S hv.c hv.ld
+	$(CC) $(HVFLAGS) -DAIA -T hv.ld -o $@ hv_start.S hv.c
+hv_aia.bin: hv_aia.elf
+	$(OBJCOPY) -O binary $< hv_aia.bin
+guest_aia.dtb: guest_aia.dts
+	dtc -I dts -O dtb -o $@ $<
+hv_dram_aia.hex: hv_aia.bin $(GUEST) guest_aia.dtb
+	$(MKHEX) $@ 0:hv_aia.bin 0x600000:$(GUEST) 0x1400000:guest_aia.dtb
+
+aia: hvfw_aia.hex hv_dram_aia.hex
+
 dump-hv: hv.elf
 	$(OBJDUMP) -d $<
 
 clean:
 	rm -f *.elf *.bin *.hex
 
-.PHONY: all clean dump-hv
+.PHONY: all aia clean dump-hv
