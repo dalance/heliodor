@@ -1,0 +1,1737 @@
+/// A RISC-V IOMMU (specification 1.0) on the I/O path: it sits between the
+/// I/O masters (io_axi_mux) and io_axi_slv, translates each AXI burst of
+/// the masters, and reaches its in-memory structures through io_axi_slv,
+/// coherent with the harts' caches.
+///
+/// # Capabilities
+///
+/// Sv39, Sv39x4, MSI_FLAT (extended-format device contexts), PD8, HPM
+/// (iohpmcycles and iohpmctr1-7) and wire-signaled interrupts only
+/// (fctl.WSI reads 1). No Sv32/Sv48/Sv57, MSI_MRIF, ATS/PRI, AMO_HWAD (a
+/// leaf PTE needs A, and D for a write, or the walk faults), Svpbmt, DBG,
+/// QOSID or big-endian. Svnapot 64 KiB pages are supported in both stages.
+/// Every request is an untranslated, unprivileged request; AxUSER carries
+/// {pv, pid[7:0], did}.
+///
+/// # Translation
+///
+/// One request (AR or AW, round robin) at a time, once per burst (a burst
+/// stays inside 4 KiB): ddtp Off faults (cause 256), Bare passes the
+/// address through, otherwise the device context comes from the DDTC or a
+/// DDT walk (1, 2 or 3 levels), the process context from the PDTC or a PDT
+/// walk, and the address from the IOTLB or a walk by the one walker
+/// (first stage, MSI page table, G stage; the G stage also translates
+/// first-stage PTE and PDT addresses). Later requests wait meanwhile.
+/// IOTLB entries are 4 KiB, tagged {first stage on, G stage on, GSCID,
+/// PSCID, IOVA page}, and hold the two-stage result with its combined
+/// read and write permission; a hit without the permission walks again.
+/// MSI translations are not cached. ddtp writes flush the DDTC and PDTC.
+///
+/// A faulting burst goes on to io_axi_slv as a FIXED burst, which answers
+/// SLVERR on every beat (and takes the W beats of a write), so the error
+/// keeps its place among the master's responses. The fault record is
+/// written first when the fault queue takes it.
+///
+/// # Queues
+///
+/// Commands IOTINVAL.VMA, IOTINVAL.GVMA, IODIR.INVAL_DDT, IODIR.INVAL_PDT
+/// and IOFENCE.C (AV, WSI, PR, PW); others, and set reserved bits, are
+/// illegal. A command takes effect while no request is being translated;
+/// IOTINVAL invalidates by GSCID and PSCID and, for IOTINVAL.VMA, by page;
+/// IOTINVAL.GVMA ignores the address. IOFENCE.C with PR or PW waits for
+/// the bursts already passed on to complete. cqcsr.busy and fqcsr.busy
+/// read 1 only while the queue turns on or off; ddtp.busy reads 0.
+///
+/// # Interrupts and events
+///
+/// Three wires (o_irq), vectors 0 to 2 of icvec (a larger vector is not
+/// written). HPM events 1 (each burst), 4 (IOTLB miss), 5 (DDT walk), 6
+/// (PDT walk), 7 (first-stage walk) and 8 (G-stage walk, also for each
+/// implicit translation) with the ID filters of the spec.
+pub module iommu #(
+    param ID_W   : u32 = 5            ,
+    param DID_W  : u32 = 8            ,
+    param IOTLB_N: u32 = 16           ,
+    param DDTC_N : u32 = 4            ,
+    param PDTC_N : u32 = 4            ,
+    const USER_W : u32 = 1 + 8 + DID_W,
+    const OW     : u32 = ID_W + 1     ,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    // Register port: a write of the strobed bytes at i_waddr, the dword at
+    // i_raddr (offsets in the 4 KiB window).
+    i_wen  : input  logic    ,
+    i_waddr: input  logic<12>,
+    i_wdata: input  logic<64>,
+    i_wstrb: input  logic<8> ,
+    i_raddr: input  logic<12>,
+    o_rdata: output logic<64>,
+
+    // Interrupt wires (icvec vectors 0 to 2).
+    o_irq: output logic<3>,
+
+    // The request in translation waits on the walker or the fault queue.
+    o_xwait   : output logic      ,
+    o_xwait_id: output logic<ID_W>,
+
+    // AXI4 slave: the I/O masters.
+    i_s_awvalid: input  logic              ,
+    o_s_awready: output logic              ,
+    i_s_awid   : input  logic      <ID_W>  ,
+    i_s_awaddr : input  pma_pkg::Pa        ,
+    i_s_awlen  : input  logic      <8>     ,
+    i_s_awsize : input  logic      <3>     ,
+    i_s_awburst: input  logic      <2>     ,
+    i_s_awuser : input  logic      <USER_W>,
+    i_s_wvalid : input  logic              ,
+    o_s_wready : output logic              ,
+    i_s_wdata  : input  logic      <64>    ,
+    i_s_wstrb  : input  logic      <8>     ,
+    i_s_wlast  : input  logic              ,
+    o_s_bvalid : output logic              ,
+    i_s_bready : input  logic              ,
+    o_s_bid    : output logic      <ID_W>  ,
+    o_s_bresp  : output logic      <2>     ,
+    i_s_arvalid: input  logic              ,
+    o_s_arready: output logic              ,
+    i_s_arid   : input  logic      <ID_W>  ,
+    i_s_araddr : input  pma_pkg::Pa        ,
+    i_s_arlen  : input  logic      <8>     ,
+    i_s_arsize : input  logic      <3>     ,
+    i_s_arburst: input  logic      <2>     ,
+    i_s_aruser : input  logic      <USER_W>,
+    o_s_rvalid : output logic              ,
+    i_s_rready : input  logic              ,
+    o_s_rid    : output logic      <ID_W>  ,
+    o_s_rdata  : output logic      <64>    ,
+    o_s_rresp  : output logic      <2>     ,
+    o_s_rlast  : output logic              ,
+
+    // AXI4 master: io_axi_slv. The ID is {0, master ID} for a translated
+    // burst and {1, 0} for the IOMMU's own accesses.
+    o_m_awvalid: output logic              ,
+    i_m_awready: input  logic              ,
+    o_m_awid   : output logic      <OW>    ,
+    o_m_awaddr : output pma_pkg::Pa        ,
+    o_m_awlen  : output logic      <8>     ,
+    o_m_awsize : output logic      <3>     ,
+    o_m_awburst: output logic      <2>     ,
+    o_m_awuser : output logic      <USER_W>,
+    o_m_wvalid : output logic              ,
+    i_m_wready : input  logic              ,
+    o_m_wdata  : output logic      <64>    ,
+    o_m_wstrb  : output logic      <8>     ,
+    o_m_wlast  : output logic              ,
+    i_m_bvalid : input  logic              ,
+    o_m_bready : output logic              ,
+    i_m_bid    : input  logic      <OW>    ,
+    i_m_bresp  : input  logic      <2>     ,
+    o_m_arvalid: output logic              ,
+    i_m_arready: input  logic              ,
+    o_m_arid   : output logic      <OW>    ,
+    o_m_araddr : output pma_pkg::Pa        ,
+    o_m_arlen  : output logic      <8>     ,
+    o_m_arsize : output logic      <3>     ,
+    o_m_arburst: output logic      <2>     ,
+    o_m_aruser : output logic      <USER_W>,
+    i_m_rvalid : input  logic              ,
+    o_m_rready : output logic              ,
+    i_m_rid    : input  logic      <OW>    ,
+    i_m_rdata  : input  logic      <64>    ,
+    i_m_rresp  : input  logic      <2>     ,
+    i_m_rlast  : input  logic              ,
+) {
+    const PAL : u32 = pma_pkg::PALEN;
+    const TW  : u32 = if IOTLB_N >= 2 ? $clog2(IOTLB_N) : 1;
+    const DW  : u32 = if DDTC_N >= 2 ? $clog2(DDTC_N) : 1;
+    const PW  : u32 = if PDTC_N >= 2 ? $clog2(PDTC_N) : 1;
+    const NHPM: u32 = 7;
+
+    const CAPS: logic<64> = {25'd0, 1'b1, PAL as 6, 1'b0, 1'b1, 2'b01, 5'd0, 1'b1, 4'd0, 1'b1, 7'd0, 1'b1, 1'b0, 8'h10};
+
+    // Translator states.
+    const T_IDLE : logic<5> = 5'd0;
+    const T_START: logic<5> = 5'd1;
+    const T_DC   : logic<5> = 5'd2; // DDTC lookup
+    const T_DDTI : logic<5> = 5'd3; // issue a DDT read
+    const T_DDTW : logic<5> = 5'd4;
+    const T_PC   : logic<5> = 5'd5; // process context
+    const T_PCI  : logic<5> = 5'd6;
+    const T_PCW  : logic<5> = 5'd7;
+    const T_TLB  : logic<5> = 5'd8;
+    const T_SP   : logic<5> = 5'd9; // first-stage PTE address
+    const T_SI   : logic<5> = 5'd10;
+    const T_SW   : logic<5> = 5'd11;
+    const T_MSI  : logic<5> = 5'd12;
+    const T_MI   : logic<5> = 5'd13;
+    const T_MW   : logic<5> = 5'd14;
+    const T_FILL : logic<5> = 5'd15;
+    const T_GS   : logic<5> = 5'd16; // G-stage translation of g_gpa
+    const T_GI   : logic<5> = 5'd17;
+    const T_GW   : logic<5> = 5'd18;
+    const T_FLT  : logic<5> = 5'd19;
+    const T_FWR  : logic<5> = 5'd20;
+    const T_OUT  : logic<5> = 5'd21;
+
+    // Command queue states.
+    const C_IDLE: logic<3> = 3'd0;
+    const C_RD  : logic<3> = 3'd1;
+    const C_DEC : logic<3> = 3'd2;
+    const C_WAIT: logic<3> = 3'd3; // waits for the translator to be idle
+    const C_FNC : logic<3> = 3'd4;
+    const C_FW  : logic<3> = 3'd5;
+    const C_FEND: logic<3> = 3'd6;
+
+    // Memory engine states.
+    const M_IDLE: logic<3> = 3'd0;
+    const M_AR  : logic<3> = 3'd1;
+    const M_R   : logic<3> = 3'd2;
+    const M_AW  : logic<3> = 3'd3;
+    const M_W   : logic<3> = 3'd4;
+    const M_B   : logic<3> = 3'd5;
+    const M_DONE: logic<3> = 3'd6;
+
+    function pa_ok (
+        a: input logic<64>,
+    ) -> logic {
+        return a[63:PAL] == '0;
+    }
+
+    function wmerge (
+        a   : input logic<64>,
+        d   : input logic<64>,
+        strb: input logic<8> ,
+    ) -> logic<64> {
+        var m: logic<64>;
+        for b in 0..8 {
+            m[b * 8+:8] = if strb[b] ? d[b * 8+:8] : a[b * 8+:8];
+        }
+        return m;
+    }
+
+    // A PTE that faults for an access at level lvl (a write if wr, else a
+    // read). Leaf PTEs need U and A, and D for a write; non-leaf PTEs must
+    // have U, A, D and N clear.
+    function pte_bad (
+        pte: input logic<64>,
+        lvl: input logic<2> ,
+        wr : input logic    ,
+    ) -> logic {
+        var bad: logic;
+        bad = !pte[0] || (!pte[1] && pte[2]) || pte[62:54] != 9'd0;
+        if !(pte[1] || pte[3]) {
+            bad = bad || lvl == 2'd0 || pte[4] || pte[6] || pte[7] || pte[63];
+        } else {
+            bad = bad || (pte[63] && (lvl != 2'd0 || pte[13:10] != 4'b1000)) || (lvl == 2'd2 && pte[27:10] != 18'd0)
+                || (lvl == 2'd1 && pte[18:10] != 9'd0) || !pte[4] || !pte[6] || (if wr ? !(pte[2] && pte[7]) : !pte[1]);
+        }
+        return bad;
+    }
+
+    // The 4 KiB PPN a leaf PTE at level lvl gives page vpn.
+    function pte_ppn (
+        pte: input logic<64>,
+        lvl: input logic<2> ,
+        vpn: input logic<29>,
+    ) -> logic<44> {
+        return if lvl == 2'd2 ?
+            {pte[53:28], vpn[17:0]}
+        : if lvl == 2'd1 ?
+            {pte[53:19], vpn[8:0]}
+        : if pte[63] ?
+            {pte[53:14], vpn[3:0]}
+        :
+            pte[53:10]
+        ;
+    }
+
+    // The table index of page vpn at level lvl (11 bits at the root of
+    // Sv39x4).
+    function vidx (
+        vpn: input logic<29>,
+        lvl: input logic<2> ,
+    ) -> logic<11> {
+        return if lvl == 2'd2 ? vpn[28:18] : if lvl == 2'd1 ? {2'd0, vpn[17:9]} : {2'd0, vpn[8:0]};
+    }
+
+    // A misconfigured extended-format device context.
+    function dc_bad (
+        tc  : input logic<64>,
+        gat : input logic<64>,
+        ta  : input logic<64>,
+        fsc : input logic<64>,
+        msip: input logic<64>,
+        mask: input logic<64>,
+        pat : input logic<64>,
+        rsv : input logic<64>,
+    ) -> logic {
+        var bad: logic;
+        bad = tc[63:32] != 32'd0 || tc[23:12] != 12'd0 || tc[1] || tc[2] || tc[3] || tc[6] || tc[7] || tc[8] || tc[10]
+            || tc[11];
+        if tc[5] {
+            bad = bad || fsc[63:60] >: 4'd1;
+        } else {
+            bad = bad || (fsc[63:60] != 4'd0 && fsc[63:60] != 4'd8) || tc[9];
+        }
+        bad = bad || fsc[59:44] != 16'd0;
+        bad = bad || (gat[63:60] != 4'd0 && gat[63:60] != 4'd8) || (gat[63:60] == 4'd8 && gat[1:0] != 2'd0);
+        bad = bad || ta[11:0] != 12'd0 || ta[63:32] != 32'd0;
+        bad = bad || msip[63:60] >: 4'd1 || msip[59:44] != 16'd0 || (gat[63:60] == 4'd0 && msip[63:60] != 4'd0);
+        bad = bad || mask[63:29] != 35'd0 || pat[63:29] != 35'd0 || rsv != 64'd0;
+        return bad;
+    }
+
+    // A misconfigured process context.
+    function pc_bad (
+        ta : input logic<64>,
+        fsc: input logic<64>,
+    ) -> logic {
+        return ta[11:3] != 9'd0 || ta[63:32] != 32'd0 || (fsc[63:60] != 4'd0 && fsc[63:60] != 4'd8) || fsc[59:44]
+            != 16'd0;
+    }
+
+    // A misconfigured MSI PTE: only basic translate mode is supported.
+    function msi_bad (
+        d0: input logic<64>,
+        d1: input logic<64>,
+    ) -> logic {
+        return d0[63] || d0[2:1] != 2'd3 || d0[9:3] != 7'd0 || d0[62:54] != 9'd0 || d1 != 64'd0;
+    }
+
+    // The bits of x where m is 1, packed at the low end.
+    function msi_ext (
+        x: input logic<29>,
+        m: input logic<29>,
+    ) -> logic<29> {
+        var r: logic<29>;
+        r = 29'd0;
+        for i in 0..29 {
+            if m[28 - i] {
+                r = {r[27:0], x[28 - i]};
+            }
+        }
+        return r;
+    }
+
+    // An illegal or unsupported command.
+    function cmd_bad (
+        d0: input logic<64>,
+        d1: input logic<64>,
+    ) -> logic {
+        var bad: logic;
+        case d0[6:0] {
+            7'd1   : bad = d0[9:7] >: 3'd1 || d0[11] || d0[43:34] != 10'd0 || d0[63:60] != 4'd0 || d1[9:0] != 10'd0
+                || d1[63:62] != 2'd0 || (d0[9:7] == 3'd1 && d0[32]);
+            7'd2   : bad = d0[9:7] != 3'd0 || d0[31:14] != 18'd0 || d1[63:62] != 2'd0;
+            7'd3   : bad = d0[9:7] >: 3'd1 || d0[11:10] != 2'd0 || d0[32] || d0[39:34] != 6'd0 || d1 != 64'd0
+                || (d0[9:7] == 3'd0 && d0[31:12] != 20'd0) || (d0[9:7] == 3'd1 && !d0[33]);
+            default: bad = 1'b1;
+        }
+        return bad;
+    }
+
+    // Event selector evt counts event id for a request with these IDs.
+    function hpm_hit (
+        evt  : input logic<64>,
+        id   : input logic<4> ,
+        did  : input logic<24>,
+        pv   : input logic    ,
+        pid  : input logic<20>,
+        gv   : input logic    ,
+        gscid: input logic<16>,
+        sv   : input logic    ,
+        pscid: input logic<20>,
+    ) -> logic {
+        var dm  : logic<24>;
+        var dval: logic<24>;
+        var ok  : logic    ;
+        dm   = if evt[15] ? evt[59:36] ^ (evt[59:36] + 24'd1) : 24'd0;
+        dval = if evt[62] ? {8'd0, gscid} : did;
+        ok   = evt[14:0] == {11'd0, id} && (!evt[62] || id == 4'd4 || id == 4'd7 || id == 4'd8);
+        if evt[61] {
+            ok = ok && (!evt[62] || gv) && (dval & ~dm) == (evt[59:36] & ~dm);
+        }
+        if evt[60] {
+            ok = ok && (if evt[62] ? sv && pscid == evt[35:16] : pv && pid == evt[35:16]);
+        }
+        return ok;
+    }
+
+    // ------------------------------------------------------------------
+    // State.
+    // ------------------------------------------------------------------
+    var ddtp_mode: logic<4>        ;
+    var ddtp_ppn : logic<44>       ;
+    var cqb_lg   : logic<5>        ;
+    var cqb_ppn  : logic<44>       ;
+    var cqh      : logic<32>       ;
+    var cqt      : logic<32>       ;
+    var cq_en    : logic           ;
+    var cq_ie    : logic           ;
+    var cq_mf    : logic           ;
+    var cq_ill   : logic           ;
+    var cq_fwip  : logic           ;
+    var cq_on    : logic           ;
+    var fqb_lg   : logic<5>        ;
+    var fqb_ppn  : logic<44>       ;
+    var fqh      : logic<32>       ;
+    var fqt      : logic<32>       ;
+    var fq_en    : logic           ;
+    var fq_ie    : logic           ;
+    var fq_mf    : logic           ;
+    var fq_of    : logic           ;
+    var fq_on    : logic           ;
+    var fq_new   : logic           ;
+    var ip_c     : logic           ;
+    var ip_f     : logic           ;
+    var ip_pm    : logic           ;
+    var icv_c    : logic<2>        ;
+    var icv_f    : logic<2>        ;
+    var icv_pm   : logic<2>        ;
+    var hpm_inh  : logic<8>        ;
+    var hpm_cyc  : logic<63>       ;
+    var hpm_cof  : logic           ;
+    var hpm_ctr  : logic<64> [NHPM];
+    var hpm_evt  : logic<64> [NHPM];
+
+    // The request in translation.
+    var t_st   : logic      <5>     ;
+    var up_pref: logic              ; // the channel that wins a tie: 1 AW
+    var rq_wr  : logic              ;
+    var rq_id  : logic      <ID_W>  ;
+    var rq_addr: pma_pkg::Pa        ;
+    var rq_len : logic      <8>     ;
+    var rq_size: logic      <3>     ;
+    var rq_bst : logic      <2>     ;
+    var rq_user: logic      <USER_W>;
+    var out_a  : pma_pkg::Pa        ;
+    var out_bad: logic              ;
+
+    // The device context of the request, once located (cd_ok).
+    var cd_ok   : logic    ;
+    var cd_dtf  : logic    ;
+    var cd_pdtv : logic    ;
+    var cd_dpe  : logic    ;
+    var cd_gat  : logic<64>;
+    var cd_pscid: logic<20>;
+    var cd_fsc  : logic<64>;
+    var cd_msip : logic<64>;
+    var cd_mask : logic<29>;
+    var cd_pat  : logic<29>;
+    // The first stage of the request.
+    var c_s    : logic    ;
+    var c_pscid: logic<20>;
+    var c_fsppn: logic<44>;
+
+    // The walker.
+    var t_lvl  : logic<2> ;
+    var t_a    : logic<64>; // the table being walked
+    var w_pa   : logic<64>; // the SPA to read next, or the translated SPA
+    var t_gpa  : logic<64>;
+    var s_r    : logic    ;
+    var s_w    : logic    ;
+    var g_gpa  : logic<64>;
+    var g_impl : logic    ;
+    var g_ret  : logic<5> ;
+    var g_afc  : logic<12>;
+    var g_lvl  : logic<2> ;
+    var g_a    : logic<64>;
+    var g_r    : logic    ;
+    var g_w    : logic    ;
+    var tl_hv  : logic    ; // the IOTLB hit without permission at tl_hix
+    var tl_hix : logic<TW>;
+    var f_cause: logic<12>;
+    var f_iv2  : logic<64>;
+    var t_mreq : logic    ;
+    var t_mwr  : logic    ;
+    var t_maddr: logic<64>;
+    var t_mlen : logic<3> ;
+
+    // Events of this cycle (bit i is event ID i).
+    var ev: logic<9>;
+
+    // The command queue.
+    var c_st   : logic<3> ;
+    var cmd0   : logic<64>;
+    var cmd1   : logic<64>;
+    var c_mreq : logic    ;
+    var c_mwr  : logic    ;
+    var c_maddr: logic<64>;
+
+    // Bursts passed on and not yet answered.
+    var n_rd: logic<8>;
+    var n_wr: logic<8>;
+
+    // The memory engine.
+    var m_st  : logic      <3>     ;
+    var m_cl  : logic              ; // 1: the command queue
+    var m_wr  : logic              ;
+    var m_addr: pma_pkg::Pa        ;
+    var m_len : logic      <3>     ;
+    var m_beat: logic      <3>     ;
+    var m_wd  : logic      <64> [4];
+    var m_sz2 : logic              ; // a 4-byte write
+    var m_err : logic              ;
+    var m_rb  : logic      <64> [8];
+
+    // The caches.
+    var tl_v    : logic           [IOTLB_N];
+    var tl_s    : logic           [IOTLB_N];
+    var tl_g    : logic           [IOTLB_N];
+    var tl_gscid: logic<16>       [IOTLB_N];
+    var tl_pscid: logic<20>       [IOTLB_N];
+    var tl_vpn  : logic<PAL - 12> [IOTLB_N];
+    var tl_ppn  : logic<PAL - 12> [IOTLB_N];
+    var tl_r    : logic           [IOTLB_N];
+    var tl_w    : logic           [IOTLB_N];
+    var tl_rr   : logic<TW>                ;
+    var dd_v    : logic           [DDTC_N] ;
+    var dd_did  : logic<DID_W>    [DDTC_N] ;
+    var dd_tc   : logic<3>        [DDTC_N] ; // {DPE, PDTV, DTF}
+    var dd_gat  : logic<64>       [DDTC_N] ;
+    var dd_pscid: logic<20>       [DDTC_N] ;
+    var dd_fsc  : logic<64>       [DDTC_N] ;
+    var dd_msip : logic<64>       [DDTC_N] ;
+    var dd_mask : logic<29>       [DDTC_N] ;
+    var dd_pat  : logic<29>       [DDTC_N] ;
+    var dd_rr   : logic<DW>                ;
+    var pd_v    : logic           [PDTC_N] ;
+    var pd_did  : logic<DID_W>    [PDTC_N] ;
+    var pd_pid  : logic<8>        [PDTC_N] ;
+    var pd_pscid: logic<20>       [PDTC_N] ;
+    var pd_fsc  : logic<64>       [PDTC_N] ;
+    var pd_rr   : logic<PW>                ;
+
+    // ------------------------------------------------------------------
+    // Derived values.
+    // ------------------------------------------------------------------
+    let rq_pv  : logic        = rq_user[USER_W - 1];
+    let rq_pid : logic<8>     = rq_user[DID_W + 7:DID_W];
+    let rq_did : logic<DID_W> = rq_user[DID_W - 1:0];
+    let d24    : logic<24>    = rq_did as 24;
+    let e_pid  : logic<8>     = if rq_pv ? rq_pid : 8'd0;
+    let c_g    : logic        = cd_gat[63:60] == 4'd8;
+    let c_gscid: logic<16>    = if c_g ? cd_gat[59:44] : 16'd0;
+    let s_vpn  : logic<29>    = {2'd0, rq_addr[38:12]};
+    let c_af   : logic<12>    = if rq_wr ? 12'd7 : 12'd5;
+    let c_pf   : logic<12>    = if rq_wr ? 12'd15 : 12'd13;
+    let c_gpf  : logic<12>    = if rq_wr ? 12'd23 : 12'd21;
+    let rb0    : logic<64>    = m_rb[0];
+    let rb1    : logic<64>    = m_rb[1];
+
+    let cq_mask: logic<32> = (32'd2 << cqb_lg) - 32'd1;
+    let fq_mask: logic<32> = (32'd2 << fqb_lg) - 32'd1;
+    let cq_addr: logic<64> = ({20'd0, cqb_ppn} << 12) + ({32'd0, cqh & cq_mask} << 4);
+    let fq_addr: logic<64> = ({20'd0, fqb_ppn} << 12) + ({32'd0, fqt & fq_mask} << 5);
+    let fq_full: logic     = ((fqt + 32'd1) & fq_mask) == (fqh & fq_mask);
+
+    let t_mdone: logic = m_st == M_DONE && !m_cl;
+    let c_mdone: logic = m_st == M_DONE && m_cl;
+
+    // DDTC and PDTC lookups.
+    var dd_hit: logic    ;
+    var dd_hi : logic<DW>;
+    var dd_vi : logic<DW>; // the entry a fill takes
+    var pd_hit: logic    ;
+    var pd_hi : logic<PW>;
+    var pd_vi : logic<PW>;
+    always_comb {
+        dd_hit = 1'b0;
+        dd_hi  = '0;
+        dd_vi  = dd_rr;
+        for i in 0..DDTC_N {
+            if dd_v[i] && dd_did[i] == rq_did {
+                dd_hit = 1'b1;
+                dd_hi  = i as DW;
+            }
+        }
+        for i in 0..DDTC_N {
+            if !dd_v[DDTC_N - 1 - i] {
+                dd_vi = (DDTC_N - 1 - i) as DW;
+            }
+        }
+        pd_hit = 1'b0;
+        pd_hi  = '0;
+        pd_vi  = pd_rr;
+        for i in 0..PDTC_N {
+            if pd_v[i] && pd_did[i] == rq_did && pd_pid[i] == e_pid {
+                pd_hit = 1'b1;
+                pd_hi  = i as PW;
+            }
+        }
+        for i in 0..PDTC_N {
+            if !pd_v[PDTC_N - 1 - i] {
+                pd_vi = (PDTC_N - 1 - i) as PW;
+            }
+        }
+    }
+
+    // IOTLB lookup.
+    var tl_hit : logic    ;
+    var tl_hi  : logic<TW>;
+    var tl_vi  : logic<TW>;
+    let tl_ok  : logic     = tl_hit && (if rq_wr ? tl_w[tl_hi] : tl_r[tl_hi]);
+    let tl_pscq: logic<20> = if c_s ? c_pscid : 20'd0;
+    always_comb {
+        tl_hit = 1'b0;
+        tl_hi  = '0;
+        tl_vi  = tl_rr;
+        for i in 0..IOTLB_N {
+            if tl_v[i] && tl_s[i] == c_s && tl_g[i] == c_g && tl_gscid[i] == c_gscid && tl_pscid[i] == tl_pscq
+                && tl_vpn[i] == rq_addr[PAL - 1:12] {
+                tl_hit = 1'b1;
+                tl_hi  = i as TW;
+            }
+        }
+        for i in 0..IOTLB_N {
+            if !tl_v[IOTLB_N - 1 - i] {
+                tl_vi = (IOTLB_N - 1 - i) as TW;
+            }
+        }
+    }
+
+    // Cache fills and invalidations.
+    let dc_ok    : logic            = !m_err && rb0[0]
+        && !dc_bad(m_rb[0], m_rb[1], m_rb[2], m_rb[3], m_rb[4], m_rb[5], m_rb[6], m_rb[7]);
+    let pc_ok    : logic            = !m_err && rb0[0] && !pc_bad(m_rb[0], m_rb[1]);
+    let dd_fill  : logic            = t_st == T_DDTW && t_mdone && t_lvl == 2'd0 && dc_ok;
+    let pd_fill  : logic            = t_st == T_PCW && t_mdone && pc_ok;
+    let tl_fill  : logic            = t_st == T_FILL && pa_ok(w_pa);
+    let tl_wi    : logic<TW>        = if tl_hv ? tl_hix : tl_vi;
+    let c_apply  : logic            = c_st == C_WAIT && t_st == T_IDLE;
+    let cq_hold  : logic            = c_st == C_WAIT || c_st == C_FNC || c_st == C_FW || c_st == C_FEND;
+    let i_vma    : logic            = c_apply && cmd0[6:0] == 7'd1 && cmd0[9:7] == 3'd0;
+    let i_gvma   : logic            = c_apply && cmd0[6:0] == 7'd1 && cmd0[9:7] == 3'd1;
+    let i_ddt    : logic            = c_apply && cmd0[6:0] == 7'd3 && cmd0[9:7] == 3'd0;
+    let i_pdt    : logic            = c_apply && cmd0[6:0] == 7'd3 && cmd0[9:7] == 3'd1;
+    let i_av     : logic            = cmd0[10];
+    let i_pscv   : logic            = cmd0[32];
+    let i_gv     : logic            = cmd0[33];
+    let i_dv     : logic            = cmd0[33];
+    let i_pscid  : logic<20>        = cmd0[31:12];
+    let i_gscid  : logic<16>        = cmd0[59:44];
+    let i_did    : logic<24>        = cmd0[63:40];
+    let i_page   : logic<52>        = cmd1[61:10];
+    let ddtp_rd  : logic<64>        = {10'd0, ddtp_ppn, 6'd0, ddtp_mode};
+    let wm_ddtp  : logic<64>        = wmerge(ddtp_rd, i_wdata, i_wstrb);
+    let wm_cqb   : logic<64>        = wmerge({10'd0, cqb_ppn, 5'd0, cqb_lg}, i_wdata, i_wstrb);
+    let wm_fqb   : logic<64>        = wmerge({10'd0, fqb_ppn, 5'd0, fqb_lg}, i_wdata, i_wstrb);
+    let wm_cqt   : logic<64>        = wmerge({cqt, cqh}, i_wdata, i_wstrb);
+    let wm_fqh   : logic<64>        = wmerge({fqt, fqh}, i_wdata, i_wstrb);
+    let wm_cyc   : logic<64>        = wmerge({hpm_cof, hpm_cyc}, i_wdata, i_wstrb);
+    let w_mode   : logic<4>         = wm_ddtp[3:0];
+    let dir_flush: logic            = i_wen && i_waddr[11:3] == 9'd2 && w_mode <= 4'd4;
+    var wm_ctr   : logic<64> [NHPM];
+    var wm_evt   : logic<64> [NHPM];
+    always_comb {
+        for k in 0..NHPM {
+            wm_ctr[k] = wmerge(hpm_ctr[k], i_wdata, i_wstrb);
+            wm_evt[k] = wmerge(hpm_evt[k], i_wdata, i_wstrb);
+        }
+    }
+
+    always_ff (clk, rst) {
+        if_reset {
+            for i in 0..IOTLB_N {
+                tl_v[i] = 1'b0;
+            }
+            for i in 0..DDTC_N {
+                dd_v[i] = 1'b0;
+            }
+            for i in 0..PDTC_N {
+                pd_v[i] = 1'b0;
+            }
+            tl_rr = '0;
+            dd_rr = '0;
+            pd_rr = '0;
+        } else {
+            for i in 0..IOTLB_N {
+                if i_vma && tl_v[i] && (if i_gv ? tl_g[i] && tl_gscid[i] == i_gscid : !tl_g[i])
+                    && (!i_pscv || (tl_s[i] && tl_pscid[i] == i_pscid)) && (!i_av || (tl_vpn[i] as 52) == i_page) {
+                    tl_v[i] = 1'b0;
+                }
+                if i_gvma && tl_v[i] && tl_g[i] && (!i_gv || tl_gscid[i] == i_gscid) {
+                    tl_v[i] = 1'b0;
+                }
+            }
+            for i in 0..DDTC_N {
+                if dir_flush || (i_ddt && (!i_dv || (dd_did[i] as 24) == i_did)) {
+                    dd_v[i] = 1'b0;
+                }
+            }
+            for i in 0..PDTC_N {
+                if dir_flush || (i_ddt && (!i_dv || (pd_did[i] as 24) == i_did))
+                    || (i_pdt && (pd_did[i] as 24) == i_did && {12'd0, pd_pid[i]} == i_pscid) {
+                    pd_v[i] = 1'b0;
+                }
+            }
+            if tl_fill {
+                tl_v[tl_wi] = 1'b1;
+                if !tl_hv {
+                    tl_rr = tl_vi + 1;
+                }
+            }
+            if dd_fill {
+                dd_v[dd_vi] = 1'b1;
+                dd_rr       = dd_vi + 1;
+            }
+            if pd_fill {
+                pd_v[pd_vi] = 1'b1;
+                pd_rr       = pd_vi + 1;
+            }
+        }
+    }
+
+    // Cache payload: written with the valid bit, no reset.
+    always_ff (clk) {
+        if tl_fill {
+            tl_s[tl_wi]     = c_s;
+            tl_g[tl_wi]     = c_g;
+            tl_gscid[tl_wi] = c_gscid;
+            tl_pscid[tl_wi] = tl_pscq;
+            tl_vpn[tl_wi]   = rq_addr[PAL - 1:12];
+            tl_ppn[tl_wi]   = w_pa[PAL - 1:12];
+            tl_r[tl_wi]     = s_r && g_r;
+            tl_w[tl_wi]     = s_w && g_w;
+        }
+        if dd_fill {
+            dd_did[dd_vi]   = rq_did;
+            dd_tc[dd_vi]    = {rb0[9], rb0[5], rb0[4]};
+            dd_gat[dd_vi]   = m_rb[1];
+            dd_pscid[dd_vi] = m_rb[2][31:12];
+            dd_fsc[dd_vi]   = m_rb[3];
+            dd_msip[dd_vi]  = m_rb[4];
+            dd_mask[dd_vi]  = m_rb[5][28:0];
+            dd_pat[dd_vi]   = m_rb[6][28:0];
+        }
+        if pd_fill {
+            pd_did[pd_vi]   = rq_did;
+            pd_pid[pd_vi]   = e_pid;
+            pd_pscid[pd_vi] = rb0[31:12];
+            pd_fsc[pd_vi]   = rb1;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The translated bursts and the memory engine share io_axi_mux.
+    // ------------------------------------------------------------------
+    var x_arready: logic    ;
+    var x_awready: logic    ;
+    var e_awvalid: logic    ;
+    var e_awready: logic    ;
+    var e_wvalid : logic    ;
+    var e_wready : logic    ;
+    var e_bvalid : logic    ;
+    var e_bresp  : logic<2> ;
+    var e_arvalid: logic    ;
+    var e_arready: logic    ;
+    var e_rvalid : logic    ;
+    var e_rdata  : logic<64>;
+    var e_rresp  : logic<2> ;
+    var e_rlast  : logic    ;
+
+    let up_aw : logic = if i_s_arvalid && i_s_awvalid ? up_pref : i_s_awvalid;
+    let t_take: logic = t_st == T_IDLE && !cq_hold && (i_s_arvalid || i_s_awvalid);
+    assign o_s_arready = t_take && !up_aw;
+    assign o_s_awready = t_take && up_aw;
+    let out_hs: logic = t_st == T_OUT && (if rq_wr ? x_awready : x_arready);
+
+    inst u_mux: io_axi_mux #(
+        ID_W  : ID_W  ,
+        USER_W: USER_W,
+    ) (
+        clk                                                         ,
+        rst                                                         ,
+        i0_awvalid: t_st == T_OUT && rq_wr,
+        o0_awready: x_awready                                       ,
+        i0_awid   : rq_id                                           ,
+        i0_awaddr : out_a                                           ,
+        i0_awlen  : rq_len                                          ,
+        i0_awsize : rq_size                                         ,
+        i0_awburst: if out_bad ? 2'b00 : rq_bst,
+        i0_awuser : rq_user                                         ,
+        i0_wvalid : i_s_wvalid                                      ,
+        o0_wready : o_s_wready                                      ,
+        i0_wdata  : i_s_wdata                                       ,
+        i0_wstrb  : i_s_wstrb                                       ,
+        i0_wlast  : i_s_wlast                                       ,
+        o0_bvalid : o_s_bvalid                                      ,
+        i0_bready : i_s_bready                                      ,
+        o0_bid    : o_s_bid                                         ,
+        o0_bresp  : o_s_bresp                                       ,
+        i0_arvalid: t_st == T_OUT && !rq_wr,
+        o0_arready: x_arready                                       ,
+        i0_arid   : rq_id                                           ,
+        i0_araddr : out_a                                           ,
+        i0_arlen  : rq_len                                          ,
+        i0_arsize : rq_size                                         ,
+        i0_arburst: if out_bad ? 2'b00 : rq_bst,
+        i0_aruser : rq_user                                         ,
+        o0_rvalid : o_s_rvalid                                      ,
+        i0_rready : i_s_rready                                      ,
+        o0_rid    : o_s_rid                                         ,
+        o0_rdata  : o_s_rdata                                       ,
+        o0_rresp  : o_s_rresp                                       ,
+        o0_rlast  : o_s_rlast                                       ,
+        i1_awvalid: e_awvalid                                       ,
+        o1_awready: e_awready                                       ,
+        i1_awid   : '0                                              ,
+        i1_awaddr : m_addr                                          ,
+        i1_awlen  : {5'd0, m_len},
+        i1_awsize : if m_sz2 ? 3'd2 : 3'd3,
+        i1_awburst: 2'b01                                           ,
+        i1_awuser : '0                                              ,
+        i1_wvalid : e_wvalid                                        ,
+        o1_wready : e_wready                                        ,
+        i1_wdata  : m_wd[m_beat[1:0]]                               ,
+        i1_wstrb  : if !m_sz2 ? 8'hff : if m_addr[2] ? 8'hf0 : 8'h0f,
+        i1_wlast  : m_beat == m_len,
+        o1_bvalid : e_bvalid                                        ,
+        i1_bready : 1'b1                                            ,
+        o1_bid    : _                                               ,
+        o1_bresp  : e_bresp                                         ,
+        i1_arvalid: e_arvalid                                       ,
+        o1_arready: e_arready                                       ,
+        i1_arid   : '0                                              ,
+        i1_araddr : m_addr                                          ,
+        i1_arlen  : {5'd0, m_len},
+        i1_arsize : 3'd3                                            ,
+        i1_arburst: 2'b01                                           ,
+        i1_aruser : '0                                              ,
+        o1_rvalid : e_rvalid                                        ,
+        i1_rready : 1'b1                                            ,
+        o1_rid    : _                                               ,
+        o1_rdata  : e_rdata                                         ,
+        o1_rresp  : e_rresp                                         ,
+        o1_rlast  : e_rlast                                         ,
+        o_awvalid : o_m_awvalid                                     ,
+        i_awready : i_m_awready                                     ,
+        o_awid    : o_m_awid                                        ,
+        o_awaddr  : o_m_awaddr                                      ,
+        o_awlen   : o_m_awlen                                       ,
+        o_awsize  : o_m_awsize                                      ,
+        o_awburst : o_m_awburst                                     ,
+        o_awuser  : o_m_awuser                                      ,
+        o_wvalid  : o_m_wvalid                                      ,
+        i_wready  : i_m_wready                                      ,
+        o_wdata   : o_m_wdata                                       ,
+        o_wstrb   : o_m_wstrb                                       ,
+        o_wlast   : o_m_wlast                                       ,
+        i_bvalid  : i_m_bvalid                                      ,
+        o_bready  : o_m_bready                                      ,
+        i_bid     : i_m_bid                                         ,
+        i_bresp   : i_m_bresp                                       ,
+        o_arvalid : o_m_arvalid                                     ,
+        i_arready : i_m_arready                                     ,
+        o_arid    : o_m_arid                                        ,
+        o_araddr  : o_m_araddr                                      ,
+        o_arlen   : o_m_arlen                                       ,
+        o_arsize  : o_m_arsize                                      ,
+        o_arburst : o_m_arburst                                     ,
+        o_aruser  : o_m_aruser                                      ,
+        i_rvalid  : i_m_rvalid                                      ,
+        o_rready  : o_m_rready                                      ,
+        i_rid     : i_m_rid                                         ,
+        i_rdata   : i_m_rdata                                       ,
+        i_rresp   : i_m_rresp                                       ,
+        i_rlast   : i_m_rlast                                       ,
+    );
+
+    // The memory engine: one access at a time for the translator (first)
+    // and the command queue, a burst of up to 8 dwords.
+    assign e_arvalid = m_st == M_AR;
+    assign e_awvalid = m_st == M_AW;
+    assign e_wvalid  = m_st == M_W;
+
+    // The fault record of the request.
+    var fr: logic<64> [4];
+    always_comb {
+        fr[0] = {d24, (if rq_wr ? 6'd3 : 6'd2), 1'b0, rq_pv, {12'd0, e_pid}, f_cause};
+        fr[1] = 64'd0;
+        fr[2] = rq_addr as 64;
+        fr[3] = f_iv2;
+    }
+
+    always_ff (clk, rst) {
+        if_reset {
+            m_st   = M_IDLE;
+            m_cl   = 1'b0;
+            m_wr   = 1'b0;
+            m_addr = '0;
+            m_len  = 3'd0;
+            m_beat = 3'd0;
+            m_sz2  = 1'b0;
+            m_err  = 1'b0;
+            for i in 0..4 {
+                m_wd[i] = 64'd0;
+            }
+            for i in 0..8 {
+                m_rb[i] = 64'd0;
+            }
+        } else {
+            case m_st {
+                M_IDLE: {
+                    m_beat = 3'd0;
+                    m_err  = 1'b0;
+                    if t_mreq {
+                        m_cl   = 1'b0;
+                        m_wr   = t_mwr;
+                        m_addr = t_maddr[PAL - 1:0];
+                        m_len  = t_mlen;
+                        m_sz2  = 1'b0;
+                        for i in 0..4 {
+                            m_wd[i] = fr[i];
+                        }
+                        m_st = if t_mwr ? M_AW : M_AR;
+                    } else if c_mreq {
+                        m_cl    = 1'b1;
+                        m_wr    = c_mwr;
+                        m_addr  = c_maddr[PAL - 1:0];
+                        m_len   = if c_mwr ? 3'd0 : 3'd1;
+                        m_sz2   = c_mwr;
+                        m_wd[0] = {cmd0[63:32], cmd0[63:32]};
+                        m_st    = if c_mwr ? M_AW : M_AR;
+                    }
+                }
+                M_AR: {
+                    if e_arready {
+                        m_st = M_R;
+                    }
+                }
+                M_R: {
+                    if e_rvalid {
+                        m_rb[m_beat] = e_rdata;
+                        m_err        = m_err || e_rresp != 2'b00;
+                        m_beat       = m_beat + 3'd1;
+                        if e_rlast {
+                            m_st = M_DONE;
+                        }
+                    }
+                }
+                M_AW: {
+                    if e_awready {
+                        m_st = M_W;
+                    }
+                }
+                M_W: {
+                    if e_wready {
+                        if m_beat == m_len {
+                            m_st = M_B;
+                        } else {
+                            m_beat = m_beat + 3'd1;
+                        }
+                    }
+                }
+                M_B: {
+                    if e_bvalid {
+                        m_err = e_bresp != 2'b00;
+                        m_st  = M_DONE;
+                    }
+                }
+                default: {
+                    m_st = M_IDLE;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Registers, the command queue, the translator and the counters.
+    // ------------------------------------------------------------------
+    let wi     : logic<9>  = i_waddr[11:3];
+    let wd     : logic<64> = i_wdata;
+    let msi_hit: logic     = c_g && cd_msip[63:60] == 4'd1 && t_gpa[63:41] == 23'd0 && (t_gpa[40:12] & ~cd_mask)
+        == (cd_pat & ~cd_mask);
+    let ddt_a  : logic<64> = if t_lvl == 2'd0 ?
+        t_a + {52'd0, d24[5:0], 6'd0}
+    : if t_lvl == 2'd2 ?
+        t_a + {52'd0, d24[23:15], 3'd0}
+    :
+        t_a + {52'd0, d24[14:6], 3'd0}
+    ;
+    let pte_sa : logic<64> = t_a + {50'd0, vidx(s_vpn, t_lvl), 3'd0};
+    let pte_ga : logic<64> = g_a + {50'd0, vidx(g_gpa[40:12], g_lvl), 3'd0};
+
+    always_ff (clk, rst) {
+        if_reset {
+            ddtp_mode = 4'd1;
+            ddtp_ppn  = 44'd0;
+            cqb_lg    = 5'd0;
+            cqb_ppn   = 44'd0;
+            cqh       = 32'd0;
+            cqt       = 32'd0;
+            cq_en     = 1'b0;
+            cq_ie     = 1'b0;
+            cq_mf     = 1'b0;
+            cq_ill    = 1'b0;
+            cq_fwip   = 1'b0;
+            cq_on     = 1'b0;
+            fqb_lg    = 5'd0;
+            fqb_ppn   = 44'd0;
+            fqh       = 32'd0;
+            fqt       = 32'd0;
+            fq_en     = 1'b0;
+            fq_ie     = 1'b0;
+            fq_mf     = 1'b0;
+            fq_of     = 1'b0;
+            fq_on     = 1'b0;
+            fq_new    = 1'b0;
+            ip_c      = 1'b0;
+            ip_f      = 1'b0;
+            ip_pm     = 1'b0;
+            icv_c     = 2'd0;
+            icv_f     = 2'd1;
+            icv_pm    = 2'd2;
+            hpm_inh   = 8'd0;
+            hpm_cyc   = 63'd0;
+            hpm_cof   = 1'b0;
+            for k in 0..NHPM {
+                hpm_ctr[k] = 64'd0;
+                hpm_evt[k] = 64'd0;
+            }
+            t_st     = T_IDLE;
+            up_pref  = 1'b0;
+            rq_wr    = 1'b0;
+            rq_id    = '0;
+            rq_addr  = '0;
+            rq_len   = 8'd0;
+            rq_size  = 3'd0;
+            rq_bst   = 2'd0;
+            rq_user  = '0;
+            out_a    = '0;
+            out_bad  = 1'b0;
+            cd_ok    = 1'b0;
+            cd_dtf   = 1'b0;
+            cd_pdtv  = 1'b0;
+            cd_dpe   = 1'b0;
+            cd_gat   = 64'd0;
+            cd_pscid = 20'd0;
+            cd_fsc   = 64'd0;
+            cd_msip  = 64'd0;
+            cd_mask  = 29'd0;
+            cd_pat   = 29'd0;
+            c_s      = 1'b0;
+            c_pscid  = 20'd0;
+            c_fsppn  = 44'd0;
+            t_lvl    = 2'd0;
+            t_a      = 64'd0;
+            w_pa     = 64'd0;
+            t_gpa    = 64'd0;
+            s_r      = 1'b0;
+            s_w      = 1'b0;
+            g_gpa    = 64'd0;
+            g_impl   = 1'b0;
+            g_ret    = T_IDLE;
+            g_afc    = 12'd0;
+            g_lvl    = 2'd0;
+            g_a      = 64'd0;
+            g_r      = 1'b0;
+            g_w      = 1'b0;
+            tl_hv    = 1'b0;
+            tl_hix   = '0;
+            f_cause  = 12'd0;
+            f_iv2    = 64'd0;
+            t_mreq   = 1'b0;
+            t_mwr    = 1'b0;
+            t_maddr  = 64'd0;
+            t_mlen   = 3'd0;
+            ev       = 9'd0;
+            c_st     = C_IDLE;
+            cmd0     = 64'd0;
+            cmd1     = 64'd0;
+            c_mreq   = 1'b0;
+            c_mwr    = 1'b0;
+            c_maddr  = 64'd0;
+            n_rd     = 8'd0;
+            n_wr     = 8'd0;
+        } else {
+            // Bursts passed on and not answered yet.
+            n_rd = n_rd + ((out_hs && !rq_wr) as 8) - ((o_s_rvalid && i_s_rready && o_s_rlast) as 8);
+            n_wr = n_wr + ((out_hs && rq_wr) as 8) - ((o_s_bvalid && i_s_bready) as 8);
+
+            // ------------------------------------------------------------
+            // The translator.
+            // ------------------------------------------------------------
+            ev     = 9'd0;
+            fq_new = 1'b0;
+            case t_st {
+                T_IDLE: {
+                    if t_take {
+                        rq_wr   = up_aw;
+                        up_pref = !up_aw;
+                        rq_id   = if up_aw ? i_s_awid : i_s_arid;
+                        rq_addr = if up_aw ? i_s_awaddr : i_s_araddr;
+                        rq_len  = if up_aw ? i_s_awlen : i_s_arlen;
+                        rq_size = if up_aw ? i_s_awsize : i_s_arsize;
+                        rq_bst  = if up_aw ? i_s_awburst : i_s_arburst;
+                        rq_user = if up_aw ? i_s_awuser : i_s_aruser;
+                        ev[1]   = 1'b1;
+                        t_st    = T_START;
+                    }
+                }
+                T_START: {
+                    cd_ok   = 1'b0;
+                    c_s     = 1'b0;
+                    c_pscid = 20'd0;
+                    out_a   = rq_addr;
+                    out_bad = 1'b0;
+                    tl_hv   = 1'b0;
+                    if ddtp_mode == 4'd0 {
+                        t_st    = T_FLT;
+                        f_cause = 12'd256;
+                        f_iv2   = 64'd0;
+                    } else if ddtp_mode == 4'd1 {
+                        t_st = T_OUT;
+                    } else if (ddtp_mode == 4'd2 && d24[23:6] != 18'd0) || (ddtp_mode == 4'd3 && d24[23:15] != 9'd0) {
+                        t_st    = T_FLT;
+                        f_cause = 12'd260;
+                        f_iv2   = 64'd0;
+                    } else {
+                        t_st = T_DC;
+                    }
+                }
+                T_DC: {
+                    if dd_hit {
+                        cd_ok    = 1'b1;
+                        cd_dtf   = dd_tc[dd_hi][0];
+                        cd_pdtv  = dd_tc[dd_hi][1];
+                        cd_dpe   = dd_tc[dd_hi][2];
+                        cd_gat   = dd_gat[dd_hi];
+                        cd_pscid = dd_pscid[dd_hi];
+                        cd_fsc   = dd_fsc[dd_hi];
+                        cd_msip  = dd_msip[dd_hi];
+                        cd_mask  = dd_mask[dd_hi];
+                        cd_pat   = dd_pat[dd_hi];
+                        t_st     = T_PC;
+                    } else {
+                        ev[5] = 1'b1;
+                        t_lvl = ddtp_mode[1:0] - 2'd2;
+                        t_a   = {20'd0, ddtp_ppn} << 12;
+                        t_st  = T_DDTI;
+                    }
+                }
+                T_DDTI: {
+                    if !pa_ok(ddt_a) {
+                        t_st    = T_FLT;
+                        f_cause = 12'd257;
+                        f_iv2   = 64'd0;
+                    } else {
+                        t_mreq  = 1'b1;
+                        t_mwr   = 1'b0;
+                        t_maddr = ddt_a;
+                        t_mlen  = if t_lvl == 2'd0 ? 3'd7 : 3'd0;
+                        t_st    = T_DDTW;
+                    }
+                }
+                T_DDTW: {
+                    if t_mdone {
+                        t_mreq = 1'b0;
+                        if m_err {
+                            t_st    = T_FLT;
+                            f_cause = 12'd257;
+                            f_iv2   = 64'd0;
+                        } else if !rb0[0] {
+                            t_st    = T_FLT;
+                            f_cause = 12'd258;
+                            f_iv2   = 64'd0;
+                        } else if t_lvl != 2'd0 {
+                            if rb0[9:1] != 9'd0 || rb0[63:54] != 10'd0 {
+                                t_st    = T_FLT;
+                                f_cause = 12'd259;
+                                f_iv2   = 64'd0;
+                            } else {
+                                t_a   = {8'd0, rb0[53:10], 12'd0};
+                                t_lvl = t_lvl - 2'd1;
+                                t_st  = T_DDTI;
+                            }
+                        } else if !dc_ok {
+                            t_st    = T_FLT;
+                            f_cause = 12'd259;
+                            f_iv2   = 64'd0;
+                        } else {
+                            cd_ok    = 1'b1;
+                            cd_dtf   = rb0[4];
+                            cd_pdtv  = rb0[5];
+                            cd_dpe   = rb0[9];
+                            cd_gat   = m_rb[1];
+                            cd_pscid = m_rb[2][31:12];
+                            cd_fsc   = m_rb[3];
+                            cd_msip  = m_rb[4];
+                            cd_mask  = m_rb[5][28:0];
+                            cd_pat   = m_rb[6][28:0];
+                            t_st     = T_PC;
+                        }
+                    }
+                }
+                T_PC: {
+                    if rq_pv && !cd_pdtv {
+                        t_st    = T_FLT;
+                        f_cause = 12'd260;
+                        f_iv2   = 64'd0;
+                    } else if !cd_pdtv {
+                        c_s     = cd_fsc[63:60] == 4'd8;
+                        c_pscid = cd_pscid;
+                        c_fsppn = cd_fsc[43:0];
+                        t_st    = T_TLB;
+                    } else if (!rq_pv && !cd_dpe) || cd_fsc[63:60] == 4'd0 {
+                        c_s     = 1'b0;
+                        c_pscid = 20'd0;
+                        t_st    = T_TLB;
+                    } else if pd_hit {
+                        c_s     = pd_fsc[pd_hi][63:60] == 4'd8;
+                        c_pscid = pd_pscid[pd_hi];
+                        c_fsppn = pd_fsc[pd_hi][43:0];
+                        t_st    = T_TLB;
+                    } else {
+                        ev[6] = 1'b1;
+                        if c_g {
+                            g_gpa  = ({20'd0, cd_fsc[43:0]} << 12) + {52'd0, e_pid, 4'd0};
+                            g_impl = 1'b1;
+                            g_ret  = T_PCI;
+                            g_afc  = 12'd265;
+                            t_st   = T_GS;
+                        } else {
+                            w_pa = ({20'd0, cd_fsc[43:0]} << 12) + {52'd0, e_pid, 4'd0};
+                            t_st = T_PCI;
+                        }
+                    }
+                }
+                T_PCI: {
+                    if !pa_ok(w_pa) {
+                        t_st    = T_FLT;
+                        f_cause = 12'd265;
+                        f_iv2   = 64'd0;
+                    } else {
+                        t_mreq  = 1'b1;
+                        t_mwr   = 1'b0;
+                        t_maddr = w_pa;
+                        t_mlen  = 3'd1;
+                        t_st    = T_PCW;
+                    }
+                }
+                T_PCW: {
+                    if t_mdone {
+                        t_mreq = 1'b0;
+                        if m_err {
+                            t_st    = T_FLT;
+                            f_cause = 12'd265;
+                            f_iv2   = 64'd0;
+                        } else if !rb0[0] {
+                            t_st    = T_FLT;
+                            f_cause = 12'd266;
+                            f_iv2   = 64'd0;
+                        } else if !pc_ok {
+                            t_st    = T_FLT;
+                            f_cause = 12'd267;
+                            f_iv2   = 64'd0;
+                        } else {
+                            c_s     = rb1[63:60] == 4'd8;
+                            c_pscid = rb0[31:12];
+                            c_fsppn = rb1[43:0];
+                            t_st    = T_TLB;
+                        }
+                    }
+                }
+                T_TLB: {
+                    s_r = 1'b1;
+                    s_w = 1'b1;
+                    if !c_s && !c_g {
+                        t_st = T_OUT;
+                    } else if c_s && rq_addr[PAL - 1:38] != '0 {
+                        t_st    = T_FLT;
+                        f_cause = c_pf;
+                        f_iv2   = 64'd0;
+                    } else if tl_ok {
+                        out_a = {tl_ppn[tl_hi], rq_addr[11:0]};
+                        t_st  = T_OUT;
+                    } else {
+                        ev[4]  = 1'b1;
+                        tl_hv  = tl_hit;
+                        tl_hix = tl_hi;
+                        if c_s {
+                            ev[7] = 1'b1;
+                            t_lvl = 2'd2;
+                            t_a   = {20'd0, c_fsppn} << 12;
+                            t_st  = T_SP;
+                        } else {
+                            t_gpa = rq_addr as 64;
+                            t_st  = T_MSI;
+                        }
+                    }
+                }
+                T_SP: {
+                    if c_g {
+                        g_gpa  = pte_sa;
+                        g_impl = 1'b1;
+                        g_ret  = T_SI;
+                        g_afc  = c_af;
+                        t_st   = T_GS;
+                    } else {
+                        w_pa = pte_sa;
+                        t_st = T_SI;
+                    }
+                }
+                T_SI: {
+                    if !pa_ok(w_pa) {
+                        t_st    = T_FLT;
+                        f_cause = c_af;
+                        f_iv2   = 64'd0;
+                    } else {
+                        t_mreq  = 1'b1;
+                        t_mwr   = 1'b0;
+                        t_maddr = w_pa;
+                        t_mlen  = 3'd0;
+                        t_st    = T_SW;
+                    }
+                }
+                T_SW: {
+                    if t_mdone {
+                        t_mreq = 1'b0;
+                        if m_err {
+                            t_st    = T_FLT;
+                            f_cause = c_af;
+                            f_iv2   = 64'd0;
+                        } else if pte_bad(rb0, t_lvl, rq_wr) {
+                            t_st    = T_FLT;
+                            f_cause = c_pf;
+                            f_iv2   = 64'd0;
+                        } else if rb0[1] || rb0[3] {
+                            t_gpa = {8'd0, pte_ppn(rb0, t_lvl, s_vpn), rq_addr[11:0]};
+                            s_r   = rb0[1];
+                            s_w   = rb0[2] && rb0[7];
+                            t_st  = T_MSI;
+                        } else {
+                            t_a   = {8'd0, rb0[53:10], 12'd0};
+                            t_lvl = t_lvl - 2'd1;
+                            t_st  = T_SP;
+                        }
+                    }
+                }
+                T_MSI: {
+                    g_r = 1'b1;
+                    g_w = 1'b1;
+                    if msi_hit {
+                        w_pa = ({20'd0, cd_msip[43:0]} << 12) | {31'd0, msi_ext(t_gpa[40:12], cd_mask), 4'd0};
+                        t_st = T_MI;
+                    } else if c_g {
+                        g_gpa  = t_gpa;
+                        g_impl = 1'b0;
+                        g_ret  = T_FILL;
+                        g_afc  = c_af;
+                        t_st   = T_GS;
+                    } else {
+                        w_pa = t_gpa;
+                        t_st = T_FILL;
+                    }
+                }
+                T_MI: {
+                    if !pa_ok(w_pa) {
+                        t_st    = T_FLT;
+                        f_cause = 12'd261;
+                        f_iv2   = 64'd0;
+                    } else {
+                        t_mreq  = 1'b1;
+                        t_mwr   = 1'b0;
+                        t_maddr = w_pa;
+                        t_mlen  = 3'd1;
+                        t_st    = T_MW;
+                    }
+                }
+                T_MW: {
+                    if t_mdone {
+                        t_mreq = 1'b0;
+                        if m_err {
+                            t_st    = T_FLT;
+                            f_cause = 12'd261;
+                            f_iv2   = 64'd0;
+                        } else if !rb0[0] {
+                            t_st    = T_FLT;
+                            f_cause = 12'd262;
+                            f_iv2   = 64'd0;
+                        } else if msi_bad(rb0, rb1) {
+                            t_st    = T_FLT;
+                            f_cause = 12'd263;
+                            f_iv2   = 64'd0;
+                        } else if rb0[53:PAL - 2] != '0 {
+                            t_st    = T_FLT;
+                            f_cause = c_af;
+                            f_iv2   = 64'd0;
+                        } else {
+                            out_a = {rb0[PAL - 3:10], t_gpa[11:0]};
+                            t_st  = T_OUT;
+                        }
+                    }
+                }
+                T_FILL: {
+                    if !pa_ok(w_pa) {
+                        t_st    = T_FLT;
+                        f_cause = c_af;
+                        f_iv2   = 64'd0;
+                    } else {
+                        out_a = w_pa[PAL - 1:0];
+                        t_st  = T_OUT;
+                    }
+                }
+                T_GS: {
+                    if g_gpa[63:41] != 23'd0 {
+                        t_st    = T_FLT;
+                        f_cause = c_gpf;
+                        f_iv2   = {g_gpa[63:2], 1'b0, g_impl};
+                    } else {
+                        ev[8] = 1'b1;
+                        g_lvl = 2'd2;
+                        g_a   = {20'd0, cd_gat[43:0]} << 12;
+                        t_st  = T_GI;
+                    }
+                }
+                T_GI: {
+                    if !pa_ok(pte_ga) {
+                        t_st    = T_FLT;
+                        f_cause = g_afc;
+                        f_iv2   = 64'd0;
+                    } else {
+                        t_mreq  = 1'b1;
+                        t_mwr   = 1'b0;
+                        t_maddr = pte_ga;
+                        t_mlen  = 3'd0;
+                        t_st    = T_GW;
+                    }
+                }
+                T_GW: {
+                    if t_mdone {
+                        t_mreq = 1'b0;
+                        if m_err {
+                            t_st    = T_FLT;
+                            f_cause = g_afc;
+                            f_iv2   = 64'd0;
+                        } else if pte_bad(rb0, g_lvl, !g_impl && rq_wr) {
+                            t_st    = T_FLT;
+                            f_cause = c_gpf;
+                            f_iv2   = {g_gpa[63:2], 1'b0, g_impl};
+                        } else if rb0[1] || rb0[3] {
+                            w_pa = {8'd0, pte_ppn(rb0, g_lvl, g_gpa[40:12]), g_gpa[11:0]};
+                            g_r  = rb0[1];
+                            g_w  = rb0[2] && rb0[7];
+                            t_st = g_ret;
+                        } else {
+                            g_a   = {8'd0, rb0[53:10], 12'd0};
+                            g_lvl = g_lvl - 2'd1;
+                            t_st  = T_GI;
+                        }
+                    }
+                }
+                T_FLT: {
+                    out_bad = 1'b1;
+                    if (cd_ok && cd_dtf) || !fq_on || !fq_en || fq_mf || fq_of {
+                        t_st = T_OUT;
+                    } else if fq_full {
+                        fq_of = 1'b1;
+                        t_st  = T_OUT;
+                    } else if !pa_ok(fq_addr) {
+                        fq_mf = 1'b1;
+                        t_st  = T_OUT;
+                    } else {
+                        t_mreq  = 1'b1;
+                        t_mwr   = 1'b1;
+                        t_maddr = fq_addr;
+                        t_mlen  = 3'd3;
+                        t_st    = T_FWR;
+                    }
+                }
+                T_FWR: {
+                    if t_mdone {
+                        t_mreq = 1'b0;
+                        if m_err {
+                            fq_mf = 1'b1;
+                        } else {
+                            fqt    = (fqt + 32'd1) & fq_mask;
+                            fq_new = 1'b1;
+                        }
+                        t_st = T_OUT;
+                    }
+                }
+                T_OUT: {
+                    if out_hs {
+                        t_st = T_IDLE;
+                    }
+                }
+                default: {
+                    t_st = T_IDLE;
+                }
+            }
+
+            // ------------------------------------------------------------
+            // The command queue.
+            // ------------------------------------------------------------
+            case c_st {
+                C_IDLE: {
+                    if cq_on && cq_en && (cqh & cq_mask) != (cqt & cq_mask) && !cq_mf && !cq_ill {
+                        if !pa_ok(cq_addr) {
+                            cq_mf = 1'b1;
+                        } else {
+                            c_mreq  = 1'b1;
+                            c_mwr   = 1'b0;
+                            c_maddr = cq_addr;
+                            c_st    = C_RD;
+                        }
+                    }
+                }
+                C_RD: {
+                    if c_mdone {
+                        c_mreq = 1'b0;
+                        if m_err {
+                            cq_mf = 1'b1;
+                            c_st  = C_IDLE;
+                        } else {
+                            cmd0 = rb0;
+                            cmd1 = rb1;
+                            c_st = C_DEC;
+                        }
+                    }
+                }
+                C_DEC: {
+                    if cmd_bad(cmd0, cmd1) {
+                        cq_ill = 1'b1;
+                        c_st   = C_IDLE;
+                    } else {
+                        c_st = C_WAIT;
+                    }
+                }
+                C_WAIT: {
+                    if c_apply {
+                        if cmd0[6:0] == 7'd2 {
+                            c_st = C_FNC;
+                        } else {
+                            cqh  = (cqh + 32'd1) & cq_mask;
+                            c_st = C_IDLE;
+                        }
+                    }
+                }
+                C_FNC: {
+                    if (!cmd0[12] || n_rd == 8'd0) && (!cmd0[13] || n_wr == 8'd0) {
+                        if cmd0[10] {
+                            if !pa_ok({cmd1[61:0], 2'd0}) {
+                                cq_mf = 1'b1;
+                                c_st  = C_IDLE;
+                            } else {
+                                c_mreq  = 1'b1;
+                                c_mwr   = 1'b1;
+                                c_maddr = {cmd1[61:0], 2'd0};
+                                c_st    = C_FW;
+                            }
+                        } else {
+                            c_st = C_FEND;
+                        }
+                    }
+                }
+                C_FW: {
+                    if c_mdone {
+                        c_mreq = 1'b0;
+                        if m_err {
+                            cq_mf = 1'b1;
+                            c_st  = C_IDLE;
+                        } else {
+                            c_st = C_FEND;
+                        }
+                    }
+                }
+                C_FEND: {
+                    if cmd0[11] {
+                        cq_fwip = 1'b1;
+                    }
+                    cqh  = (cqh + 32'd1) & cq_mask;
+                    c_st = C_IDLE;
+                }
+                default: {
+                    c_st = C_IDLE;
+                }
+            }
+
+            // The queues turn on and off between accesses.
+            if cq_en && !cq_on {
+                cq_on = 1'b1;
+            } else if !cq_en && cq_on && c_st == C_IDLE {
+                cq_on = 1'b0;
+            }
+            if fq_en && !fq_on {
+                fq_on = 1'b1;
+            } else if !fq_en && fq_on && t_st != T_FWR {
+                fq_on = 1'b0;
+            }
+
+            // ------------------------------------------------------------
+            // The counters.
+            // ------------------------------------------------------------
+            if !hpm_inh[0] {
+                if hpm_cyc == '1 && !hpm_cof {
+                    hpm_cof = 1'b1;
+                    ip_pm   = 1'b1;
+                }
+                hpm_cyc = hpm_cyc + 63'd1;
+            }
+            for k in 0..NHPM {
+                if !hpm_inh[k + 1] && ev[hpm_evt[k][3:0]] && hpm_evt[k][14:4] == 11'd0
+                    && hpm_hit(hpm_evt[k], hpm_evt[k][3:0], d24, rq_pv, {12'd0, rq_pid}, c_g, c_gscid, c_s, c_pscid) {
+                    if hpm_ctr[k] == '1 && !hpm_evt[k][63] {
+                        hpm_evt[k][63] = 1'b1;
+                        ip_pm          = 1'b1;
+                    }
+                    hpm_ctr[k] = hpm_ctr[k] + 64'd1;
+                }
+            }
+
+            // ------------------------------------------------------------
+            // Register writes.
+            // ------------------------------------------------------------
+            if i_wen {
+                case wi {
+                    9'd2: {
+                        if w_mode <= 4'd4 {
+                            ddtp_mode = w_mode;
+                            ddtp_ppn  = wm_ddtp[53:10];
+                        }
+                    }
+                    9'd3: {
+                        cqb_lg  = wm_cqb[4:0];
+                        cqb_ppn = wm_cqb[53:10];
+                    }
+                    9'd4: {
+                        if i_wstrb[7:4] != 4'd0 {
+                            cqt = wm_cqt[63:32] & cq_mask;
+                        }
+                    }
+                    9'd5: {
+                        fqb_lg  = wm_fqb[4:0];
+                        fqb_ppn = wm_fqb[53:10];
+                    }
+                    9'd6: {
+                        if i_wstrb[3:0] != 4'd0 {
+                            fqh = wm_fqh[31:0] & fq_mask;
+                        }
+                    }
+                    9'd9: {
+                        if i_wstrb[0] {
+                            if wd[0] && !cq_en {
+                                cqh     = 32'd0;
+                                cq_mf   = 1'b0;
+                                cq_ill  = 1'b0;
+                                cq_fwip = 1'b0;
+                            }
+                            cq_en = wd[0];
+                            cq_ie = wd[1];
+                        }
+                        if i_wstrb[1] {
+                            cq_mf   = cq_mf && !wd[8];
+                            cq_ill  = cq_ill && !wd[10];
+                            cq_fwip = cq_fwip && !wd[11];
+                        }
+                        if i_wstrb[4] {
+                            if wd[32] && !fq_en {
+                                fqt   = 32'd0;
+                                fq_mf = 1'b0;
+                                fq_of = 1'b0;
+                            }
+                            fq_en = wd[32];
+                            fq_ie = wd[33];
+                        }
+                        if i_wstrb[5] {
+                            fq_mf = fq_mf && !wd[40];
+                            fq_of = fq_of && !wd[41];
+                        }
+                    }
+                    9'd10: {
+                        if i_wstrb[4] {
+                            ip_c  = ip_c && !wd[32];
+                            ip_f  = ip_f && !wd[33];
+                            ip_pm = ip_pm && !wd[34];
+                        }
+                    }
+                    9'd11: {
+                        if i_wstrb[4] {
+                            hpm_inh = wd[39:32];
+                        }
+                    }
+                    9'd12: {
+                        hpm_cyc = wm_cyc[62:0];
+                        hpm_cof = wm_cyc[63];
+                    }
+                    9'd95: {
+                        if i_wstrb[0] {
+                            if wd[3:0] <: 4'd3 {
+                                icv_c = wd[1:0];
+                            }
+                            if wd[7:4] <: 4'd3 {
+                                icv_f = wd[5:4];
+                            }
+                        }
+                        if i_wstrb[1] && wd[11:8] <: 4'd3 {
+                            icv_pm = wd[9:8];
+                        }
+                    }
+                    default: {}
+                }
+                for k in 0..NHPM {
+                    if wi == (13 + k) as 9 {
+                        hpm_ctr[k] = wm_ctr[k];
+                    }
+                    if wi == (44 + k) as 9 {
+                        hpm_evt[k] = if wm_evt[k][14:0] >: 15'd8 ? {wm_evt[k][63:15], 15'd0} : wm_evt[k];
+                    }
+                }
+            }
+
+            // Interrupt pending bits: set while their condition holds.
+            if cq_ie && (cq_fwip || cq_ill || cq_mf) {
+                ip_c = 1'b1;
+            }
+            if fq_ie && (fq_of || fq_mf || fq_new) {
+                ip_f = 1'b1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Outputs.
+    // ------------------------------------------------------------------
+    assign o_xwait    = t_st != T_IDLE && t_st != T_START && t_st != T_OUT;
+    assign o_xwait_id = rq_id;
+    for v in 0..3 :g_irq {
+        assign o_irq[v] = (ip_c && icv_c == v as 2) || (ip_f && icv_f == v as 2) || (ip_pm && icv_pm == v as 2);
+    }
+
+    let ri: logic<9> = i_raddr[11:3];
+    always_comb {
+        o_rdata = 64'd0;
+        case ri {
+            9'd0   : o_rdata = CAPS;
+            9'd1   : o_rdata = 64'd2;
+            9'd2   : o_rdata = {10'd0, ddtp_ppn, 6'd0, ddtp_mode};
+            9'd3   : o_rdata = {10'd0, cqb_ppn, 5'd0, cqb_lg};
+            9'd4   : o_rdata = {cqt, cqh};
+            9'd5   : o_rdata = {10'd0, fqb_ppn, 5'd0, fqb_lg};
+            9'd6   : o_rdata = {fqt, fqh};
+            9'd9   : o_rdata = {
+                14'd0, fq_en != fq_on, fq_on, 6'd0, fq_of, fq_mf, 6'd0, fq_ie, fq_en, 14'd0, cq_en != cq_on, cq_on,
+                4'd0, cq_fwip, cq_ill, 1'b0, cq_mf, 6'd0, cq_ie, cq_en
+            };
+            9'd10  : o_rdata = {29'd0, ip_pm, ip_f, ip_c, 32'd0};
+            9'd11  : o_rdata = {
+                24'd0, hpm_inh, 24'd0, hpm_evt[6][63], hpm_evt[5][63], hpm_evt[4][63], hpm_evt[3][63], hpm_evt[2][63],
+                hpm_evt[1][63], hpm_evt[0][63], hpm_cof
+            };
+            9'd12  : o_rdata = {hpm_cof, hpm_cyc};
+            9'd95  : o_rdata = {54'd0, icv_pm, 2'd0, icv_f, 2'd0, icv_c};
+            default: {}
+        }
+        for k in 0..NHPM {
+            if ri == (13 + k) as 9 {
+                o_rdata = hpm_ctr[k];
+            }
+            if ri == (44 + k) as 9 {
+                o_rdata = hpm_evt[k];
+            }
+        }
+    }
+}

@@ -393,6 +393,29 @@ S のページ (`0x1001_0000`) と M のページ (`0x1001_1000`) のどちら�
 - HPM: `iohpmcycles` と `iohpmctr` 1〜7。事象は仕様の番号 (untranslated 要求、IOTLB ミス、DDT walk、PDT walk、1 段目と G 段の walk)。
 - リセット時の `ddtp.iommu_mode` は Bare (§6 の決定)。Off にした後の要求は全て fault になる。
 
+##### IOMMU の実装 (手順 3、2026-12-07)
+
+- モジュールは `src/peripheral/iommu.veryl`。SoC の `IOMMU_EN` (既定 0) で `io_axi_mux` と `io_axi_slv` の間に入る。`IOTLB_N` (既定 16) は SoC の定数、DDTC と PDTC は 4 entry ずつ (モジュールの定数)。レジスタは `soc_pkg::IOMMU_BASE` (`0x0301_0000`) の 4 KiB。PMA の表は `tb_platform_pkg::MAP_AIA_IOMMU` (`MAP_AIA_DMA` にこのページを足したもの)。
+- I/O 経路: IOMMU の中に `io_axi_mux` をもう 1 つ置き、変換した burst (ソース 0、ID は上流の ID) と IOMMU 自身の読み書き (ソース 1、ID 0) を合流させる。`io_axi_slv` の ID はさらに 1 ビット広がる。W、R、B は上流と素通しでつなぐ。変換は 1 本ずつ (AR と AW はラウンドロビン)、burst ごとに 1 回で、変換中は後ろの要求を受け付けない。
+- fault になった burst は FIXED burst として `io_axi_slv` へ送る。`io_axi_slv` は FIXED に全ての beat で SLVERR を返し、書き込みの W も受け取るので、エラーの応答は同じマスタの他の応答の中で順序を保つ。fault record は burst を送る前に書く。
+- capabilities は `0x0000_0068_5042_0210` (version 1.0、Sv39、Sv39x4、MSI_FLAT、IGS = WSI、HPM、PAS 40、PD8)。fctl は WSI = 1 の読み出し専用。pq 系のレジスタ、`msi_cfg_tbl`、`tr_req_*` は 0 を読む。
+- 割込み: icvec のベクタ 0〜2 を 3 本のワイヤにし、APLIC のソース `soc_pkg::IOMMU_SRC` + v (14、15、16) につなぐ。icvec のリセット値は civ 0、fiv 1、pmiv 2 (cq 14、fq 15、pmu 16)。各フィールドは 2 ビットで、3 以上の書き込みはそのフィールドを変えない。piv は 0 固定。
+- キャッシュ: DDTC は DC の必要な部分 (tc の DTF、PDTV、DPE と iohgatp、PSCID、fsc、msiptp、MSI の mask と pattern)、PDTC は {device_id, process_id} を tag にした PC。IOTLB は 4 KiB の entry で、tag は {1 段目あり, G 段あり, GSCID, PSCID, IOVA の page}、中身は合成した PPN と読み書きの許可。許可の無いヒットは walk をやり直してその entry を上書きする。MSI の変換は IOTLB に入れない。
+- ウォーカーは 1 つで、G 段の変換をサブルーチンとして 1 段目の PTE の番地、PDT の番地、最後の GPA に使う。Svnapot の 64 KiB の page は両方の段で扱う (Linux 7.1 の page table が常に使う)。A が無い、書き込みで D が無い leaf は page fault (AMO_HWAD なし)。
+- HPM: `iohpmcycles` と `iohpmctr1`〜`7`。事象 1 (burst ごと)、4 (IOTLB ミス)、5 (DDT walk)、6 (PDT walk)、7 (1 段目の walk)、8 (G 段の walk、暗黙の変換も 1 回ずつ数える) と、仕様の ID のフィルタ (DMASK を含む)。それ以外の eventID の書き込みは 0 になる。`iocountinh` のリセット値は 0。
+- DMA エンジンの `XWAIT` は、そのチャネルの burst が IOMMU の中で walk か fault record の書き込みを待つサイクル数 (DDTC、PDTC、IOTLB に当たるときの数サイクルも含む。Bare では 0)。
+
+仕様の範囲内で選んだこと:
+
+- `ddtp.busy` は常に 0。`cqcsr.busy` と `fqcsr.busy` は queue が on と off の間を移る間だけ 1。ddtp への書き込みは DDTC と PDTC を消す (仕様では残してもよい)。
+- コマンドは、変換中の要求が無いときに実行する (実行中は新しい要求を受け付けない)。IOTINVAL.GVMA は address を見ず、GSCID の entry を全て消す。IOTINVAL.VMA は global の印を持たないので、PSCID の指定で global の mapping も消す。IOFENCE.C の PR と PW は、送り出した burst の応答が全て戻るまで待つ。予約ビットが立ったコマンド (NL と S の拡張も含む) は不正命令。
+- 要求は全て untranslated で、特権は U として扱う (AxUSER に特権が無いので、PC の ENS と SUM は効かない)。
+- PALEN を超える PTE や表の番地は access fault (表ごとの load access fault)、queue の番地が超えれば cqmf と fqmf。
+- DTF は DC が見つかった後の fault の記録を全て止める (仕様で DTF でも記録するのは 256〜259 などの DC を探す段階の fault)。
+- `iohgatp` が Bare で `msiptp` が Off でない DC は misconfigured (仕様の推奨)。
+
+テスト: `test/iommu/iommu.c` (ファームウェアは表を組むので C で書いた。`start.S`、`iommu.ld`、`Makefile`、`iommu.hex`) と `tb/test_iommu.veryl`。DMA エンジンのチャネル 0 を要求元にし、DEVID と PASID を M のページで変える。`test_iommu_ops` (Bare、Off、1LVL の 1 段、HPM の数、DDTC と IOTLB のヒット、Svnapot と 2 MiB page、1 段目の fault、無効な DC、misconfigured な DC、DTF、PDTV の無い PASID、IOTINVAL.VMA、2LVL の 2 段、G 段の fault (暗黙の walk を含む)、PD8、無効な PC、IODIR.INVAL_PDT、IODIR.INVAL_DDT、IOTINVAL.GVMA、IOFENCE.C の AV と WSI、MSI の flat 変換で hart が割込みを受けること、無効な MSI PTE、HPM の overflow 割込み、inhibit、fault queue の割込み、3LVL、不正命令)、同じものを止まる DRAM で回す `test_iommu_ops_bp`、Bare で DMA のテストを回す `test_iommu_dma_ops_bare`、`test_iommu_dma_ops_slv_bare`、`test_iommu_dma_coh_2hart_bare`。いずれも `#[ignore]` なしで、9 万サイクル以下。
+
 #### Linux
 
 - `test/linux` の 7.1 に `CONFIG_RISCV_IOMMU` と `CONFIG_DMATEST` を入れ、DTB に IOMMU (`riscv,iommu`) と DMA エンジンのノード (`iommus = <&iommu 0>`) を足した AIA 構成のイメージを作る。
