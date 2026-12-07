@@ -422,6 +422,30 @@ S のページ (`0x1001_0000`) と M のページ (`0x1001_1000`) のどちら�
 - DMA エンジンのドライバ (dmaengine の提供側、memcpy だけ) を `test/linux` に置く。ベンダの compatible は `heliodor,dma`。
 - boot の中で dmatest を短く走らせ、結果を数えて pass/fail を決める。N=1 と N=2 で回す。
 
+##### Linux (手順 4、2026-12-07)
+
+- イメージ: `test/linux/build.sh 71io`。71v の設定から V を外し、`configs/heliodor_kernel_71io.frag` (`RISCV_IOMMU`、`IOMMU_DEFAULT_DMA_STRICT`、`DMATEST`、`HELIODOR_DMA`、dmatest の引数を入れた強制のコマンドライン) を足す。1 回の build で `linux_dram_71io.hex` と `linux_dram_71io_2hart.hex` を作る。既存の 71a のイメージとゲートは変えていない。
+- カーネルへのパッチ `test/linux/patches/71io-dma.patch` (build.sh が当てる。既に当たっていれば何もしない):
+  - ドライバの Kconfig と Makefile の entry (ドライバ本体 `test/linux/drivers/heliodor-dma.c` は build.sh が tree にコピーする)。
+  - `IOMMU_DMA` を `RISCV && RISCV_IOMMU` でも有効にする。7.1 は ARM64、x86、s390 でしか有効にしておらず、無いと DMA API の既定の domain は identity になり、IOMMU は DDT を引くだけで変換しない。
+  - dmatest の initcall を `late_initcall_sync` に移す。7.1 の link 順では APLIC が IMSIC より先に probe されて defer し、IOMMU と DMA エンジンもそれに続いて deferred probe (late initcall) で probe される。dmatest の late initcall はそれより先に走り、チャネルを見つけられない。
+- ドライバ `heliodor,dma`: virt-dma を使う dmaengine の提供側で memcpy だけ。転送ごとにディスクリプタを 1 つ (dma_pool、64 バイト) 作り、チャネルごとに 1 つずつ走らせ、ワイヤの割込み (ソース 12、13) で完了させる。`copy_align` は 8 バイト。エラーは `tx_result` に読み、書きの失敗として返す。shutdown でチャネルごとの BYTES、CYCLES、XWAIT の合計を出す。
+- DTB (`heliodor_71io*.dts`): IOMMU (`riscv,iommu`、`0x0301_0000`、ソース 14〜16、`#iommu-cells = <1>`) と DMA エンジン (`0x1001_0000` の S のページ、ソース 12 と 13、`#dma-cells = <1>`)。どちらも `dma-coherent`。エンジンのチャネル c の要求は device_id c を運ぶので、`iommus = <&iommu 0>, <&iommu 1>` とした (2 つの DC に同じ domain が付く)。
+- ファームウェア: `-DAIA -DDMA_M_PAGE=0x10011000`。PMP の entry 0 (NAPOT 4 KiB、権限なし、ロックなし) で M のページを S から隠し、entry 1 で残りを許す。この 32 バイトの塊は元の allow-all の塊と同じ大きさにして、後ろのコードの位置を変えない (位置がずれて HSM の遅延ループが ROM の fetch 境界をまたいだ版では、N=2 の 2 つ目の hart の起動が約 1,000 万サイクル遅くなった)。DEVID と PASID はリセット値のまま。
+- `/init` (`linux_init_dmatest.c`): カーネルのログ (syslog) を、両チャネルの summary が出るまで 2 ms おきに読む (`dmatest.wait=1` はスレッドがまだ走っていないと待たずに戻るので、N=1 では /init が先に走る)。riscv-iommu の probe (`using wire-signaled interrupts`)、`Adding to iommu group`、ドライバの `IOMMU DMA domain`、両チャネルの summary が tests > 0、0 failures、(0) のときだけ power off する。そうでなければ眠り続け、テストはサイクルの上限で落ちる。
+- riscv-iommu の probe は WSI だけの capabilities で通った。RTL の修正は無い。ドライバは DDT を 3LVL にし (拡張形式の DC)、cq は 8192、fq は 4096 entry を取り、icvec は civ 0、fiv 1、pmiv 0 を読み返す。
+- テスト (`tb/test_soc_linux_boot_71io.veryl`、`#[ignore]`、IO_SLOTS 4、DMA_EN、IOMMU_EN、`tb_platform_pkg::MAP_BOOT_AIA_IOMMU`):
+
+| テスト | サイクル | dmatest (ch0 / ch1) | XWAIT / CYCLES (ch0、ch1) |
+|---|---|---|---|
+| `test_soc_71io_linux_boot` (W2 N=1) | 22,067,321 | 16 tests 0 failures / 16 tests 0 failures | 4,444 / 9,337、4,641 / 9,721 |
+| `test_soc_71io_smp_linux_boot_2hart` (W2 N=2) | 29,872,158 | 同上 | 4,698 / 9,770、4,481 / 9,434 |
+| `test_w4_71io_linux_boot` (W4 N=1) | 19,448,944 | 同上 | 4,929 / 10,857、5,129 / 11,312 |
+| `test_w4_71io_smp_linux_boot_2hart` (W4 N=2) | 36,331,369 | 同上 | 4,733 / 9,775、4,573 / 9,340 |
+
+  - 各チャネル 16 回の copy (最大 2 KiB、strict なので unmap ごとに IOTINVAL.VMA と IOFENCE.C)。チャネルが busy だったサイクルの約半分が変換待ち (XWAIT) で、DMA の要求が IOMMU の walk を通ったことを示す。
+- 繰延: IOMMU の HPM は Linux 7.1 に perf のドライバが無いので boot では読んでいない。dmatest の負荷は小さく、性能の比較は手順 5 で bare-metal の負荷で行う。`build.sh` の 71 と 71a は今の toolchain では /init の `-march=rv64imac_zicsr -mabi=lp64d` が通らない (71io は `rv64imafdc_zicsr`)。
+
 #### 手順
 
 1. I/O 経路: mem_ctrl の I/O スロットと AXI スレーブ。tb 側の AXI マスタのモデル (Veryl のテストベンチ) から、hart の書き込みと読みに混ぜて DMA の読み書きを当てるテストを作る。IO_SLOTS = 0 の構成でサイクル数が変わらないこと、N=4 boot を確かめる。

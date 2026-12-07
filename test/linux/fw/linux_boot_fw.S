@@ -36,6 +36,8 @@
  *                     delegates every APLIC source to the S domain. The
  *                     APLIC's MSI addresses are fixed in hardware. Needs
  *                     RVA23_MENVCFG.
+ *   -DDMA_M_PAGE=<pa> : a PMP entry hides the DMA engine's M page (which
+ *                     sets each channel's device_id and PASID) from S.
  */
 
     .section .text.start, "ax"
@@ -91,6 +93,17 @@ _start:
      * uncached ROM fetch and its cost per pass. */
     .option push
     .option norvc
+#ifdef DMA_M_PAGE
+    /* Entry 0 (NAPOT 4 KiB, no permissions, unlocked so M keeps access)
+     * hides the DMA engine's M page from S and U; entry 1 allows the rest.
+     * Also 32 bytes. */
+    li t0, (DMA_M_PAGE >> 2) | 0x1ff
+    csrw pmpaddr0, t0
+    li t0, -1
+    csrw pmpaddr1, t0
+    li t0, 0x1f18
+    csrw pmpcfg0, t0
+#else
     li t0, -1
     csrw pmpaddr0, t0
     li t0, 0x1f
@@ -99,6 +112,7 @@ _start:
     nop
     nop
     nop
+#endif
     .option pop
 
     /* Save hartid for later (s11 is callee-saved across our flow). */

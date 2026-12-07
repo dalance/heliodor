@@ -1,7 +1,7 @@
 # `test/linux/` — Linux boot image build
 
 Regenerates the `test/hex/linux_*.hex` images the Linux boot tests load
-(`test_soc_linux_boot`, `_66`, `_71`, `_71v`, `_71a`, and the SMP variants). The boot
+(`test_soc_linux_boot`, `_66`, `_71`, `_71v`, `_71a`, `_71io`, and the SMP variants). The boot
 `.hex` are committed (they are test inputs); this directory holds the **sources**
 and a reproducible build that uses one pinned toolchain.
 
@@ -9,6 +9,9 @@ and a reproducible build that uses one pinned toolchain.
 fw/        linux_boot_fw.S/.ld   firmware (zeroes hart_lottery, sets up CSRs, jumps to kernel)
 init/      linux_init.c          userspace /init: sys_write + reboot(POWER_OFF)
            linux_init_vec.c      V-boot /init: runs an RVV self-test, reboots only if correct
+           linux_init_dmatest.c  71io /init: checks the dmatest results in the kernel log
+drivers/   heliodor-dma.c        dmaengine driver of the SoC DMA engine (copied into the tree)
+patches/   <variant>-*.patch     kernel patches build.sh applies for that variant
 dts/       heliodor*.dts         device trees (per kernel version / hart count / V)
 configs/   heliodor_kernel*.{frag,config}   kernel config fragments / snapshots
 build.sh   one-toolchain build of a variant
@@ -19,7 +22,7 @@ build.sh   one-toolchain build of a variant
 ```bash
 toolchain/fetch.sh linux && source toolchain/env.sh   # pinned linux-gnu gcc (binutils 2.46)
 # put the matching kernel source at test/linux/src/<ver>/ (gitignored), then:
-test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v | 71a
+test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v | 71a | 71io
 veryl test --ignored --test test_soc_71v_linux_boot    # expect x3 == 0xAA
 ```
 
@@ -81,3 +84,23 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   userspace RVV self-test is correct, so `x3 == 0xAA` means first-use trap → lazy
   enable → context save/restore across syscalls all work. This boot uncovered the
   `sstatus.VS` mask bug (fixed in `src/core/csr.veryl`).
+- **IOMMU + DMA (`71io`)**: a 7.1 kernel built from the 71v config without V
+  plus `configs/heliodor_kernel_71io.frag` (riscv-iommu, dmatest, the
+  `heliodor,dma` driver from `drivers/heliodor-dma.c`, strict IOMMU
+  invalidation, dmatest parameters on the forced command line).
+  `patches/71io-dma.patch` adds the driver's Kconfig/Makefile entries, moves
+  dmatest's initcall (below) and turns on `IOMMU_DMA` for RISC-V when `RISCV_IOMMU` is set: 7.1 enables
+  it only on ARM64, x86 and s390, and without it the DMA API gets an identity
+  domain, so the IOMMU would never translate. The DTBs
+  (`heliodor_71io*.dts`) add the IOMMU and the engine (`iommus` IDs 0 and 1,
+  one per channel's device_id); the firmware is `-DAIA -DDMA_M_PAGE`, a PMP
+  entry hiding the engine's M page from S. One build writes
+  `linux_dram_71io.hex` and `linux_dram_71io_2hart.hex`. dmatest runs from its
+  initcall (`dmatest.run=1 dmatest.wait=1`); the patch moves it to
+  `late_initcall_sync`, since in 7.1 it runs before the deferred probes (the
+  APLIC defers on the IMSIC, and the IOMMU and the engine on the APLIC) and
+  would find no channel. `linux_init_dmatest.c` polls the kernel log until
+  both channels have reported (`wait=1` returns early when the threads have
+  not been scheduled yet, as on one hart), then powers off only if the log
+  shows the IOMMU probed, the engine in an IOMMU DMA domain and a 0-failure
+  summary from both channels.

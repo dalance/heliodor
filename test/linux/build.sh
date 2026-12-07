@@ -4,18 +4,22 @@
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 515 | 66 | 71 | 71v | 71a
+#   test/linux/build.sh <variant>            # variant: 515 | 66 | 71 | 71v | 71a | 71io
 #   KERNEL_SRC=/path/to/linux test/linux/build.sh 71v   # use an existing tree
 #
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
 # (gitignored — fetch the matching kernel version there yourself; versions:
 #  515→v5.15, 66→v6.6, 71→v7.1, 71v→v7.1 + CONFIG_RISCV_ISA_V, 71a→v7.1 on
-#  the AIA platform: the 71 kernel, an AIA DTB and the -DAIA firmware).
+#  the AIA platform: the 71 kernel, an AIA DTB and the -DAIA firmware,
+#  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine: the 71v
+#  config without V plus configs/heliodor_kernel_71io.frag, the
+#  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
+#  boot, and 1-hart and 2-hart DRAM images).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <515|66|71|71v|71a>}"
+variant="${1:?usage: build.sh <515|66|71|71v|71a|71io>}"
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
@@ -29,6 +33,8 @@ case "$variant" in
   71)  ksrc=v7.1;  dts=heliodor_71.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71a) ksrc=v7.1;  dts=heliodor_71a.dts; init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA"; dtb_addr=0x80300000 ;;
+  71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DDMA_M_PAGE=0x10011000"; dtb_addr=0x80300000
+        base_snap=heliodor_kernel_71v.config; extra_dts="heliodor_71io_2hart.dts:71io_2hart" ;;
   *)   echo "unknown variant '$variant'"; exit 1 ;;
 esac
 
@@ -58,12 +64,28 @@ grep -q 'VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT && BROKEN' "$KERNEL_SRC/ar
   sed -i 's/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT$/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO \&\& 64BIT \&\& BROKEN/' \
     "$KERNEL_SRC/arch/riscv/Kconfig"
 
+# Kernel patches and out-of-tree sources of the variant (idempotent).
+for p in "$here"/patches/"$variant"-*.patch; do
+  [ -f "$p" ] || continue
+  if ! patch -d "$KERNEL_SRC" -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1; then
+    patch -d "$KERNEL_SRC" -p1 -N -s < "$p"
+  fi
+done
+if [ "$variant" = 71io ]; then
+  cp "$here/drivers/heliodor-dma.c" "$KERNEL_SRC/drivers/dma/heliodor-dma.c"
+fi
+
 # Config: a committed full snapshot (configs/heliodor_kernel_<variant>.config) if
-# present (e.g. 71v with V enabled), else defconfig + a fragment.
+# present (e.g. 71v with V enabled), or a base snapshot of another variant plus
+# configs/heliodor_kernel_<variant>.frag, else defconfig + a fragment.
 snap="$here/configs/heliodor_kernel_${variant}.config"
 mkdir -p "$bd/kbuild"
 if [ -f "$snap" ]; then
   cp "$snap" "$bd/kbuild/.config"
+elif [ -n "${base_snap:-}" ]; then
+  cp "$here/configs/$base_snap" "$bd/kbuild/.config"
+  "$KERNEL_SRC/scripts/kconfig/merge_config.sh" -m -O "$bd/kbuild" "$bd/kbuild/.config" \
+    "$here/configs/heliodor_kernel_${variant}.frag"
 else
   make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" defconfig
   [ -f "$here/configs/heliodor_kernel.frag" ] && \
@@ -74,7 +96,7 @@ fi
   --set-str INITRAMFS_SOURCE "$bd/initramfs.cpio"
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" olddefconfig
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"$(nproc)" Image
-grep -q 'CONFIG_RISCV_ISA_V=y' "$bd/kbuild/.config" || echo "WARNING: CONFIG_RISCV_ISA_V not set"
+[ "$variant" != 71v ] || grep -q 'CONFIG_RISCV_ISA_V=y' "$bd/kbuild/.config" || echo "WARNING: CONFIG_RISCV_ISA_V not set"
 
 image="$bd/kbuild/arch/riscv/boot/Image"
 # hart_lottery: System.map holds a virtual address on a VA-mapped kernel; the
@@ -97,7 +119,10 @@ dtc -I dts -O dtb -o "$bd/heliodor.dtb" "$here/dts/$dts"
 python3 "$repo/test/c/bin2hex.py" "$bd/fw.bin" "$repo/test/hex/linux_boot_fw_$variant.hex"
 
 # ---- 5. combined kernel + DTB DRAM hex --------------------------------------
-python3 - "$image" "$bd/heliodor.dtb" "$dtb_addr" "$repo/test/hex/linux_dram_$variant.hex" <<'PY'
+# One per DTB: the variant's own, then any extra_dts "<dts>:<name>" (same
+# kernel and firmware, another hart count).
+dram_hex() {
+python3 - "$image" "$1" "$dtb_addr" "$2" <<'PY'
 import struct, sys
 image, dtb, dtb_addr, out = sys.argv[1], sys.argv[2], int(sys.argv[3], 16), sys.argv[4]
 img = open(image, "rb").read(); d = open(dtb, "rb").read()
@@ -111,4 +136,10 @@ with open(out, "w") as f:
         f.write("%08x\n" % struct.unpack_from("<I", buf, i)[0])
 print("wrote", out, len(buf) // 4, "words")
 PY
+}
+dram_hex "$bd/heliodor.dtb" "$repo/test/hex/linux_dram_$variant.hex"
+for e in ${extra_dts:-}; do
+  dtc -I dts -O dtb -o "$bd/${e#*:}.dtb" "$here/dts/${e%%:*}"
+  dram_hex "$bd/${e#*:}.dtb" "$repo/test/hex/linux_dram_${e#*:}.hex"
+done
 echo "== done: test/hex/linux_boot_fw_$variant.hex + linux_dram_$variant.hex =="
