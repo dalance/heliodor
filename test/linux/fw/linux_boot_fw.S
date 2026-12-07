@@ -38,10 +38,25 @@
  *                     RVA23_MENVCFG.
  *   -DDMA_M_PAGE=<pa> : a PMP entry hides the DMA engine's M page (which
  *                     sets each channel's device_id and PASID) from S.
+ *   -DRNMI          : Smrnmi and Smdbltrp (the SoC's RNMI_EN). mnstatus.NMIE
+ *                     resets to 0 (no interrupt, and a trap into M goes to
+ *                     the RNMI exception vector) and mstatus.MDT to 1 (a
+ *                     trap into M is then a critical error), so every hart
+ *                     clears MDT and sets NMIE first. The RNMI handler and
+ *                     the RNMI exception handler sit at the vectors
+ *                     (soc_pkg::RNMI_IRQ_OFF and RNMI_EXC_OFF from the reset
+ *                     PC 0); each records the trap in x9, x11, x12 and
+ *                     stops with x3 = 0xEC (RNMI) or 0xED (exception with
+ *                     NMIE clear).
  */
 
     .section .text.start, "ax"
     .global _start
+#ifdef RNMI
+    /* The RNMI vectors are placed with .org, which linker relaxation would
+     * shift. */
+    .option norelax
+#endif
 
 #define CLINT_BASE      0x02000000
 #define CLINT_MSIP_BASE 0x02000000
@@ -114,6 +129,13 @@ _start:
     nop
 #endif
     .option pop
+
+#ifdef RNMI
+    li   t0, 1
+    slli t0, t0, 42             /* mstatus.MDT */
+    csrc mstatus, t0
+    csrsi 0x744, 8              /* mnstatus.NMIE */
+#endif
 
     /* Save hartid for later (s11 is callee-saved across our flow). */
     csrr s11, mhartid
@@ -1000,3 +1022,24 @@ s_debug_trap:
     csrr x12, stval     /* x12 = trap value (faulting addr or instr) */
     li x3, 0xDD         /* signal: S-mode trap caught */
     j .
+
+#ifdef RNMI
+/* ============================================================
+ * RNMI handler and RNMI exception handler (record and stop)
+ * ============================================================ */
+    .org 0x3f00
+rnmi_trap:
+    csrr x9, mnepc
+    csrr x11, mncause
+    csrr x12, mnstatus
+    li x3, 0xEC
+    j .
+
+    .org 0x3f80
+rnmi_exc_trap:
+    csrr x9, mepc
+    csrr x11, mcause
+    csrr x12, mtval
+    li x3, 0xED
+    j .
+#endif

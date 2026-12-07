@@ -158,6 +158,11 @@ pub module commit::<CFG: core_cfg> (
     i_sret_pc            : input  logic                        <64>                                             ,
     /// See i_trap_target.
     i_dret_pc            : input  logic                        <64>                                             ,
+    /// See i_trap_target.
+    i_mnret_pc           : input  logic                        <64>                                              = 64'd0,
+    /// trap_unit: the head's exception would be an unexpected trap with
+    /// mnstatus.NMIE clear (Smdbltrp critical error)
+    i_crit               : input  logic                                                                          = 1'b0,
     /// Lockstep controls, all 0 in normal use; read only
     /// with HELIODOR_OBS
     i_dbg_retire_limit_en: input  logic                                                                         ,
@@ -173,6 +178,9 @@ pub module commit::<CFG: core_cfg> (
     o_flush              : output core_types::<CFG>::CmFlush                                                    ,
     o_trap_fire          : output logic                                                                         ,
     o_irq_take           : output logic                                                                         ,
+    /// The hart is in the critical-error state: the head holds its trap
+    /// and nothing retires or is taken but a Debug Mode entry
+    o_crit               : output logic                                                                         ,
     /// irq_q and the committed next PC, registered state,
     /// to trap_unit
     o_irq_q              : output core_types::<CFG>::IrqReq                                                     ,
@@ -353,9 +361,10 @@ pub module commit::<CFG: core_cfg> (
     always_comb {
         for l in 0..CW {
             xpc_l[l] = case i_cm[l].ent.xret {
-                XretKind::SRET: i_sret_pc,
-                XretKind::DRET: i_dret_pc,
-                default       : i_mret_pc,
+                XretKind::SRET : i_sret_pc,
+                XretKind::DRET : i_dret_pc,
+                XretKind::MNRET: i_mnret_pc,
+                default        : i_mret_pc,
             };
             tgt_l[l] = if i_cm[l].res.mispred && !i_cm[l].recovered ? i_late_pc : i_ftq_tgt[l];
         }
@@ -486,7 +495,8 @@ pub module commit::<CFG: core_cfg> (
     }
 
     let head_go    : logic = !irq_take && !dm_take && !bp_take && !hr_take && !hold_q && !kil[0] && lim_ok[0];
-    let trap_fire  : logic = head_go && outc[0] == Outcome::TRAP;
+    let crit_now   : logic = head_go && outc[0] == Outcome::TRAP && i_crit;
+    let trap_fire  : logic = head_go && outc[0] == Outcome::TRAP && !i_crit;
     let replay_fire: logic = head_go && outc[0] == Outcome::REPLAY;
     let dbg_fire   : logic = head_go && outc[0] == Outcome::DEBUG;
     let dm_redir   : logic = dm_take || dbg_fire || hr_take;
@@ -554,6 +564,7 @@ pub module commit::<CFG: core_cfg> (
     assign o_retire_cnt = n_ret;
     assign o_trap_fire  = trap_fire;
     assign o_irq_take   = irq_take;
+    assign o_crit       = crit_now;
     assign o_irq_q      = irq_q;
     assign o_epc        = apc;
     assign o_lq_ret_cnt = tree_popcount::<CW, RC_W>(retire & is_ld);
@@ -574,6 +585,7 @@ pub module commit::<CFG: core_cfg> (
     var mret   : logic<CW>    ;
     var sret   : logic<CW>    ;
     var dret   : logic<CW>    ;
+    var mnret  : logic<CW>    ;
     var fen_i  : logic<CW>    ;
     var ffl_v  : logic<CW>    ;
     var fsd_v  : logic<CW>    ;
@@ -587,6 +599,7 @@ pub module commit::<CFG: core_cfg> (
             mret[l]    = retire[l] && e.flush == FlushKind::XRET && e.xret == XretKind::MRET;
             sret[l]    = retire[l] && e.flush == FlushKind::XRET && e.xret == XretKind::SRET;
             dret[l]    = retire[l] && e.flush == FlushKind::XRET && e.xret == XretKind::DRET;
+            mnret[l]   = retire[l] && e.flush == FlushKind::XRET && e.xret == XretKind::MNRET;
             fen_i[l]   = retire[l] && e.fence_i;
             ffl_v[l]   = retire[l] && e.effect.fflags;
             fsd_v[l]   = retire[l] && e.effect.fs_dirty;
@@ -609,7 +622,7 @@ pub module commit::<CFG: core_cfg> (
         o_tlb_inv         = sys_q.inv;
         o_tlb_inv.valid   = |sys_ret && sys_q.valid && sys_q.inv.valid;
         o_head_retired    = retire[0];
-        o_rsv_clr         = dm_redir || trap_fire || async_tr || |mret || |sret || |dret || (|csr_ret && sys_q.csr_addr == 12'h180);
+        o_rsv_clr         = dm_redir || trap_fire || async_tr || |mret || |sret || |dret || |mnret || (|csr_ret && sys_q.csr_addr == 12'h180);
         o_csr.wr_en       = |csr_ret;
         o_csr.wr_addr     = sys_q.csr_addr;
         o_csr.wr_data     = sys_q.csr_wdata;
@@ -617,6 +630,7 @@ pub module commit::<CFG: core_cfg> (
         o_csr.mret        = |mret;
         o_csr.sret        = |sret;
         o_csr.dret        = |dret;
+        o_csr.mnret       = |mnret;
         o_csr.dm_enter    = (dm_take || dbg_fire) && !i_dm;
         o_csr.dm_cause    = if dm_take ? (if i_icnt_dm ? 3'd2 : if dm_q ? 3'd3 : 3'd4) : if i_exc.rec.trig ? 3'd2 : 3'd1;
         o_csr.instret_cnt = n_ret;
@@ -926,6 +940,7 @@ pub module commit::<CFG: core_cfg> (
                 evt_q = 0;
             } else {
                 evt_q.valid = irq_take;
+                evt_q.nmi   = irq_q.nmi;
                 evt_q.cause = irq_q.code;
                 evt_q.epc   = apc;
                 evt_q.order = order_q;

@@ -44,36 +44,53 @@
 ///   vsstatus.SDT set (i_sdt, i_vsdt, already gated by DTE), is a double
 ///   trap: it goes to M with cause 16, writes the tval, gva and tinst of the
 ///   trap it replaces, and puts that trap's mcause value in mtval2
-pub module trap_unit::<CFG: core_cfg> (
-    i_trap_fire: input  logic                         ,
-    i_irq_take : input  logic                         ,
-    i_bp_take  : input  logic                         ,
-    i_exc      : input  exc_pkg::ExcRec               ,
-    i_exc_tval : input  logic                     <64>, // i_exc's VAL
-    i_irq      : input  core_types::<CFG>::IrqReq     ,
-    i_epc      : input  logic                     <64>,
-    i_priv     : input  csr_pkg::PrivLevel            ,
-    i_virt     : input  logic                         ,
-    i_medeleg  : input  logic                     <64>,
-    i_sdt      : input  logic                         ,
-    i_vsdt     : input  logic                         ,
-    i_hedeleg  : input  logic                     <64>,
-    i_mtvec    : input  logic                     <64>,
-    i_stvec    : input  logic                     <64>,
-    i_vstvec   : input  logic                     <64>,
-    i_mepc     : input  logic                     <64>,
-    i_sepc     : input  logic                     <64>,
-    i_vsepc    : input  logic                     <64>,
-    i_dpc      : input  logic                     <64>,
-    i_dm       : input  logic                         ,
-    i_dm_exc_pc: input  logic                     <64>,
-    o_trap     : output core_types::<CFG>::CsrTrap    ,
-    o_target   : output logic                     <64>,
-    o_tval     : output logic                     <64>,
-    o_mret_pc  : output logic                     <64>,
-    o_sret_pc  : output logic                     <64>,
-    o_dret_pc  : output logic                     <64>,
-    o_perf     : output core_types::<CFG>::TrapPerf   ,
+/// - Smrnmi/Smdbltrp (RNMI_EN): an RNMI (i_irq.nmi) enters the RNMI handler
+///   at i_rnmi_irq_pc. A trap into M (other than an RNMI) is unexpected when
+///   mstatus.MDT is set: with mnstatus.NMIE set it enters the RNMI handler
+///   instead, with the mcause value it would have written as mncause; with
+///   NMIE clear it is a critical error (o_crit, for the head's exception).
+///   Any other trap into M with NMIE clear goes to i_rnmi_exc_pc. The
+///   unexpected-trap rule and the exception vector follow the reference
+///   model: a trap with NMIE clear and MDT clear is not unexpected
+pub module trap_unit::<CFG: core_cfg> #(
+    param RNMI_EN: bit = 1'b0,
+) (
+    i_trap_fire  : input  logic                                   ,
+    i_irq_take   : input  logic                                   ,
+    i_bp_take    : input  logic                                   ,
+    i_exc        : input  exc_pkg::ExcRec                         ,
+    i_exc_tval   : input  logic                       <64>        , // i_exc's VAL
+    i_irq        : input  core_types::<CFG>::IrqReq               ,
+    i_epc        : input  logic                       <64>        ,
+    i_priv       : input  csr_pkg::PrivLevel                      ,
+    i_virt       : input  logic                                   ,
+    i_medeleg    : input  logic                       <64>        ,
+    i_sdt        : input  logic                                   ,
+    i_vsdt       : input  logic                                   ,
+    i_hedeleg    : input  logic                       <64>        ,
+    i_mtvec      : input  logic                       <64>        ,
+    i_stvec      : input  logic                       <64>        ,
+    i_vstvec     : input  logic                       <64>        ,
+    i_mepc       : input  logic                       <64>        ,
+    i_sepc       : input  logic                       <64>        ,
+    i_vsepc      : input  logic                       <64>        ,
+    i_dpc        : input  logic                       <64>        ,
+    i_dm         : input  logic                                   ,
+    i_dm_exc_pc  : input  logic                       <64>        ,
+    i_mdt        : input  logic                            = 1'b0 , // mstatus.MDT
+    i_nmie       : input  logic                            = 1'b1 , // mnstatus.NMIE
+    i_mnepc      : input  logic                       <64> = 64'd0,
+    i_rnmi_irq_pc: input  logic                       <64> = 64'd0,
+    i_rnmi_exc_pc: input  logic                       <64> = 64'd0,
+    o_trap       : output core_types::<CFG>::CsrTrap              ,
+    o_target     : output logic                       <64>        ,
+    o_tval       : output logic                       <64>        ,
+    o_mret_pc    : output logic                       <64>        ,
+    o_sret_pc    : output logic                       <64>        ,
+    o_dret_pc    : output logic                       <64>        ,
+    o_mnret_pc   : output logic                       <64>        ,
+    o_crit       : output logic                                   ,
+    o_perf       : output core_types::<CFG>::TrapPerf             ,
 ) {
     import core_types::<CFG>::*;
     import csr_pkg::*;
@@ -87,6 +104,18 @@ pub module trap_unit::<CFG: core_cfg> (
     let to_vs: logic    = d_vs && !dbl;
     let sync : logic    = !i_irq_take && !i_bp_take;
     let gpf  : logic    = sync && (ecode == 6'd20 || ecode == 6'd21 || ecode == 6'd23);
+
+    let nmi_irq: logic = RNMI_EN && i_irq_take && i_irq.nmi;
+    let to_m   : logic = RNMI_EN && !nmi_irq && !to_s && !to_vs;
+    let to_nmi : logic = nmi_irq || (to_m && i_mdt && i_nmie);
+    let nmi_exc: logic = to_m && !i_nmie;
+
+    // The head's exception alone (no interrupt or icount breakpoint), so
+    // that commit can hold it without a loop through i_trap_fire.
+    let x_s   : logic = i_priv != PrivLevel::MACHINE && i_medeleg[i_exc.cause];
+    let x_vs  : logic = x_s && i_virt && i_hedeleg[i_exc.cause];
+    let x_dbl : logic = if x_vs ? i_vsdt : x_s && i_sdt;
+    assign o_crit = RNMI_EN && !i_dm && (!x_s || x_dbl) && i_mdt && !i_nmie;
 
     function addr_tval (
         c: input logic<6>,
@@ -117,12 +146,22 @@ pub module trap_unit::<CFG: core_cfg> (
         o_trap.htval = if dbl ? {i_irq_take, 57'd0, code} : if gpf ? (if i_exc.gsel ? {2'b00, o_tval[63:2]} : {1'b0 repeat 64 - exc_pkg::GPA_W, i_exc.gpa}) : 64'd0;
         o_trap.gva   = sync && (i_exc.gva || (i_virt && addr_tval(ecode)));
         o_trap.tinst = if gpf && i_exc.implicit ? (if i_exc.imp_wr ? 64'h3020 : 64'h3000) : 64'd0;
+        o_trap.nmi   = to_nmi;
 
-        o_target = if i_dm ? i_dm_exc_pc : base + (if tvec[0] && i_irq_take && !dbl ? {56'd0, code, 2'b00} : 64'd0);
+        o_target = if i_dm ?
+            i_dm_exc_pc
+        : if to_nmi ?
+            i_rnmi_irq_pc
+        : if nmi_exc ?
+            i_rnmi_exc_pc
+        :
+            base + (if tvec[0] && i_irq_take && !dbl ? {56'd0, code, 2'b00} : 64'd0)
+        ;
 
         o_mret_pc = i_mepc;
         o_sret_pc = if i_virt ? i_vsepc : i_sepc;
         o_dret_pc = i_dpc;
+        o_mnret_pc = i_mnepc;
     }
 
     let fire_x: logic = o_trap.fire && !i_irq_take;

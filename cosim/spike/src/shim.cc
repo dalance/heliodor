@@ -41,6 +41,9 @@ struct hc_cfg_t {
   uint64_t misa_ro;  // misa is read-only on the DUT
   uint64_t stimecmp_reset;
   uint64_t harts;
+  uint64_t rnmi;  // Smrnmi and Smdbltrp, and the RNMI vectors below
+  uint64_t rnmi_irq_pc;
+  uint64_t rnmi_exc_pc;
 };
 
 // The DUT's data access of the record being stepped, for device reads.
@@ -86,11 +89,48 @@ constexpr uint64_t kCauseKey(uint64_t csr) { return (csr << 4) | 4; }
 
 bool is_csr_op(uint64_t insn) { return (insn & 0x7f) == 0x73 && ((insn >> 12) & 3) != 0; }
 
+// spike models no RNMI source: its mncause is a constant and its mnstatus
+// cannot clear NMIE. These two take their place so the shim can enter the
+// RNMI handler; software sees spike's own behaviour (mncause ignores
+// writes, NMIE can be set but not cleared).
+class hc_mncause_t : public csr_t {
+ public:
+  hc_mncause_t(processor_t* p, reg_t a) : csr_t(p, a) {}
+  reg_t read() const noexcept override { return val_; }
+  void set(reg_t v) { val_ = v; }
+
+ protected:
+  bool unlogged_write(const reg_t) noexcept override { return false; }
+
+ private:
+  reg_t val_ = 0;
+};
+
+class hc_mnstatus_t : public basic_csr_t {
+ public:
+  hc_mnstatus_t(processor_t* p, reg_t a) : basic_csr_t(p, a, 0) {}
+  void force(reg_t v) { basic_csr_t::unlogged_write(v); }
+
+ protected:
+  bool unlogged_write(const reg_t v) noexcept override {
+    const reg_t mask = MNSTATUS_NMIE | (proc->extension_enabled('H') ? MNSTATUS_MNPV : 0) |
+                       (proc->extension_enabled(EXT_ZICFILP) ? MNSTATUS_MNPELP : 0) | MNSTATUS_MNPP;
+    const reg_t adj = set_field(v, MNSTATUS_MNPP, proc->legalize_privilege(get_field(v, MNSTATUS_MNPP)));
+    return basic_csr_t::unlogged_write((read() & MNSTATUS_NMIE) | (adj & mask));
+  }
+};
+
 class plat_sim_t : public simif_t {
  public:
   bool misa_ro = false;
 
-  plat_sim_t(const hc_cfg_t& c, const hc_region_t* r, size_t n) : misa_ro(c.misa_ro) {
+  bool rnmi = false;
+  uint64_t rnmi_irq_pc = 0, rnmi_exc_pc = 0;
+  std::vector<std::shared_ptr<hc_mncause_t>> mncause;
+  std::vector<std::shared_ptr<hc_mnstatus_t>> mnstatus;
+
+  plat_sim_t(const hc_cfg_t& c, const hc_region_t* r, size_t n)
+      : misa_ro(c.misa_ro), rnmi(c.rnmi), rnmi_irq_pc(c.rnmi_irq_pc), rnmi_exc_pc(c.rnmi_exc_pc) {
     for (size_t i = 0; i < n; i++) {
       region_t g{r[i].base, r[i].size, r[i].kind == 1, {}};
       if (!g.device) {
@@ -233,6 +273,21 @@ uint64_t csr_or(processor_t* p, unsigned addr, uint64_t dflt) {
   }
 }
 
+// RNMI entry: mnepc, mncause and mnstatus (MNPP, MNPV, NMIE = 0), M-mode
+// with V = 0 at the RNMI interrupt vector; nothing else changes.
+void enter_rnmi(plat_sim_t* s, unsigned t, reg_t epc, reg_t cause, reg_t prv, bool virt) {
+  auto* p = s->proc(t);
+  auto* st = p->get_state();
+  st->mnepc->write(epc);
+  s->mncause[t]->set(cause);
+  reg_t ms = st->mnstatus->read() & ~MNSTATUS_NMIE;
+  ms = set_field(ms, MNSTATUS_MNPP, prv);
+  ms = set_field(ms, MNSTATUS_MNPV, virt);
+  s->mnstatus[t]->force(ms);
+  p->set_privilege(PRV_M, false);
+  st->pc = s->rnmi_irq_pc;
+}
+
 }  // namespace
 
 extern "C" {
@@ -260,6 +315,13 @@ void* hc_new(const hc_cfg_t* c, const hc_region_t* r, size_t n) {
       if (st->stimecmp) st->stimecmp->write(c->stimecmp_reset);
       if (st->vstimecmp) st->vstimecmp->write(c->stimecmp_reset);
       st->pc = c->reset_pc;
+      if (c->rnmi) {
+        s->mncause.push_back(std::make_shared<hc_mncause_t>(p, CSR_MNCAUSE));
+        s->mnstatus.push_back(std::make_shared<hc_mnstatus_t>(p, CSR_MNSTATUS));
+        st->csrmap[CSR_MNCAUSE] = s->mncause.back();
+        st->mnstatus = s->mnstatus.back();
+        st->csrmap[CSR_MNSTATUS] = st->mnstatus;
+      }
     }
     return s;
   } catch (std::exception& e) {
@@ -379,6 +441,20 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
     }
   }
 
+  // A trap into M: with NMIE clear spike goes to its RNMI exception vector,
+  // 0; with MDT set (an unexpected trap) it does not model the RNMI entry.
+  struct m_regs_t {
+    reg_t status, epc, cause, tval, tval2, tinst, tcontrol;
+  } m_save{};
+  bool nmie = true, mdt = false;
+  if (s->rnmi) {
+    nmie = st->mnstatus->read() & MNSTATUS_NMIE;
+    mdt = st->mstatus->read() & MSTATUS_MDT;
+    m_save = {st->mstatus->read(), st->mepc->read(), st->mcause->read(), st->mtval->read(),
+              st->mtval2 ? st->mtval2->read() : 0, st->mtinst ? st->mtinst->read() : 0,
+              st->tcontrol ? st->tcontrol->read() : 0};
+  }
+
   const reg_t misa_save = st->misa->read();
   if (flags & 1) p->get_mmu()->yield_load_reservation();
   const bool lsm = p->extension_enabled(EXT_ZICCLSM);
@@ -423,6 +499,21 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
       break;
     }
   }
+  if (s->rnmi && out->trap == 1) {
+    if (!nmie) {
+      st->pc = s->rnmi_exc_pc;
+    } else if (mdt) {
+      const reg_t epc = st->mepc->read(), cause = st->mcause->read();
+      st->mstatus->write(m_save.status);
+      st->mepc->write(m_save.epc);
+      st->mcause->write(m_save.cause);
+      st->mtval->write(m_save.tval);
+      if (st->mtval2) st->mtval2->write(m_save.tval2);
+      if (st->mtinst) st->mtinst->write(m_save.tinst);
+      if (st->tcontrol) st->tcontrol->write(m_save.tcontrol);
+      enter_rnmi(s, t, epc, cause, out->priv, out->virt);
+    }
+  }
   for (auto& [key, val] : st->log_reg_write) {
     uint64_t r = key >> 4;
     switch (key & 0xf) {
@@ -447,6 +538,15 @@ void hc_step(void* h, unsigned t, int irq, const hc_dut_mem_t* dut, hc_step_t* o
     if (st->hvip) st->hvip->write(hvip_save);
     if (st->mvip) st->mvip->write_with_mask(MIP_SEIP, mvip_save);
   }
+}
+
+// An RNMI the DUT took on hart t; returns the epc (spike's pc).
+uint64_t hc_rnmi(void* h, unsigned t) {
+  auto* s = S(h);
+  auto* st = s->proc(t)->get_state();
+  const reg_t epc = st->pc;
+  enter_rnmi(s, t, epc, reg_t(1) << 63, st->prv, st->v);
+  return epc;
 }
 
 // An MSI: pends identity id in hart t's M (s_file = 0) or S file, or with

@@ -40,6 +40,9 @@ struct HcCfg {
     misa_ro: u64,
     stimecmp_reset: u64,
     harts: u64,
+    rnmi: u64,
+    rnmi_irq_pc: u64,
+    rnmi_exc_pc: u64,
 }
 
 #[repr(C)]
@@ -94,6 +97,7 @@ unsafe extern "C" {
     fn hc_get_vcsr(h: *mut c_void, t: u32, which: u32) -> u64;
     fn hc_step(h: *mut c_void, t: u32, irq: i32, dut: *const HcDutMem, out: *mut HcStep, flags: u64);
     fn hc_msi(h: *mut c_void, t: u32, s_file: u32, guest: u32, id: u32);
+    fn hc_rnmi(h: *mut c_void, t: u32) -> u64;
 }
 
 /// Owns one spike instance. The host serializes calls into an instance, and
@@ -305,16 +309,26 @@ fn is_csr_op(insn: u64) -> bool {
 const STEP_SC_FAIL: u64 = 1;
 const STEP_NO_MISALIGNED: u64 = 2;
 
-/// Width of retire_pkg::IrqEvent {valid, cause<6>, epc<64>, order<64>},
+/// Width of retire_pkg::IrqEvent {valid, nmi, cause<6>, epc<64>, order<64>},
 /// valid on top.
-const IRQ_W: u32 = 135;
+const IRQ_W: u32 = 136;
+
+/// An interrupt the DUT took.
+#[derive(Clone, Copy)]
+struct IrqEv {
+    cause: u64,
+    epc: u64,
+    order: u64,
+    /// An RNMI (Smrnmi), which spike has no source for.
+    nmi: bool,
+}
 
 #[derive(Default)]
 struct HartState {
     /// The next record is the first of a trap handler.
     intr_next: bool,
     /// An interrupt the DUT took, checked with the handler's first record.
-    irq_pending: Option<(u64, u64, u64)>,
+    irq_pending: Option<IrqEv>,
     /// (priv, virt) of the last record.
     last_mode: Option<(u64, u64)>,
 }
@@ -381,6 +395,7 @@ struct Params {
     config: Option<String>,
     triggers: Option<u64>,
     tohost_pa: Option<u64>,
+    rnmi: Option<u64>,
 }
 
 /// Spike, the per-hart comparison state and the counters.
@@ -468,7 +483,8 @@ impl Engine {
             .iter()
             .map(|g| HcRegion { base: g.base, size: g.size, kind: g.device as u64 })
             .collect();
-        let isa_s = a.spike_isa() + if self.aia { "_smaia_ssaia" } else { "" };
+        let rnmi = p.rnmi.unwrap_or(0) != 0;
+        let isa_s = a.spike_isa() + if self.aia { "_smaia_ssaia" } else { "" } + if rnmi { "_smrnmi_smdbltrp" } else { "" };
         let isa = CString::new(isa_s.clone())?;
         let priv_ = CString::new(a.spike_priv())?;
         let hc = HcCfg {
@@ -485,6 +501,9 @@ impl Engine {
             misa_ro: !a.any_mutable_misa() as u64,
             stimecmp_reset: platform::STIMECMP_RESET,
             harts: harts as u64,
+            rnmi: rnmi as u64,
+            rnmi_irq_pc: reset_pc + platform::RNMI_IRQ_OFF,
+            rnmi_exc_pc: reset_pc + platform::RNMI_EXC_OFF,
         };
         let h = unsafe { hc_new(&hc, hr.as_ptr(), hr.len()) };
         if h.is_null() {
@@ -622,8 +641,17 @@ impl Engine {
 
     /// `vs`: the handler runs with V = 1, so the interrupt went to VS. A VS
     /// interrupt arrives as its VS cause (1, 5, 9), one below its mip bit.
-    fn check_irq(&mut self, t: u32, cause: u64, epc: u64, vs: bool) -> std::result::Result<(), String> {
+    fn check_irq(&mut self, t: u32, ev: IrqEv, vs: bool) -> std::result::Result<(), String> {
         let h = self.spike.0;
+        let (cause, epc) = (ev.cause, ev.epc);
+        if ev.nmi {
+            let pc = unsafe { hc_rnmi(h, t) };
+            if pc != epc {
+                return Err(format!("spike mismatch at RNMI: hart {t} dut epc={epc:#x}, ref pc={pc:#x}"));
+            }
+            *self.cov.entry("rnmi".into()).or_default() += 1;
+            return Ok(());
+        }
         let bit = if vs { cause + 1 } else { cause };
         let mut s = HcStep::default();
         unsafe { hc_step(h, t, bit as i32, &HcDutMem::default(), &mut s, 0) };
@@ -1202,14 +1230,14 @@ impl Engine {
 
     /// One cycle of hart `t`: the interrupt it took, then its records in
     /// order. False once the comparison has ended.
-    fn hart_cycle(&mut self, ctx: &mut SimCtx, t: u32, irq: Option<(u64, u64, u64)>, recs: &[Rec]) -> bool {
+    fn hart_cycle(&mut self, ctx: &mut SimCtx, t: u32, irq: Option<IrqEv>, recs: &[Rec]) -> bool {
         let ti = t as usize;
         if let Some(ev) = irq {
             // A second interrupt before the first handler retired anything
             // preempted it from a higher level, so the first went to M or HS.
-            if let Some((cause, epc, order)) = self.harts[ti].irq_pending.take() {
-                if let Err(msg) = self.check_irq(t, cause, epc, false) {
-                    ctx.fail(format!("{msg} (before order {order})"));
+            if let Some(p) = self.harts[ti].irq_pending.take() {
+                if let Err(msg) = self.check_irq(t, p, false) {
+                    ctx.fail(format!("{msg} (before order {})", p.order));
                     self.done = true;
                     return false;
                 }
@@ -1219,9 +1247,9 @@ impl Engine {
             self.harts[ti].intr_next = true;
         }
         for r in recs {
-            if let Some((cause, epc, order)) = self.harts[ti].irq_pending.take() {
-                if let Err(msg) = self.check_irq(t, cause, epc, r.on(field!("virt"))) {
-                    ctx.fail(format!("{msg} (before order {order})"));
+            if let Some(p) = self.harts[ti].irq_pending.take() {
+                if let Err(msg) = self.check_irq(t, p, r.on(field!("virt"))) {
+                    ctx.fail(format!("{msg} (before order {})", p.order));
                     self.done = true;
                     return false;
                 }
@@ -1271,12 +1299,17 @@ impl Engine {
     }
 }
 
-/// IrqEvent at bit `base` of `w`, if valid: (cause, epc, order).
-fn irq_event(w: &[u64], base: u32) -> Option<(u64, u64, u64)> {
+/// IrqEvent at bit `base` of `w`, if valid.
+fn irq_event(w: &[u64], base: u32) -> Option<IrqEv> {
     if bits(w, base + IRQ_W - 1, 1) == 0 {
         return None;
     }
-    Some((bits(w, base + 128, 6), bits(w, base + 64, 64), bits(w, base, 64)))
+    Some(IrqEv {
+        cause: bits(w, base + 128, 6),
+        epc: bits(w, base + 64, 64),
+        order: bits(w, base, 64),
+        nmi: bits(w, base + 134, 1) != 0,
+    })
 }
 
 /// Checks every retire record of a single-hart heliodor against spike.
@@ -1308,6 +1341,10 @@ struct SpikeCosim {
     /// PA of tohost: the comparison ends after the first store to it.
     #[param(name = "TOHOST_PA")]
     tohost_pa: Option<u64>,
+    /// Nonzero: Smrnmi and Smdbltrp, with the RNMI vectors at their offsets
+    /// from the reset PC (soc_pkg::RNMI_IRQ_OFF, RNMI_EXC_OFF).
+    #[param(name = "RNMI")]
+    rnmi: Option<u64>,
     #[state]
     eng: Engine,
     buf: Vec<u64>,
@@ -1323,6 +1360,7 @@ impl SpikeCosim {
             config: self.config.clone(),
             triggers: self.triggers,
             tohost_pa: self.tohost_pa,
+            rnmi: self.rnmi,
         };
         self.eng.init(ctx, &p, 1)?;
         let w = self.rec0.width();
@@ -1389,6 +1427,9 @@ struct SpikeCosimSmp {
     /// hart.
     #[param(name = "TOHOST_PA")]
     tohost_pa: Option<u64>,
+    /// See SpikeCosim's RNMI.
+    #[param(name = "RNMI")]
+    rnmi: Option<u64>,
     #[state]
     eng: Engine,
     lanes: u32,
@@ -1417,6 +1458,7 @@ impl SpikeCosimSmp {
             config: self.config.clone(),
             triggers: self.triggers,
             tohost_pa: self.tohost_pa,
+            rnmi: self.rnmi,
         };
         self.eng.init(ctx, &p, harts as usize)?;
         self.buf = vec![0; w.div_ceil(64) as usize];

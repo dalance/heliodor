@@ -29,8 +29,9 @@
 ///   F, D, Zfa, Zfhmin, Zicsr, Zifencei, Zawrs, Zicbom, Zicboz, V (with Zvbb,
 ///   Zvkb, Zvkt and Zvfhmin) and the M/S/U privileged architecture with H (delegation, interrupts, Sstc,
 ///   Zicntr/Zihpm, Sscofpmf, Smstateen/Ssstateen, Smcsrind/Sscsrind,
-///   Smcdeleg/Ssccfg, Ssqosid, Ssdbltrp, pointer masking, and with AIA_EN
-///   Smaia/Ssaia with the M and S IMSIC interrupt files), Sdtrig and Sdext,
+///   Smcdeleg/Ssccfg, Ssqosid, Ssdbltrp, pointer masking, with AIA_EN
+///   Smaia/Ssaia with the M and S IMSIC interrupt files, and with RNMI_EN
+///   Smrnmi and Smdbltrp), Sdtrig and Sdext,
 ///   with Bare and Sv39 translation and the Sv39x4 G-stage (Svnapot, Svpbmt,
 ///   Svinval, Svrsw60t59b, Svade and Svadu under menvcfg.ADUE and
 ///   henvcfg.ADUE); misa says so. Non-cacheable (IO and NC) loads and stores,
@@ -69,6 +70,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
     param IMSIC_IDS: u32 = 255 ,
     /// Guest interrupt files (hgeip, VGEIN), 0 to 63, with AIA_EN
     param GEILEN   : u32 = 0   ,
+    /// Smrnmi and Smdbltrp: the RNMI input i_rnmi and its vectors
+    param RNMI_EN  : bit = 1'b0,
 ) (
     clk     : input clock,
     rst     : input reset,
@@ -145,6 +148,16 @@ pub module heliodor_core::<CFG: core_cfg> #(
     i_msi_id     : input logic<32> = 32'd0,
     /// Time CSR source
     i_mtime      : input logic<64>,
+    /// RNMI request level (RNMI_EN), and the static RNMI interrupt and
+    /// exception vectors
+    i_rnmi       : input logic     = 1'b0 ,
+    /// See i_rnmi.
+    i_rnmi_irq_pc: input logic<64> = 64'd0,
+    /// See i_rnmi.
+    i_rnmi_exc_pc: input logic<64> = 64'd0,
+    /// The critical-error state of Smdbltrp (an unexpected trap with
+    /// mnstatus.NMIE clear): the hart holds that trap and stops retiring
+    o_crit_err   : output logic          ,
 
     /// Registered retire records and interrupt
     /// event, the core's only observation contract; csr_new
@@ -1911,6 +1924,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var mret_pc  : logic<64> ;
     var sret_pc  : logic<64> ;
     var dret_pc  : logic<64> ;
+    var mnret_pc : logic<64> ;
+    var crit     : logic     ;
     var dpc      : logic<64> ;
     var csr_cm   : CsrCm     ;
     var dm_step    : logic   ;
@@ -1983,6 +1998,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_mret_pc            : mret_pc               ,
         i_sret_pc            : sret_pc               ,
         i_dret_pc            : dret_pc               ,
+        i_mnret_pc           : mnret_pc              ,
+        i_crit               : crit                  ,
         i_dbg_retire_limit_en                        ,
         i_dbg_retire_limit                           ,
         i_dbg_irq_mask                               ,
@@ -1992,6 +2009,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_flush              : cm_flush              ,
         o_trap_fire          : trap_fire             ,
         o_irq_take           : irq_take              ,
+        o_crit               : o_crit_err            ,
         o_irq_q              : irq_q                 ,
         o_epc                : epc                   ,
         o_ren_cm             : ren_cm                ,
@@ -2030,7 +2048,12 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var mepc   : logic<64>;
     var sepc   : logic<64>;
     var vsepc  : logic<64>;
-    inst u_trap: trap_unit::<CFG> (
+    var mdt     : logic    ;
+    var nmie    : logic    ;
+    var mnepc   : logic<64>;
+    inst u_trap: trap_unit::<CFG> #(
+        RNMI_EN: RNMI_EN,
+    ) (
         i_trap_fire: trap_fire  ,
         i_irq_take : irq_take   ,
         i_bp_take  : bp_take    ,
@@ -2053,12 +2076,19 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_dpc      : dpc        ,
         i_dm       : dec_csr.dm ,
         i_dm_exc_pc             ,
+        i_mdt      : mdt        ,
+        i_nmie     : nmie       ,
+        i_mnepc    : mnepc      ,
+        i_rnmi_irq_pc           ,
+        i_rnmi_exc_pc           ,
         o_trap     : csr_trap   ,
         o_target   : target     ,
         o_tval     : tval       ,
         o_mret_pc  : mret_pc    ,
         o_sret_pc  : sret_pc    ,
         o_dret_pc  : dret_pc    ,
+        o_mnret_pc : mnret_pc   ,
+        o_crit     : crit       ,
         o_perf     : perf.tr    ,
     );
 
@@ -2066,11 +2096,13 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var irq_cause: logic<64>;
     var irq_to_s : logic    ;
     var irq_to_vs: logic    ;
+    var irq_nmi  : logic    ;
     always_comb {
         irq.pending = irq_pend;
         irq.code    = irq_cause[5:0];
         irq.to_s    = irq_to_s;
         irq.to_vs   = irq_to_vs;
+        irq.nmi     = irq_nmi;
     }
 
     // AIA interrupt files: 0 is M (read at miselect), 1 is S (siselect).
@@ -2079,7 +2111,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var ifile_wr   : logic<2>     ;
     var ifile_claim: logic<2>     ;
     var ifile_irq  : logic<2>     ;
-    assign dec_csr.aia = AIA_EN;
+    assign dec_csr.aia  = AIA_EN;
+    assign dec_csr.rnmi = RNMI_EN;
     if AIA_EN :g_aia {
         for f in 0..2 :g_file {
             const IW: u32 = $clog2(IMSIC_IDS + 1);
@@ -2172,6 +2205,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         H_EN         : 1'b1        ,
         AIA_EN       : AIA_EN      ,
         GEILEN       : GL          ,
+        RNMI_EN      : RNMI_EN     ,
     ) (
         clk                                 ,
         rst                                 ,
@@ -2193,6 +2227,12 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_trap_tval    : csr_trap.tval      ,
         i_mret_fire    : csr_cm.mret        ,
         i_sret_fire    : csr_cm.sret        ,
+        i_mnret_fire   : csr_cm.mnret       ,
+        i_trap_nmi     : csr_trap.nmi       ,
+        i_rnmi         : i_rnmi             ,
+        o_mnepc        : mnepc              ,
+        o_mdt          : mdt                ,
+        o_nmie         : nmie               ,
         i_dm_enter     : csr_cm.dm_enter    ,
         i_dm_cause     : csr_cm.dm_cause    ,
         i_dm_pc        : epc                ,
@@ -2259,6 +2299,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_irq_cause    : irq_cause          ,
         o_irq_to_s     : irq_to_s           ,
         o_irq_to_vs    : irq_to_vs          ,
+        o_irq_nmi      : irq_nmi            ,
         i_instret_cnt  : csr_cm.instret_cnt ,
         o_frm          : frm                ,
         i_fflags_set   : csr_cm.fflags_set  ,

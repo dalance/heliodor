@@ -192,6 +192,11 @@ pub const STIMECMP_RESET: u64 = !0;
 
 pub const DRAM_BASE: u64 = 0x8000_0000;
 
+/// The RNMI interrupt and exception vectors, as offsets from the reset PC
+/// (soc_pkg::RNMI_IRQ_OFF and RNMI_EXC_OFF).
+pub const RNMI_IRQ_OFF: u64 = 0x3f00;
+pub const RNMI_EXC_OFF: u64 = 0x3f80;
+
 pub struct Region {
     pub base: u64,
     pub size: u64,

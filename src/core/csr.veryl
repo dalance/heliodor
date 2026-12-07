@@ -82,6 +82,17 @@
 /// vstopei and, from VS, stopei read and claim its top identity; its
 /// interrupt is ORed into VSEIP. A VS external interrupt from a guest file
 /// has vstopi IPRIO 255.
+/// Smrnmi and Smdbltrp (RNMI_EN): mnscratch, mnepc (bit 0 zero), mncause
+/// (written only by an RNMI entry: writes are ignored, as in the reference
+/// model) and mnstatus (NMIE, MNPV, MNPP; NMIE resets to 0, and a write can
+/// set it but not clear it). With NMIE clear no interrupt is taken and MPRV
+/// does not apply. i_rnmi pends an RNMI while NMIE is set (o_irq_nmi, above
+/// every interrupt). An entry (i_trap_nmi) writes mnepc, mncause and
+/// mnstatus (MNPP, MNPV, NMIE = 0) and nothing else, in M with V = 0; MNRET
+/// returns to MNPP and MNPV, sets NMIE, and below M clears MPRV and MDT (and
+/// SDT, vsstatus.SDT as an MRET to the same mode). mstatus.MDT (bit 42)
+/// resets to 1, a write that sets it clears MIE, a trap into M sets it, MRET
+/// and an SRET in M clear it.
 /// Debug Mode (Sdext): i_dm_enter saves the cause, the privilege, V and dpc
 /// and enters Debug Mode in M; i_dret_fire returns to dcsr.prv and dcsr.v
 /// (clearing MPRV below M). In Debug Mode MPRV applies only with
@@ -96,6 +107,7 @@ pub module csr #(
     param H_EN         : bit       = 1'b0                    ,
     param AIA_EN       : bit       = 1'b0                    ,
     param GEILEN       : u32       = 0                       , // guest interrupt files (with AIA_EN)
+    param RNMI_EN      : bit       = 1'b0                    ,
 ) (
     clk: input clock,
     rst: input reset,
@@ -143,6 +155,15 @@ pub module csr #(
     i_mret_fire: input logic,
     // SRET (commit-time): restore priv ← SPP, SIE ← SPIE
     i_sret_fire: input logic,
+    /// MNRET (commit-time), RNMI_EN
+    i_mnret_fire: input logic = 1'b0,
+    /// The trap of i_trap_* enters the RNMI handler, RNMI_EN
+    i_trap_nmi  : input logic = 1'b0,
+    /// The RNMI input (level), RNMI_EN
+    i_rnmi      : input logic = 1'b0,
+    o_mnepc     : output logic<64>  ,
+    o_mdt       : output logic      , // mstatus.MDT
+    o_nmie      : output logic      , // mnstatus.NMIE, 1 without RNMI_EN
 
     // Debug Mode entry and DRET (commit-time)
     i_dm_enter  : input  logic    ,
@@ -272,6 +293,7 @@ pub module csr #(
     // delivered into VS-mode (V=1). Mutually exclusive with o_irq_to_s; takes
     // lowest priority (an M- or HS-targeted interrupt forces a guest exit first).
     o_irq_to_vs  : output logic    ,
+    o_irq_nmi    : output logic    , // the pending interrupt is an RNMI
 
     // ops retired this cycle (minstret increment)
     /// Retire-time inputs, applied on the edge; at most one
@@ -512,6 +534,10 @@ pub module csr #(
     const ADDR_HVIPRIO2  : logic<12> = 12'h647;
     const ADDR_VSTOPEI   : logic<12> = 12'h25C;
     const ADDR_VSTOPI    : logic<12> = 12'hEB0;
+    const ADDR_MNSCRATCH : logic<12> = 12'h740;
+    const ADDR_MNEPC     : logic<12> = 12'h741;
+    const ADDR_MNCAUSE   : logic<12> = 12'h742;
+    const ADDR_MNSTATUS  : logic<12> = 12'h744;
     const ADDR_DCSR      : logic<12> = 12'h7B0;
     const ADDR_DPC       : logic<12> = 12'h7B1;
     const ADDR_DSCRATCH0 : logic<12> = 12'h7B2;
@@ -544,6 +570,16 @@ pub module csr #(
     let dcsr_rd: logic<64> = {32'd0, 4'd4, 10'd0, dcsr_ebv, dcsr_eb[2], 1'b0, dcsr_eb[1:0], dcsr_stepie, dcsr_stopc,
         dcsr_stopt, dcsr_cause, dcsr_v, dcsr_mprven, 1'b0, dcsr_step, dcsr_prv};
     let cnt_stop: logic = debug_mode && dcsr_stopc;
+
+    // === Smrnmi state ===
+    var mnscratch: logic<64>;
+    var mnepc    : logic<64>;
+    var mncause  : logic<64>;
+    var mn_nmie  : logic    ;
+    var mn_mnpv  : logic    ;
+    var mn_mnpp  : logic<2> ;
+    let nmie     : logic     = !RNMI_EN || mn_nmie;
+    let mnstatus : logic<64> = {51'd0, mn_mnpp, 3'd0, mn_mnpv, 3'd0, mn_nmie, 3'd0};
 
     // === Registered CSRs ===
     var mstatus : logic<64>;
@@ -699,7 +735,9 @@ pub module csr #(
     // fields of unimplemented extensions read zero, and SD is never stored.
     // mideleg/mip: SSIP, STIP, SEIP and LCOFIP; sip: SSIP and LCOFIP. menvcfg: FIOM, CBIE, CBCFE, CBZE, PMM, DTE, CDE,
     // ADUE, PBMTE, STCE; senvcfg: FIOM, CBIE, CBCFE, CBZE, PMM.
-    const MSTATUS_WMASK: logic<64> = if H_EN ? 64'h0000_00c0_017e_7faa : 64'h0000_0000_017e_7faa;
+    const MDT          : logic<64> = 64'h0000_0400_0000_0000;
+    const MSTATUS_WMASK: logic<64> = (if H_EN ? 64'h0000_00c0_017e_7faa : 64'h0000_0000_017e_7faa) | (if RNMI_EN ?
+        MDT : 64'd0);
     // sstatus/vsstatus writable bits: SIE, SPIE, SPP, VS, FS, SUM, MXR, SDT.
     const SSTATUS_WMASK: logic<64> = 64'h0000_0000_010c_6722;
     const MIP_WMASK    : logic<64> = 64'h0000_0000_0000_2222;
@@ -727,7 +765,8 @@ pub module csr #(
     const HIDELEG_WMASK: logic<64> = 64'h0000_0000_0000_0444;
 
     // WARL legalization of a mstatus (or sstatus-merged) write value. SDT
-    // takes the write only with menvcfg.DTE, and setting it clears SIE.
+    // takes the write only with menvcfg.DTE, and setting it clears SIE; MDT
+    // set clears MIE.
     function legal_mstatus (
         v  : input logic<64>,
         dt : input logic    ,
@@ -740,6 +779,9 @@ pub module csr #(
         r[24] = r[24] && dt;
         if r[24] {
             r[1] = 1'b0;
+        }
+        if r[42] {
+            r[3] = 1'b0;
         }
         return r;
     }
@@ -1040,6 +1082,10 @@ pub module csr #(
                 ADDR_DPC       : rd_data_w = dpc;
                 ADDR_DSCRATCH0 : rd_data_w = dscratch0;
                 ADDR_DSCRATCH1 : rd_data_w = dscratch1;
+                ADDR_MNSCRATCH : rd_data_w = mnscratch;
+                ADDR_MNEPC     : rd_data_w = mnepc;
+                ADDR_MNCAUSE   : rd_data_w = mncause;
+                ADDR_MNSTATUS  : rd_data_w = mnstatus;
                 12'h7A0, 12'h7A1, 12'h7A2, 12'h7A3, 12'h7A4, 12'h7A5: rd_data_w = trig;
                 default        : {
                     // P10 Zihpm counter/event ranges (index = addr[4:0]).
@@ -1204,10 +1250,14 @@ pub module csr #(
     let vs_irq_active: logic = vs_irq_gate && (vs_any || vti_inj);
     // Priority across levels: M > HS > VS. A pending M- or HS-targeted interrupt
     // takes precedence (and, while V=1, forces a guest exit) over a VS interrupt.
-    assign o_irq_pending = m_irq_active || s_irq_active || vs_irq_active;
-    assign o_irq_to_s    = !m_irq_active && s_irq_active;
-    assign o_irq_to_vs   = !m_irq_active && !s_irq_active && vs_irq_active;
-    assign o_irq_cause   = if m_irq_active ?
+    let rnmi_pend: logic = RNMI_EN && i_rnmi && mn_nmie;
+    assign o_irq_pending = rnmi_pend || (nmie && (m_irq_active || s_irq_active || vs_irq_active));
+    assign o_irq_nmi     = rnmi_pend;
+    assign o_irq_to_s    = !rnmi_pend && !m_irq_active && s_irq_active;
+    assign o_irq_to_vs   = !rnmi_pend && !m_irq_active && !s_irq_active && vs_irq_active;
+    assign o_irq_cause   = if rnmi_pend ?
+        {1'b1, 63'd0}
+    : if m_irq_active ?
         {1'b1, 57'd0, m_cause_w}
     : if s_irq_active ?
         {1'b1, 57'd0, s_cause_w}
@@ -1255,7 +1305,7 @@ pub module csr #(
     assign o_scounteren = scounteren[31:0];
     assign o_menvcfg    = menvcfg;
     assign o_senvcfg    = senvcfg;
-    let mprv_on: logic = mstatus[17] && (!debug_mode || dcsr_mprven);
+    let mprv_on: logic = mstatus[17] && (!debug_mode || dcsr_mprven) && nmie;
     assign o_data_priv   = if mprv_on ? mstatus[12:11] as csr_pkg::PrivLevel : priv;
     assign o_data_virt   = if mprv_on ? mstatus[39] && mstatus[12:11] != 2'b11 : virt;
     assign o_hcounteren  = hcounteren[31:0];
@@ -1268,6 +1318,9 @@ pub module csr #(
     assign o_siselect    = siselect;
     assign o_vsiselect   = vsiselect;
     assign o_sdt         = sdt_m;
+    assign o_mnepc       = mnepc;
+    assign o_mdt         = RNMI_EN && mstatus[42];
+    assign o_nmie        = nmie;
     assign o_vsdt        = sdt_vs;
     assign o_mstatus_mie = mstatus[3];
     assign o_mstatus_sie = mstatus[1];
@@ -1384,7 +1437,13 @@ pub module csr #(
             // (= invalid for RV64) which caused boot divergence vs v1 at
             // the very first csrw mstatus (cy 0x29) — discovered via
             // M9.A.269 cosim early retire ring comparison.
-            mstatus    = 64'h0000000A00002000;
+            mstatus    = 64'h0000000A00002000 | (if RNMI_EN ? MDT : 64'd0);
+            mnscratch  = 64'd0;
+            mnepc      = 64'd0;
+            mncause    = 64'd0;
+            mn_nmie    = 1'b0;
+            mn_mnpv    = 1'b0;
+            mn_mnpp    = 2'b00;
             mie        = 64'd0;
             mtvec      = 64'd0;
             mscratch   = 64'd0;
@@ -1492,6 +1551,28 @@ pub module csr #(
                 if dcsr_prv != 2'b11 {
                     mstatus[17] = 1'b0; // MPRV
                 }
+            } else if RNMI_EN && i_trap_fire && i_trap_nmi {
+                mnepc   = i_trap_pc;
+                mncause = i_trap_cause;
+                mn_mnpp = priv;
+                mn_mnpv = virt;
+                mn_nmie = 1'b0;
+                priv    = csr_pkg::PrivLevel::MACHINE;
+                virt    = 1'b0;
+            } else if RNMI_EN && i_mnret_fire {
+                if mn_mnpp != 2'b11 {
+                    mstatus[17] = 1'b0; // MPRV
+                    mstatus[42] = 1'b0; // MDT
+                    if mn_mnpp == 2'b00 || mn_mnpv {
+                        mstatus[24] = 1'b0;
+                    }
+                    if mn_mnpp == 2'b00 && mn_mnpv {
+                        vsstatus[24] = 1'b0;
+                    }
+                }
+                priv    = mn_mnpp as csr_pkg::PrivLevel;
+                virt    = mn_mnpv && mn_mnpp != 2'b11;
+                mn_nmie = 1'b1;
             } else if i_trap_fire {
                 if i_trap_to_vs {
                     vsepc   = i_trap_pc;
@@ -1559,6 +1640,9 @@ pub module csr #(
                     // mstatus: MPIE ← MIE (bit 7 ← bit 3), MIE ← 0
                     mstatus[7] = mstatus[3];
                     mstatus[3] = 1'b0;
+                    if RNMI_EN {
+                        mstatus[42] = 1'b1;
+                    }
                     // MPP (bits 12:11) ← current priv encoding (M=11, S=01, U=00)
                     if priv == csr_pkg::PrivLevel::MACHINE {
                         mstatus[12] = 1'b1;
@@ -1582,6 +1666,9 @@ pub module csr #(
                 // mstatus: MIE ← MPIE, MPIE ← 1; priv ← MPP; MPP ← U
                 mstatus[3] = mstatus[7];
                 mstatus[7] = 1'b1;
+                if RNMI_EN {
+                    mstatus[42] = 1'b0;
+                }
                 if mstatus[12] == 1'b1 && mstatus[11] == 1'b1 {
                     priv = csr_pkg::PrivLevel::MACHINE;
                 } else if mstatus[12] == 1'b0 && mstatus[11] == 1'b1 {
@@ -1621,6 +1708,9 @@ pub module csr #(
                 }
                 if vdte && !mstatus[8] && hstatus[7] {
                     vsstatus[24] = 1'b0;
+                }
+                if RNMI_EN && priv == csr_pkg::PrivLevel::MACHINE {
+                    mstatus[42] = 1'b0;
                 }
                 // sstatus: SIE ← SPIE, SPIE ← 1; priv ← SPP (1=S, 0=U); SPP ← U
                 mstatus[1]  = mstatus[5];
@@ -1680,6 +1770,17 @@ pub module csr #(
                     ADDR_MIE       : mie      = i_wr_data & MIE_WMASK;
                     ADDR_MTVEC     : mtvec    = legal_tvec(mtvec, i_wr_data);
                     ADDR_MSCRATCH  : mscratch = i_wr_data;
+                    ADDR_MNSCRATCH : if RNMI_EN {
+                        mnscratch = i_wr_data;
+                    }
+                    ADDR_MNEPC     : if RNMI_EN {
+                        mnepc = {i_wr_data[63:1], 1'b0};
+                    }
+                    ADDR_MNSTATUS  : if RNMI_EN {
+                        mn_nmie = mn_nmie || i_wr_data[3];
+                        mn_mnpv = H_EN && i_wr_data[7];
+                        mn_mnpp = if i_wr_data[12:11] == 2'b10 ? 2'b00 : i_wr_data[12:11];
+                    }
                     ADDR_MEPC      : mepc     = {i_wr_data[63:1], 1'b0};
                     ADDR_MCAUSE    : mcause   = i_wr_data;
                     ADDR_MTVAL     : mtval    = i_wr_data;
