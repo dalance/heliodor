@@ -2,7 +2,7 @@
 
 ## 1. 目的
 
-Heliodor を SoC に組み込むときに求められる周辺の機構を、一般的なアプリケーションコアの水準まで揃える。Phase 17 は次の 4 段階からなる (2026-12-05、ユーザ決定。M4 は 2026-12-08 に追加)。
+Heliodor を SoC に組み込むときに求められる周辺の機構を、一般的なアプリケーションコアの水準まで揃える。Phase 17 は次の 5 段階からなる (2026-12-05、ユーザ決定。M4 と M5 は 2026-12-08 に追加)。
 
 | 段階 | 内容 |
 |---|---|
@@ -10,6 +10,7 @@ Heliodor を SoC に組み込むときに求められる周辺の機構を、一
 | M2 I/O 経路と IOMMU | I/O coherent ポート、検証用の DMA エンジン、RISC-V IOMMU (必要なら CBQRI) |
 | M3 RAS | パリティと SECDED、毒の伝搬、RERI のエラー記録、Smrnmi、Smdbltrp/Ssdbltrp |
 | M4 軽い拡張 | Smepmp、Zkr、Zbkb、Zbkx、Zknh、書ける `mcountinhibit` (2026-12-08 追加、§8) |
+| M5 標準ブート | OpenSBI (と U-Boot か EDK2) からの Linux の起動 (2026-12-08 追加、§9) |
 
 Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaffolding を持たない、RAM の分類規則) はそのまま守る。
 
@@ -65,6 +66,10 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 ### M4 軽い拡張
 
 §8。
+
+### M5 標準ブート
+
+§9。
 
 ## 4. M1 AIA の設計
 
@@ -638,6 +643,15 @@ Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,32
 
 入れないもの (別に判断する): Zbkc/Zbc (次点)、AES (Zkne/Zknd)、ベクタの暗号 (Zvbc、Zvkned、Zvknhb)、CFI (Zicfilp/Zicfiss)、Smctr/Ssctr (Linux の perf と参照モデルが対応してから)、命令トレース (E-Trace、実チップに向かう段階で)。
 
-## 9. 未決
+## 9. M5 標準ブート (概要)
+
+【決定】(2026-12-08、ユーザ) M4 の直後、周波数を上げるフェーズの前に行う。理由: M4 の Smepmp と `mcountinhibit` は OpenSBI が使う機能で、使う側で確かめると検証が閉じる。M4 の後は ISA が増えないのでやり直しが無い。周波数のフェーズでパイプラインを組み替える前に、自作のファームウェアが通らない経路 (PMP の設定、HSM の停止と再開、SBI PMU、ドメイン) をゲートに持っておける。
+
+- ゲートにするもの: OpenSBI の generic platform (`fw_dynamic` か `fw_jump`) から Linux 7.1 (AIA の構成) を N=1 と N=2 で起動する。DTB は今の 7.1 AIA のものをもとにする。
+- 一度だけ確かめるもの: U-Boot か EDK2 を挟んだ起動 (初期化の cycle 数が多い見込みなので常設のゲートにはしない。測ってから決める)。
+- 確かめること: Smepmp の検出と使い方、SBI PMU を使った `perf stat`、HSM の hart の停止と再開、RNMI と RERI の扱い (OpenSBI に RAS のドライバが無ければそのことを記録する。M3 の自作ファームウェアの処理を移すかもここで決める)。
+- ゲートの入れ替え (2026-12-08、ユーザ): 5.15 の段 (lockstep、N=1、N=2、N=4、hvlinux) は入れ替えない。lockstep の golden はファームウェアを含む image に結びつき、cycle 数は長い履歴を持つ比較の基準だから。既定の SoC 構成に対応する 7.1 AIA の boot (`test_soc_71a_*` の N=1、N=2) は OpenSBI 版に置き換え、ゲートの本数は増やさない。71io と hvlinux_aia を OpenSBI 版にするかは M5 の中で決める。OpenSBI で増える cycle 数を先に測り、大きければ N=1 だけを OpenSBI 版にするなどで調整する。
+
+## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
