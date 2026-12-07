@@ -700,6 +700,8 @@ directed テスト (`test/ras/rnmi.S`、`tb/test_ras.veryl`、boot_soc_harness�
 - 一度だけ確かめるもの: U-Boot か EDK2 を挟んだ起動 (初期化の cycle 数が多い見込みなので常設のゲートにはしない。測ってから決める)。
 - 確かめること: Smepmp の検出と使い方、SBI PMU を使った `perf stat`、HSM の hart の停止と再開、RNMI と RERI の扱い (OpenSBI に RAS のドライバが無ければそのことを記録する。M3 の自作ファームウェアの処理を移すかもここで決める)。
 - ゲートの入れ替え (2026-12-08、ユーザ): 5.15 の段 (lockstep、N=1、N=2、N=4、hvlinux) は入れ替えない。lockstep の golden はファームウェアを含む image に結びつき、cycle 数は長い履歴を持つ比較の基準だから。既定の SoC 構成に対応する 7.1 AIA の boot (`test_soc_71a_*` の N=1、N=2) は OpenSBI 版に置き換え、ゲートの本数は増やさない。71io と hvlinux_aia を OpenSBI 版にするかは M5 の中で決める。OpenSBI で増える cycle 数を先に測り、大きければ N=1 だけを OpenSBI 版にするなどで調整する。
+- 5.15 の段の置き換え (2026-12-08、ユーザ、上の「入れ替えない」を改める): spike との cosim を 7.1 AIA (OpenSBI) の起動の全体に広げ (デバイスの読み値の合わせ込みと長い起動の速度が課題)、それを Linux の起動の照合にできたら、主の段 (N=1、N=2、N=4、hvlinux) を 7.1 AIA と OpenSBI に移し、5.15 の段、golden lockstep の 5.15 の image、5.15 のための PLIC と `RNMI_EN` 0 の固定を外す。理由: 5.15 は既定の SoC 構成を通らず、ファームウェアの hex は今の `.S` から作れない (古い toolchain の image にバイナリパッチを当てたもの) ので M5 の変更を入れられない。5.15 を残す理由は Linux の起動を命令単位で照合する唯一のゲートであることなので、代わりの照合ができるまでは残す。Phase 18 で cycle 数の基準はどのみち変わるので、その前に移せば基準の取り直しが 1 回で済む。
+- 6.6 (2026-12-08、ユーザ): 照合にも既定の構成にも関わらないので外す (試験、hex、performance の表)。M3 手順 2 の後に行う。
 
 ## 10. 未決
 
