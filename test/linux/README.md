@@ -91,7 +91,9 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   `patches/71io-dma.patch` adds the driver's Kconfig/Makefile entries, moves
   dmatest's initcall (below) and turns on `IOMMU_DMA` for RISC-V when `RISCV_IOMMU` is set: 7.1 enables
   it only on ARM64, x86 and s390, and without it the DMA API gets an identity
-  domain, so the IOMMU would never translate. The DTBs
+  domain, so the IOMMU would never translate. Mainline (7.4) is the same: on
+  RISC-V the IOMMU translates only for VFIO and iommufd, so this image runs a
+  configuration that mainline does not offer. The DTBs
   (`heliodor_71io*.dts`) add the IOMMU and the engine (`iommus` IDs 0 and 1,
   one per channel's device_id); the firmware is `-DAIA -DDMA_M_PAGE`, a PMP
   entry hiding the engine's M page from S. One build writes

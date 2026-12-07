@@ -48,8 +48,10 @@ echo "== variant $variant  kernel=$KERNEL_SRC  dts=$dts  init=$init =="
 # -mno-relax is REQUIRED for the -nostartfiles init: gp is uninitialised, so
 # gp-relative relaxation of the static arrays would fault. (This is a genuine
 # freestanding-binary flag, not a toolchain-version workaround.)
+# GCC 16 rejects an ABI whose float registers the -march lacks.
+case "$imarch" in rv64g*|rv64imafd*) iabi=lp64d ;; *) iabi=lp64 ;; esac
 mkdir -p "$bd/initramfs/dev"
-"${CC}gcc" -nostdlib -nostartfiles -Ttext=0x10000 -march="$imarch" -mabi=lp64d -O2 -mno-relax \
+"${CC}gcc" -nostdlib -nostartfiles -Ttext=0x10000 -march="$imarch" -mabi="$iabi" -O2 -mno-relax \
   -o "$bd/initramfs/init" "$here/init/$init"
 ( cd "$bd/initramfs" && find . | cpio -o -H newc 2>/dev/null ) > "$bd/initramfs.cpio"
 
