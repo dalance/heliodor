@@ -2,13 +2,14 @@
 
 ## 1. 目的
 
-Heliodor を SoC に組み込むときに求められる周辺の機構を、一般的なアプリケーションコアの水準まで揃える。Phase 17 は次の 3 段階からなる (2026-12-05、ユーザ決定)。
+Heliodor を SoC に組み込むときに求められる周辺の機構を、一般的なアプリケーションコアの水準まで揃える。Phase 17 は次の 4 段階からなる (2026-12-05、ユーザ決定。M4 は 2026-12-08 に追加)。
 
 | 段階 | 内容 |
 |---|---|
 | M1 AIA | Smaia/Ssaia、IMSIC (ゲスト用のファイルを含む)、APLIC、外部 MMIO ポート、バスエラーの報告 |
 | M2 I/O 経路と IOMMU | I/O coherent ポート、検証用の DMA エンジン、RISC-V IOMMU (必要なら CBQRI) |
 | M3 RAS | パリティと SECDED、毒の伝搬、RERI のエラー記録、Smrnmi、Smdbltrp/Ssdbltrp |
+| M4 軽い拡張 | Smepmp、Zkr、Zbkb、Zbkx、Zknh、書ける `mcountinhibit` (2026-12-08 追加、§8) |
 
 Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaffolding を持たない、RAM の分類規則) はそのまま守る。
 
@@ -60,6 +61,10 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 ### M3 RAS
 
 §7。
+
+### M4 軽い拡張
+
+§8。
 
 ## 4. M1 AIA の設計
 
@@ -621,6 +626,18 @@ Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,32
 - 誤りの注入: 実際の配列のビットを反転させる仕組みが要る。M-mode の custom CSR (0x7C0 台) で「次に書く語の指定したビットを反転する」を配列ごとに指定し、C のテスト (test/ras) が各配列の訂正、再読み込み、毒、RNMI を確かめる。RERI の `eid` は記録の経路の試験に使う。
 - 長いゲート: 手順 3〜5 はメモリ系を変えるので、手順ごとに N=4 boot を回す。`ECC_EN` を on にした構成でも全ゲートを回し、サイクル数が変わらないことを確かめる。
 
-## 8. 未決
+## 8. M4 軽い拡張 (概要)
+
+【決定】(2026-12-08、ユーザ) M3 の後に、実装の軽い拡張をまとめて入れ、既定で on にする。
+
+- Smepmp: `mseccfg` (MML、MMWP、RLB) と、MML のときの PMP の許可の表。OpenSBI が M-mode の領域を守るのに使う。
+- Zkr: `seed` CSR と、エントロピー源の入力ポート (乱数源そのものは SoC が用意する)。`mseccfg` の SSEED、USEED。cosim では `seed` の値を spike に合わせる。
+- Zbkb、Zbkx、Zknh: pack 系、xperm、SHA-2 の σ/Σ。
+- 書ける `mcountinhibit`: 0 を読む据え置き (2026-11-07 の決定) をやめ、`mcycle`、`minstret`、`mhpmcounter` の増分を止める。`scountinhibit` は委譲された bit の別名。OpenSBI の SBI PMU がカウンタの開始と停止に使う。
+- Sail の設定、ACT の ELF、GL-C の final の作り直しは、これらをまとめて 1 回で行う。
+
+入れないもの (別に判断する): Zbkc/Zbc (次点)、AES (Zkne/Zknd)、ベクタの暗号 (Zvbc、Zvkned、Zvknhb)、CFI (Zicfilp/Zicfiss)、Smctr/Ssctr (Linux の perf と参照モデルが対応してから)、命令トレース (E-Trace、実チップに向かう段階で)。
+
+## 9. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
