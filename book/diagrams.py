@@ -88,6 +88,7 @@ L = {
         io="I/O", apb1="APB slave", apb2="(debugger)", dmi="DMI", sba="system bus access",
         dmem="debug memory", ext_irq="i_ext_irq_src", tx="UART tx",
         imsic="IMSIC files", mmio1="AXI4 master", mmio2="external MMIO devices",
+        iop="I/O path", iops="IOMMU · DMA engine", slv1="AXI4 slave", slv2="DMA from devices",
     ),
     "ja": dict(
         fetch="フェッチ · バッファ", l1i="L1I 32 KiB · ITLB", iqs="iq (wakeup · select) · busy_table · wb_resv", prf="prf (int · fp、読み出し / バイパス)", portnote="exec_port × ISSUE_W (図は cfg_w4)",
@@ -108,6 +109,7 @@ L = {
         io="I/O", apb1="APB スレーブ", apb2="(デバッガ)", dmi="DMI", sba="システムバスアクセス",
         dmem="デバッグメモリ", ext_irq="i_ext_irq_src", tx="UART tx",
         imsic="IMSIC 割り込みファイル", mmio1="AXI4 マスタ", mmio2="外部 MMIO デバイス",
+        iop="I/O 経路", iops="IOMMU · DMA エンジン", slv1="AXI4 スレーブ", slv2="デバイスからの DMA",
     ),
 }
 
@@ -208,6 +210,12 @@ def soc(t):
     b += ar([(630, 200), (960, 200)], both=True)
     b += f'<text class="t" x="890" y="190">{t["axi1"]}</text>'
     b += f'<text class="s" x="890" y="220">{t["axi2"]}</text>'
+    # I/O path
+    b += box(638, 92, 122, 56, "mem", t["iop"], t["iops"])
+    b += ar([(700, 148), (700, 182), (630, 182)])
+    b += ar([(960, 120), (760, 120)])
+    b += f'<text class="t" x="890" y="110">{t["slv1"]}</text>'
+    b += f'<text class="s" x="890" y="140">{t["slv2"]}</text>'
     # memory bus + devices
     b += box(430, 290, 140, 50, "front", "memory_bus", t["mbs"])
     b += ar([(250, 196), (250, 315), (430, 315)])

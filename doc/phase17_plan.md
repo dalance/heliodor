@@ -546,6 +546,21 @@ Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,32
 
 各手順で、既定の構成 (I/O 経路なし) の default、lockstep、N=2 の値が変わらないことを確かめる。mem_ctrl を変える手順 1 と既定を切り替える手順 6 では N=4 boot も回す。I/O 経路を on にした構成では、DMA の負荷をかけたまま N=4 の litmus と boot が通ることを確かめる。
 
+#### 手順 6 の設計と結果 (2026-12-07)
+
+- 既定の切り替え: `heliodor_soc_smp` の `IO_SLOTS` (`soc_pkg::IO_SLOTS` = 4)、`IO_SLV`、`DMA_EN`、`IOMMU_EN` を on にした。IOMMU は Bare でリセットされるので、IOMMU を知らないソフトウェアの DMA はそのまま通る。`boot_soc_harness` も同じ既定にした。外部のスレーブポートの入力は既定値 0 (idle) のまま。
+- DRAM ポートの AXI ID の幅は I/O スロットの分だけ広がる。SoC を直接置く harness (`arch_soc_harness`、`spec_soc_harness`、`gdb_soc_harness`) は ID の幅を slot の数から自分で計算していたので、`soc_pkg::IO_SLOTS` を足した。hart の slot の番号は変わらない (I/O スロットは SBA の後ろ)。
+- PMA: 既存のテストの表は変えていない。DMA エンジンと IOMMU のページが表に無ければ hart からは穴に見えるだけで、I/O 経路の復号 (DRAM と IMSIC) は表の DRAM を使うので影響しない。PLIC 構成でも DMA と IOMMU の割込み (ソース 12〜16) は PLIC のソースに OR され、使わなければ何も起きない。
+- 構成を固定したテスト: `test_io_slv` は I/O スレーブ単体のテストなので `DMA_EN`、`IOMMU_EN` を 0 に固定した (DMA と IOMMU を前に置いた形は `test_dma`、`test_iommu` が見る)。`test_dma` の harness は外部ポートを使わない場合 `IO_SLV` 0 のまま (従来どおり)。
+- `boot_soc_harness` の `IO_SLV` は、従来「ポートを作る」と「スクリプトのマスタで駆動する」を兼ねていた。前者を SoC の `IO_SLV`、後者を新しい `IO_SCRIPT` に分け、さらに `IO_LOAD` (下の負荷) を足した。合格には、どちらかのマスタを使うときだけその完了を要る。
+- 既存のゲートの値: default の `veryl test` は 892 / 0 で、切り替え前 (HEAD `8cb83527`) と全 892 テストの出力のうちサイクル数、instret、trace の hash を含む行 (836 テストが出す) が全て一致した。期待値を変えたテストは無い。I/O 経路は idle なら hart の動きに関わらない (書き込みのローテーションの席は I/O の書き込みが待っているときだけ数え、mem_ctrl の受け付けの優先順位は hart の後ろ、hart の slot の ARID も変わらない)。長いゲート (boot、lockstep) も同じ理由で一致するはずで、基準の取り直しとして回す。
+- Verilator: `veryl build` の後、1 hart (`tb_soc_linux_boot`) と 4 hart (`tb_litmus_4hart`) の wrapper が `--lint-only` でエラーなく elaborate した (wrapper は harness の port を変えないので修正は不要)。
+- DMA の負荷 (`tb/io_load_master.veryl`、新規): 書き込み領域 (64 KiB) を full line の書き込みで埋めた後、hart 0 が終わるまで AR と AW の各チャネルが半分のサイクルで発行し、それぞれ最大 4 本を飛ばす。バーストは INCR (1〜16 beat、4 KiB で切る) と WRAP (2、4、8、16 beat)、AxSIZE 3、ID はランダム。読みの宛先は書き込み領域 (1/4、検査する)、ソフトウェアが共有する小さな窓 (1/4)、ソフトウェアのメモリ全体 (1/2)。書きは書き込み領域だけで、データと strobe はランダム。W beat を送るときにシャドウへ反映し (io_axi_slv は同じ line の書きを AW 順に適用する)、書き込み領域の読みは、その line に飛んでいる書きが無いときだけ出し、書きはその line に飛んでいる検査付きの読みが無いときだけ出すので、読みはシャドウと一致しなければならない。hart 0 の終了後、全ての応答を待ってから書き込み領域を全て読み戻して照合する。応答は全て OKAY、ID と RLAST も検査する。
+- 領域: litmus は `litmus.ld` の範囲 (`0x8000_0000`〜`0x8000_7fff`) の外の `0x8020_0000` に書き込み領域、窓は `.result`〜`.vars` (`0x8000_4000`、16 KiB) と DRAM の下半分 (2 MiB)。5.15 N=4 boot は DTB のメモリノードが `0x8000_0000`〜`0x81ff_dfff`、その上 8 KiB はファームウェアが使うので、DRAM を 64 MiB にした PMA 表 `MAP_BOOT_64M` (DRAM モデルも 64 MiB) の上半分 `0x8200_0000` に書き込み領域を置いた。窓はカーネルのデータと bss (`0x8080_0000`、4 MiB、`hart_lottery` を含む) と下の 32 MiB 全体。64 MiB の DRAM の配列 (32 ビット × 16M) のため `Veryl.toml` の `evaluate_size_limit` を 16M にした。
+- 新しいゲート (`#[ignore]`): `test_litmus_4hart_ioload` と `test_soc_smp_linux_boot_4hart_ioload`。
+- 結果: `test_litmus_4hart_ioload` は合格、4,419,879 サイクル (負荷なしは 4,340,781、+1.8 %)。マスタは 180,307 本の読み、295,601 本の書きを出し、書き込み領域の読み 362,312 beat を照合して不一致なし。
+- 途中で見つけた tb の誤り: 最初の版は、同じサイクルに生成した検査付きの読みと、その line への書きを互いに見逃していた (それぞれ既に飛んでいるものとしか比べていなかった)。2.83M サイクルで読みが新しい書きのデータを返し、不一致になった (RTL の動作は AXI として正しい)。同じサイクルの読みの候補とも比べるようにして直した。検査が実際に効くことの確認にもなった。
+
 ## 7. M3 RAS (概要)
 
 - 保護の方式: L1I、ITLB、DTLB、STLB、BTB はパリティ (誤りなら無効化して取り直す)。L1D のタグは複製が 6 つあるのでパリティ。L1D のデータと L2 (タグ、データ、ディレクトリ) は SECDED。訂正は普段の読みの経路に入れず、誤りを見つけたときだけ再実行する。

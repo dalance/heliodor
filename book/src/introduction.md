@@ -40,6 +40,10 @@ This book is for three kinds of reader:
   port with 64-bit data and 40-bit addresses, and external memory-mapped devices
   through a second AXI4 master port. A bus error on a read that an instruction
   waits for raises a precise access fault.
+- **I/O-coherent DMA.** An AXI4 slave port takes DMA from outside the SoC into
+  DRAM, coherent with the caches of the harts. The SoC also holds a DMA engine
+  and a RISC-V IOMMU (specification 1.0, one- and two-stage translation, MSI
+  translation) that translates the DMA of both.
 - **Debug.** A RISC-V Debug Module (Debug Specification 1.0) behind an APB slave
   port, with System Bus Access and Sdtrig triggers. OpenOCD and GDB connect
   through a JTAG transport that the integrator supplies.
@@ -86,8 +90,8 @@ and vector suites, and 3,745 of the 3,749 tests of the pinned ACT4 suite in the
 known cause that is not a defect of the core's architecture; see
 [Verification](verification.md). Linux 5.15 boots on one, two and four harts,
 Linux 6.6 and 7.1 boot with the RVA23 device tree, Linux 7.1 also boots on the
-AIA interrupt controllers, and a guest Linux boots under the bundled hypervisor,
-with and without a guest interrupt file. Eight harts are a declared configuration that has not been
+AIA interrupt controllers and with DMA through the IOMMU, and a guest Linux boots
+under the bundled hypervisor, with and without a guest interrupt file. Eight harts are a declared configuration that has not been
 verified on the current core.
 
 ## Limits
@@ -107,6 +111,9 @@ to software are:
   except for a guest-page fault of an implicit access of a VS-stage walk.
 - The APLIC implements MSI delivery mode only. The AIA major interrupt priorities
   (`iprio`) read zero, so interrupts are taken in the default priority order.
+- The IOMMU translates with Sv39 and Sv39x4 only, has no ATS, page requests or
+  MRIF-mode MSI tables, and does not update A and D bits: a leaf PTE without
+  them faults.
 - The physical address is 40 bits wide. An address with a bit set above it is a
   hole, not truncated.
 - A supervisor or user access that matches no PMP entry faults. The PMP registers
@@ -121,7 +128,7 @@ to software are:
 | [Getting started](getting-started.md) | Install the tools, build, run the tests |
 | [Architecture](architecture.md) | Block diagram, pipeline, module and directory map |
 | [Configuration](configuration.md) | The configuration packages and what each value controls |
-| [SoC integration](soc-integration.md) | Ports, memory map, AXI4, interrupts, debug |
+| [SoC integration](soc-integration.md) | Ports, memory map, AXI4, interrupts, the I/O path, debug |
 | [Running Linux](running-linux.md) | Boot images and boot runs, hypervisor guest |
 | [Verification](verification.md) | Long tests, compliance suites, co-simulation and random testing |
 | [Performance](performance.md) | Benchmark and boot results |

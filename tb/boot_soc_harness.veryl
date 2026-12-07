@@ -16,11 +16,13 @@
 // BD_OPS write or check the DRAM behind the AXI port directly, as an agent
 // outside the coherence domain (axi4_tb_pkg::BdOp); a failed check fails
 // the run like an AXI protocol flag.
-// IO_SLV turns on the SoC's I/O slave port with IO_SLOTS I/O slots and
-// drives it with io_axi_master running IO_OPS; the run then passes only once
-// the script is done, and a script mismatch or a protocol flag on the port
-// fails it. DMA_EN turns on the SoC's DMA engine (with IO_SLOTS I/O slots),
-// IOMMU_EN the IOMMU in front of the I/O slave.
+// IO_SLOTS, IO_SLV, DMA_EN and IOMMU_EN are the SoC's I/O path: its I/O
+// slots, the I/O slave port, the DMA engine and the IOMMU (on by default,
+// as in the SoC). IO_SCRIPT drives the port with io_axi_master running
+// IO_OPS, IO_LOAD with io_load_master (IO_LCFG, a write region of 2^IO_WR_LW
+// lines) until hart 0 is done; the run then passes only once the master is
+// done, and a mismatch or a protocol flag on the port fails it. Otherwise
+// the port is idle.
 module boot_soc_harness #(
     param N_HARTS    : u32                                = 1                              ,
     param FW_HEX     : string                             = "test/hex/linux_boot_fw.hex"   ,
@@ -56,13 +58,17 @@ module boot_soc_harness #(
     param DMI_FILE   : string                             = ""                             ,
     param BD_N       : u32                                = 1                              , // DRAM backdoor ops (axi4_tb_pkg::BdOp)
     param BD_OPS     : axi4_tb_pkg::BdOp     [BD_N]       = '{default: axi4_tb_pkg::BD_NONE},
-    param IO_SLOTS   : u32                                = 0                              ,
-    param IO_SLV     : bit                                = 1'b0                           ,
+    param IO_SLOTS   : u32                                = soc_pkg::IO_SLOTS              ,
+    param IO_SLV     : bit                                = 1'b1                           ,
+    param IO_SCRIPT  : bit                                = 1'b0                           ,
     param IO_N       : u32                                = 1                              ,
     param IO_OPS     : io_tb_pkg::IoOp       [IO_N]       = '{default: io_tb_pkg::OP_END}  ,
     param IO_JITTER  : bit                                = 1'b1                           ,
-    param DMA_EN     : bit                                = 1'b0                           ,
-    param IOMMU_EN   : bit                                = 1'b0                           ,
+    param IO_LOAD    : bit                                = 1'b0                           ,
+    param IO_LCFG    : io_tb_pkg::LoadCfg                 = io_tb_pkg::LOAD_NONE           ,
+    param IO_WR_LW   : u32                                = 10                             ,
+    param DMA_EN     : bit                                = 1'b1                           ,
+    param IOMMU_EN   : bit                                = 1'b1                           ,
 ) (
     clk      : input  clock    ,
     rst      : input  reset    ,
@@ -170,6 +176,7 @@ module boot_soc_harness #(
     var io_rlast  : logic          ;
     var io_done   : logic          ;
     var io_bad    : logic          ;
+    var io_stop   : logic          ;
 
     var retire     : retire_pkg::RetireRec         [N_HARTS * RL];
     var retire_dm  : logic                         [N_HARTS]     ;
@@ -564,52 +571,98 @@ module boot_soc_harness #(
     );
     let mmio_bad: logic = mm_bad || (mm_err & ~MMIO_ERR_EXP) != 2'b00;
 
-    if IO_SLV :g_io {
+    if IO_SCRIPT || IO_LOAD :g_io {
         var io_fail: logic                    ;
         var io_chk : logic<axi4_tb_pkg::CHK_N>;
-        inst u_iom: io_axi_master #(
-            N     : IO_N     ,
-            OPS   : IO_OPS   ,
-            ID_W  : 4        ,
-            UW    : 17       ,
-            JITTER: IO_JITTER,
-        ) (
-            clk                   ,
-            rst                   ,
-            o_awvalid: io_awvalid ,
-            i_awready: io_awready ,
-            o_awid   : io_awid    ,
-            o_awaddr : io_awaddr  ,
-            o_awlen  : io_awlen   ,
-            o_awsize : io_awsize  ,
-            o_awburst: io_awburst ,
-            o_awuser : io_awuser  ,
-            o_wvalid : io_wvalid  ,
-            i_wready : io_wready  ,
-            o_wdata  : io_wdata   ,
-            o_wstrb  : io_wstrb   ,
-            o_wlast  : io_wlast   ,
-            i_bvalid : io_bvalid  ,
-            o_bready : io_bready  ,
-            i_bid    : io_bid     ,
-            i_bresp  : io_bresp   ,
-            o_arvalid: io_arvalid ,
-            i_arready: io_arready ,
-            o_arid   : io_arid    ,
-            o_araddr : io_araddr  ,
-            o_arlen  : io_arlen   ,
-            o_arsize : io_arsize  ,
-            o_arburst: io_arburst ,
-            o_aruser : io_aruser  ,
-            i_rvalid : io_rvalid  ,
-            o_rready : io_rready  ,
-            i_rid    : io_rid     ,
-            i_rdata  : io_rdata   ,
-            i_rresp  : io_rresp   ,
-            i_rlast  : io_rlast   ,
-            o_done   : io_done    ,
-            o_fail   : io_fail    ,
-        );
+        if IO_LOAD :g_ld {
+            inst u_iom: io_load_master #(
+                CFG  : IO_LCFG ,
+                WR_LW: IO_WR_LW,
+                ID_W : 4       ,
+                UW   : 17      ,
+            ) (
+                clk                   ,
+                rst                   ,
+                i_stop   : io_stop    ,
+                o_awvalid: io_awvalid ,
+                i_awready: io_awready ,
+                o_awid   : io_awid    ,
+                o_awaddr : io_awaddr  ,
+                o_awlen  : io_awlen   ,
+                o_awsize : io_awsize  ,
+                o_awburst: io_awburst ,
+                o_awuser : io_awuser  ,
+                o_wvalid : io_wvalid  ,
+                i_wready : io_wready  ,
+                o_wdata  : io_wdata   ,
+                o_wstrb  : io_wstrb   ,
+                o_wlast  : io_wlast   ,
+                i_bvalid : io_bvalid  ,
+                o_bready : io_bready  ,
+                i_bid    : io_bid     ,
+                i_bresp  : io_bresp   ,
+                o_arvalid: io_arvalid ,
+                i_arready: io_arready ,
+                o_arid   : io_arid    ,
+                o_araddr : io_araddr  ,
+                o_arlen  : io_arlen   ,
+                o_arsize : io_arsize  ,
+                o_arburst: io_arburst ,
+                o_aruser : io_aruser  ,
+                i_rvalid : io_rvalid  ,
+                o_rready : io_rready  ,
+                i_rid    : io_rid     ,
+                i_rdata  : io_rdata   ,
+                i_rresp  : io_rresp   ,
+                i_rlast  : io_rlast   ,
+                o_done   : io_done    ,
+                o_fail   : io_fail    ,
+            );
+        } else {
+            inst u_iom: io_axi_master #(
+                N     : IO_N     ,
+                OPS   : IO_OPS   ,
+                ID_W  : 4        ,
+                UW    : 17       ,
+                JITTER: IO_JITTER,
+            ) (
+                clk                   ,
+                rst                   ,
+                o_awvalid: io_awvalid ,
+                i_awready: io_awready ,
+                o_awid   : io_awid    ,
+                o_awaddr : io_awaddr  ,
+                o_awlen  : io_awlen   ,
+                o_awsize : io_awsize  ,
+                o_awburst: io_awburst ,
+                o_awuser : io_awuser  ,
+                o_wvalid : io_wvalid  ,
+                i_wready : io_wready  ,
+                o_wdata  : io_wdata   ,
+                o_wstrb  : io_wstrb   ,
+                o_wlast  : io_wlast   ,
+                i_bvalid : io_bvalid  ,
+                o_bready : io_bready  ,
+                i_bid    : io_bid     ,
+                i_bresp  : io_bresp   ,
+                o_arvalid: io_arvalid ,
+                i_arready: io_arready ,
+                o_arid   : io_arid    ,
+                o_araddr : io_araddr  ,
+                o_arlen  : io_arlen   ,
+                o_arsize : io_arsize  ,
+                o_arburst: io_arburst ,
+                o_aruser : io_aruser  ,
+                i_rvalid : io_rvalid  ,
+                o_rready : io_rready  ,
+                i_rid    : io_rid     ,
+                i_rdata  : io_rdata   ,
+                i_rresp  : io_rresp   ,
+                i_rlast  : io_rlast   ,
+                o_done   : io_done    ,
+                o_fail   : io_fail    ,
+            );
+        }
         // WRAP, FIXED and wide AxSIZE are driven on purpose.
         inst u_iomon: axi4_mon #(
             ID_W  : 4,
@@ -728,6 +781,7 @@ module boot_soc_harness #(
         }
     }
     assign done = h_done[0] || any_fail;
+    assign io_stop = h_done[0];
 
     // A DMI run goes on after the program has finished: its counters are
     // dumped when the script has ended too.
@@ -962,8 +1016,9 @@ module boot_soc_harness #(
         );
     }
 
-    assign o_pass    = h_pass[0] && !any_fail && (!AXI_ERR_EXP || axi_err[1:0] == 2'b11) && mm_err == MMIO_ERR_EXP && (!DMI_EN || seq_done) && (!IO_SLV || io_done);
-    assign o_fail    = any_fail;
+    assign o_pass    = h_pass[0] && !any_fail && (!AXI_ERR_EXP || axi_err[1:0] == 2'b11) && mm_err == MMIO_ERR_EXP && (!DMI_EN || seq_done) && (!(IO_SCRIPT || IO_LOAD) || io_done);
+    // The load master's read back comes after hart 0 is done.
+    assign o_fail    = any_fail || (IO_LOAD && io_bad);
     assign o_x3      = h_x3[0];
     assign o_cycles  = h_cyc[0];
     assign o_instret = h_inst[0];

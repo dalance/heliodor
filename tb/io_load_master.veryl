@@ -1,0 +1,407 @@
+// io_load_master: random AXI4 traffic on the SoC's I/O slave port with its
+// own data check, the background load of the litmus and boot tests.
+//
+// After reset it fills the write region (2^WR_LW lines at CFG.wr_base) with
+// full-line writes, then until i_stop keeps both channels busy: on each
+// cycle a channel with fewer than CFG.maxout bursts outstanding issues one
+// with probability CFG.rate / 8. A read goes to the write region (checked),
+// the hot window or the wide window (unchecked: the software owns that
+// data); a write goes to the write region only, with random data and
+// strobes. Bursts are io_tb_pkg::rnd_burst with a random ID. After i_stop
+// it waits for every response, reads the write region back and is done.
+//
+// Checks: OKAY responses, the RID and BID of the burst, RLAST in place, and
+// the data of every read of the write region against a shadow copy. The
+// shadow takes each W beat as it is sent; the slave applies the writes of a
+// line in AW order, so the shadow is the region's value once the writes
+// have completed. A read of the region waits while a write on its lines is
+// outstanding, and a write while such a read is, so a checked read must
+// return the shadow.
+//
+// o_done: read back with no mismatch. o_fail: sticky, any mismatch.
+module io_load_master #(
+    param CFG  : io_tb_pkg::LoadCfg     = io_tb_pkg::LOAD_NONE   ,
+    param WR_LW: u32                    = 10                     ,
+    param SEED : bit               <64> = 64'h9e37_79b9_7f4a_7c15,
+    param ID_W : u32                    = 4                      ,
+    param UW   : u32                    = 17                     ,
+) (
+    clk      : input  clock      ,
+    rst      : input  reset      ,
+    i_stop   : input  logic      ,
+    o_awvalid: output logic      ,
+    i_awready: input  logic      ,
+    o_awid   : output logic<ID_W>,
+    o_awaddr : output logic<40>  ,
+    o_awlen  : output logic<8>   ,
+    o_awsize : output logic<3>   ,
+    o_awburst: output logic<2>   ,
+    o_awuser : output logic<UW>  ,
+    o_wvalid : output logic      ,
+    i_wready : input  logic      ,
+    o_wdata  : output logic<64>  ,
+    o_wstrb  : output logic<8>   ,
+    o_wlast  : output logic      ,
+    i_bvalid : input  logic      ,
+    o_bready : output logic      ,
+    i_bid    : input  logic<ID_W>,
+    i_bresp  : input  logic<2>   ,
+    o_arvalid: output logic      ,
+    i_arready: input  logic      ,
+    o_arid   : output logic<ID_W>,
+    o_araddr : output logic<40>  ,
+    o_arlen  : output logic<8>   ,
+    o_arsize : output logic<3>   ,
+    o_arburst: output logic<2>   ,
+    o_aruser : output logic<UW>  ,
+    i_rvalid : input  logic      ,
+    o_rready : output logic      ,
+    i_rid    : input  logic<ID_W>,
+    i_rdata  : input  logic<64>  ,
+    i_rresp  : input  logic<2>   ,
+    i_rlast  : input  logic      ,
+    o_done   : output logic      ,
+    o_fail   : output logic      ,
+) {
+    import io_tb_pkg::*;
+
+    const QN   : u32 = 8;
+    const LINES: u32 = 1 << WR_LW;
+    const WR_DW: u32 = LINES * 8;
+
+    enum Ph: logic<3> {
+        INIT,
+        RUN,
+        DRAIN,
+        CHECK,
+        DONE,
+    }
+
+    function xs (
+        x: input logic<64>,
+    ) -> logic<64> {
+        var y: logic<64>;
+        y = x ^ (x << 13);
+        y = y ^ (y >> 7);
+        y = y ^ (y << 17);
+        return y;
+    }
+
+    var ph  : Ph              ;
+    var stop: logic           ;
+    var ln  : logic<WR_LW + 1>; // the next line of the fill or the read back
+    var ra  : logic<64>       ; // read bursts
+    var rb  : logic<64>       ; // write bursts
+    var rc  : logic<64>       ; // rates, targets, IDs, W data, jitter
+    var fail: logic           ;
+    var n_rd: logic<64>       ;
+    var n_wr: logic<64>       ;
+    var n_ck: logic<64>       ;
+
+    var shadow: logic<64> [WR_DW];
+
+    // Reads: generated at r_tl, presented at r_ar, answered at r_hd.
+    var rq_a  : logic<40>   [QN];
+    var rq_len: logic<8>    [QN];
+    var rq_bst: logic<2>    [QN];
+    var rq_id : logic<ID_W> [QN];
+    var rq_chk: logic       [QN];
+    var rq_lo : logic<34>   [QN];
+    var rq_hi : logic<34>   [QN];
+    var r_tl  : logic<4>        ;
+    var r_ar  : logic<4>        ;
+    var r_hd  : logic<4>        ;
+    var r_a   : logic<40>       ;
+    var r_rem : logic<9>        ;
+    var r_ld  : logic           ;
+
+    // Writes: generated at w_tl, AW at w_aw, W beats of w_w, B of w_hd.
+    var wq_a   : logic<40>   [QN];
+    var wq_len : logic<8>    [QN];
+    var wq_bst : logic<2>    [QN];
+    var wq_id  : logic<ID_W> [QN];
+    var wq_full: logic       [QN];
+    var wq_lo  : logic<34>   [QN];
+    var wq_hi  : logic<34>   [QN];
+    var w_tl   : logic<4>        ;
+    var w_aw   : logic<4>        ;
+    var w_w    : logic<4>        ;
+    var w_hd   : logic<4>        ;
+    var w_a    : logic<40>       ;
+    var w_rem  : logic<9>        ;
+    var w_ld   : logic           ;
+    var w_d    : logic<64>       ;
+    var w_s    : logic<8>        ;
+
+    let r_out: logic<4> = r_tl - r_hd;
+    let w_out: logic<4> = w_tl - w_hd;
+
+    // AR and AW.
+    let ri: logic<3> = r_ar[2:0];
+    assign o_arvalid = r_ar != r_tl;
+    assign o_arid    = rq_id[ri];
+    assign o_araddr  = rq_a[ri];
+    assign o_arlen   = rq_len[ri];
+    assign o_arsize  = 3'd3;
+    assign o_arburst = rq_bst[ri];
+    assign o_aruser  = '0;
+    let wi: logic<3> = w_aw[2:0];
+    assign o_awvalid = w_aw != w_tl;
+    assign o_awid    = wq_id[wi];
+    assign o_awaddr  = wq_a[wi];
+    assign o_awlen   = wq_len[wi];
+    assign o_awsize  = 3'd3;
+    assign o_awburst = wq_bst[wi];
+    assign o_awuser  = '0;
+
+    // W: the beats of entry w_w once its AW is out.
+    let wj   : logic<3>  = w_w[2:0];
+    let w_cur: logic<40> = if w_ld ? w_a : wq_a[wj];
+    let w_rm : logic<9>  = if w_ld ? w_rem : {1'b0, wq_len[wj]} + 9'd1;
+    assign o_wvalid = w_w != w_aw;
+    assign o_wdata  = w_d;
+    assign o_wstrb  = if wq_full[wj] ? 8'hff : w_s;
+    assign o_wlast  = w_rm == 9'd1;
+
+    assign o_rready = rc[8:6] != 3'd0;
+    assign o_bready = rc[11:9] != 3'd0;
+
+    let ar_hs: logic = o_arvalid && i_arready;
+    let aw_hs: logic = o_awvalid && i_awready;
+    let w_hs : logic = o_wvalid && i_wready;
+    let r_hs : logic = i_rvalid && o_rready;
+    let b_hs : logic = i_bvalid && o_bready;
+
+    // R: the beats of entry r_hd.
+    let rh   : logic<3>  = r_hd[2:0];
+    let r_cur: logic<40> = if r_ld ? r_a : rq_a[rh];
+    let r_rm : logic<9>  = if r_ld ? r_rem : {1'b0, rq_len[rh]} + 9'd1;
+    let r_exp: logic<64> = shadow[r_cur[WR_LW + 5:3]];
+    let r_bad: logic     = r_hs
+        && (r_hd == r_ar || i_rid != rq_id[rh] || i_rresp != 2'b00 || i_rlast != (r_rm == 9'd1)
+            || (rq_chk[rh] && i_rdata != r_exp));
+    let r_pop: logic     = r_hs && r_rm == 9'd1;
+    let b_bad: logic     = b_hs && (w_hd == w_w || i_bid != wq_id[w_hd[2:0]] || i_bresp != 2'b00);
+    let w_end: logic     = w_hs && w_rm == 9'd1;
+
+    // Candidates of this cycle.
+    let rd_go : logic = ph == Ph::RUN && r_ar == r_tl && r_out <: CFG.maxout && {1'b0, rc[2:0]} <: CFG.rate;
+    let wr_go : logic = ph == Ph::RUN && w_aw == w_tl && w_out <: CFG.maxout && {1'b0, rc[5:3]} <: CFG.rate;
+    let rd_wr : logic = rc[13:12] == 2'd0;
+    let rd_b  : Burst = rnd_burst(
+        ra,
+        if rd_wr ? CFG.wr_base : if rc[13] ? CFG.wide_base : CFG.hot_base,
+        if rd_wr ? WR_LW as 8 : if rc[13] ? CFG.wide_lw : CFG.hot_lw,
+    );
+    let wr_b  : Burst = rnd_burst(rb, CFG.wr_base, WR_LW as 8);
+    var rd_hit: logic;
+    var wr_hit: logic;
+    always_comb {
+        rd_hit = 1'b0;
+        wr_hit = 1'b0;
+        for i in 0..QN {
+            if (((i as 4) + 4'd8 - {1'b0, w_hd[2:0]}) & 4'd7) <: w_out {
+                if !(rd_b.hi <: wq_lo[i] || rd_b.lo >: wq_hi[i]) {
+                    rd_hit = 1'b1;
+                }
+            }
+            if (((i as 4) + 4'd8 - {1'b0, r_hd[2:0]}) & 4'd7) <: r_out && rq_chk[i] {
+                if !(wr_b.hi <: rq_lo[i] || wr_b.lo >: rq_hi[i]) {
+                    wr_hit = 1'b1;
+                }
+            }
+        }
+    }
+    let rd_push: logic = (rd_go && !(rd_wr && rd_hit))
+        || (ph == Ph::CHECK && r_ar == r_tl && r_out <: CFG.maxout && ln <: LINES);
+    // A checked read generated this cycle also holds off a write on its lines.
+    let rw_hit : logic     = rd_push && rd_wr && !(wr_b.hi <: rd_b.lo || wr_b.lo >: rd_b.hi);
+    let wr_push: logic     = (wr_go && !wr_hit && !rw_hit) || (ph == Ph::INIT && w_aw == w_tl && w_out <: CFG.maxout);
+    let ln_a   : logic<40> = CFG.wr_base + ((ln as 40) << 6);
+    let ln_hi  : logic<34> = ln_a[39:6];
+
+    always_ff {
+        if_reset {} else {
+            if w_hs {
+                shadow[w_cur[WR_LW + 5:3]] = (shadow[w_cur[WR_LW + 5:3]] & ~msk(o_wstrb)) | (w_d & msk(o_wstrb));
+            }
+        }
+    }
+
+    function msk (
+        s: input logic<8>,
+    ) -> logic<64> {
+        var m: logic<64>;
+        for b in 0..8 {
+            m[b * 8+:8] = if s[b] ? 8'hff : 8'h00;
+        }
+        return m;
+    }
+
+    always_ff {
+        if_reset {
+            ph    = Ph::INIT;
+            stop  = 1'b0;
+            ln    = '0;
+            ra    = SEED;
+            rb    = xs(SEED ^ 64'h5555_5555_5555_5555);
+            rc    = xs(SEED ^ 64'h3333_3333_3333_3333);
+            fail  = 1'b0;
+            n_rd  = 64'd0;
+            n_wr  = 64'd0;
+            n_ck  = 64'd0;
+            r_tl  = 4'd0;
+            r_ar  = 4'd0;
+            r_hd  = 4'd0;
+            r_a   = 40'd0;
+            r_rem = 9'd0;
+            r_ld  = 1'b0;
+            w_tl  = 4'd0;
+            w_aw  = 4'd0;
+            w_w   = 4'd0;
+            w_hd  = 4'd0;
+            w_a   = 40'd0;
+            w_rem = 9'd0;
+            w_ld  = 1'b0;
+            w_d   = 64'd0;
+            w_s   = 8'hff;
+            for q in 0..QN {
+                rq_a[q]    = 40'd0;
+                rq_len[q]  = 8'd0;
+                rq_bst[q]  = 2'd0;
+                rq_id[q]   = '0;
+                rq_chk[q]  = 1'b0;
+                rq_lo[q]   = 34'd0;
+                rq_hi[q]   = 34'd0;
+                wq_a[q]    = 40'd0;
+                wq_len[q]  = 8'd0;
+                wq_bst[q]  = 2'd0;
+                wq_id[q]   = '0;
+                wq_full[q] = 1'b0;
+                wq_lo[q]   = 34'd0;
+                wq_hi[q]   = 34'd0;
+            }
+        } else {
+            ra = xs(ra);
+            rb = xs(rb);
+            rc = xs(rc);
+            if i_stop {
+                stop = 1'b1;
+            }
+            if r_bad || b_bad {
+                if !fail {
+                    $display(
+                        "io_load_master: mismatch r=%b b=%b addr=%h rid=%h rresp=%h rdata=%h exp=%h bid=%h bresp=%h",
+                        r_bad,
+                        b_bad,
+                        r_cur,
+                        i_rid,
+                        i_rresp,
+                        i_rdata,
+                        r_exp,
+                        i_bid,
+                        i_bresp,
+                    );
+                }
+                fail = 1'b1;
+            }
+
+            if rd_push {
+                rq_a[r_tl[2:0]]   = if ph == Ph::CHECK ? ln_a : rd_b.addr;
+                rq_len[r_tl[2:0]] = if ph == Ph::CHECK ? 8'd7 : rd_b.len;
+                rq_bst[r_tl[2:0]] = if ph == Ph::CHECK ? 2'b01 : rd_b.bst;
+                rq_id[r_tl[2:0]]  = rc[17:14] as ID_W;
+                rq_chk[r_tl[2:0]] = ph == Ph::CHECK || rd_wr;
+                rq_lo[r_tl[2:0]]  = if ph == Ph::CHECK ? ln_hi : rd_b.lo;
+                rq_hi[r_tl[2:0]]  = if ph == Ph::CHECK ? ln_hi : rd_b.hi;
+                r_tl              = r_tl + 4'd1;
+            }
+            if wr_push {
+                wq_a[w_tl[2:0]]    = if ph == Ph::INIT ? ln_a : wr_b.addr;
+                wq_len[w_tl[2:0]]  = if ph == Ph::INIT ? 8'd7 : wr_b.len;
+                wq_bst[w_tl[2:0]]  = if ph == Ph::INIT ? 2'b01 : wr_b.bst;
+                wq_id[w_tl[2:0]]   = rc[21:18] as ID_W;
+                wq_full[w_tl[2:0]] = ph == Ph::INIT || rc[22];
+                wq_lo[w_tl[2:0]]   = if ph == Ph::INIT ? ln_hi : wr_b.lo;
+                wq_hi[w_tl[2:0]]   = if ph == Ph::INIT ? ln_hi : wr_b.hi;
+                w_tl               = w_tl + 4'd1;
+            }
+            if ar_hs {
+                r_ar = r_ar + 4'd1;
+                n_rd = n_rd + 64'd1;
+            }
+            if aw_hs {
+                w_aw = w_aw + 4'd1;
+                n_wr = n_wr + 64'd1;
+            }
+            if r_hs {
+                if rq_chk[rh] {
+                    n_ck = n_ck + 64'd1;
+                }
+                if r_pop {
+                    r_ld = 1'b0;
+                    r_hd = r_hd + 4'd1;
+                } else {
+                    r_ld  = 1'b1;
+                    r_a   = nxt(r_cur, rq_len[rh], 3'd3, rq_bst[rh]);
+                    r_rem = r_rm - 9'd1;
+                }
+            }
+            if w_hs {
+                w_d = rc ^ {rb[31:0], ra[63:32]};
+                w_s = rc[30:23];
+                if w_end {
+                    w_ld = 1'b0;
+                    w_w  = w_w + 4'd1;
+                } else {
+                    w_ld  = 1'b1;
+                    w_a   = nxt(w_cur, wq_len[wj], 3'd3, wq_bst[wj]);
+                    w_rem = w_rm - 9'd1;
+                }
+            }
+            if b_hs {
+                w_hd = w_hd + 4'd1;
+            }
+
+            case ph {
+                Ph::INIT: {
+                    if wr_push {
+                        ln = ln + 1;
+                        if ln == (LINES - 1) as (WR_LW + 1) {
+                            ph = Ph::RUN;
+                        }
+                    }
+                }
+                Ph::RUN: {
+                    if stop {
+                        ph = Ph::DRAIN;
+                    }
+                }
+                Ph::DRAIN: {
+                    if r_hd == r_tl && w_hd == w_tl {
+                        ln = '0;
+                        ph = Ph::CHECK;
+                    }
+                }
+                Ph::CHECK: {
+                    if rd_push {
+                        ln = ln + 1;
+                    }
+                    if ln == LINES as (WR_LW + 1) && r_hd == r_tl {
+                        ph = Ph::DONE;
+                        $display(
+                            "io_load_master: done reads=%d writes=%d checked beats=%d fail=%b",
+                            n_rd,
+                            n_wr,
+                            n_ck,
+                            fail,
+                        );
+                    }
+                }
+                default: {}
+            }
+        }
+    }
+    assign o_done = ph == Ph::DONE && !fail;
+    assign o_fail = fail;
+}

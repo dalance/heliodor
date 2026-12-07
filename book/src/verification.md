@@ -44,6 +44,9 @@ and memory effects, and trap information. The reference models consume that stre
 - the cache-block tests, which check the DRAM contents behind the AXI port after
   `cbo.clean`, `cbo.flush` and `cbo.inval`;
 - the multi-hart coherence tests and a short two-hart litmus run;
+- the I/O path: the I/O slave port against harts that write the same lines,
+  every DMA engine operation, the coherence of DMA with two and four harts, and
+  the IOMMU's translation modes, caches, queues, faults and performance counters;
 - the riscv-tests suites, on both configurations (`test_w2_*` and `test_w4_*`).
 
 Most 2-wide arch tests also run in lockstep against golden traces: retire
@@ -71,15 +74,35 @@ them to run for which change.
 | `test_soc_hvlinux` | pass, 14,186,311 cycles | about 10 min | Errors in the two-stage (hypervisor) MMU under load |
 | `test_soc_71a_smp_linux_boot_2hart` | pass, 26,537,727 cycles | about 1 h | Errors in the AIA interrupt path (the APLIC, the IMSIC files and their CSRs, inter-processor MSIs) under Linux 7.1 on two harts |
 | `test_soc_hvlinux_aia` | pass, 14,821,653 cycles | about 10 min | Errors in a guest interrupt file, with the guest Linux taking its interrupts from it |
+| `test_soc_71io_linux_boot` | pass, 22,068,705 cycles | about 10 min | Errors in the IOMMU and the DMA engine under Linux 7.1: the `riscv-iommu` driver translates the DMA of `dmatest` |
+| `test_soc_71io_smp_linux_boot_2hart` | pass, TBD cycles | about 1 h | The same on two harts |
+| `test_litmus_4hart_ioload` | pass, 4,419,879 cycles | about 30 min | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
+| `test_soc_smp_linux_boot_4hart_ioload` | pass, TBD cycles | about 3 h | The four-hart boot with the same DMA load |
 
-The boots above other than the AIA ones build the SoC with the PLIC, because their
-images describe a PLIC and the golden trace comes from a core without AIA.
+The boots above other than the AIA and `71io` ones build the SoC with the PLIC,
+because their images describe a PLIC and the golden trace comes from a core
+without AIA. All of them build the SoC's default I/O path; only the `71io` boots
+and the `ioload` tests put traffic on it.
 `test_soc_hvlinux` needs `test/hv/hv_dram.hex`, and `test_soc_hvlinux_aia`
 needs `test/hv/hv_dram_aia.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
 The 4-wide counterparts are `test_w4_litmus_4hart`, `test_w4_linux_boot`,
 `test_w4_smp_linux_boot_2hart`, `test_w4_smp_linux_boot_4hart`,
-`test_w4_hvlinux`, `test_w4_71a_smp_linux_boot_2hart` and
-`test_w4_hvlinux_aia`.
+`test_w4_hvlinux`, `test_w4_71a_smp_linux_boot_2hart`,
+`test_w4_hvlinux_aia`, `test_w4_71io_linux_boot` and
+`test_w4_71io_smp_linux_boot_2hart`.
+
+The `ioload` tests drive the I/O slave port with `tb/io_load_master.veryl`.
+After filling a 64 KiB write region that the software never touches (above the
+litmus program in its 4 MiB of DRAM; in the upper half of a 64 MiB DRAM, above
+the memory node of the device tree, for the boot), it keeps up to four reads and
+four writes in flight, each channel issuing on half of the cycles: random INCR
+and WRAP bursts of 1 to 16 beats with random IDs. A read goes to the write
+region, to a small window of the data the harts share (the litmus variables, or
+the kernel's data), or anywhere in their memory; a write goes to the write region
+only, with random data and strobes. The master checks every response and every
+read of the write region against a shadow copy, and reads the whole region back
+once hart 0 is done. The test passes only if the hart side passes and the master
+sees no mismatch.
 
 Boot and litmus cycle counts drift with every performance change. A result is
 equal to a previous one only to within the 10,000-cycle step of the test's counter;
@@ -181,7 +204,8 @@ python3 test/glt/run_glt.py run --core w2 --harts 2             # the default se
 
 The boots are the largest tests: unmodified Linux 5.15, 6.6 and 7.1 on one, two and
 four harts, a 7.1 kernel built with vector support whose `/init` runs a vector
-self-test, a 7.1 kernel on the AIA interrupt controllers, and a guest Linux under
+self-test, a 7.1 kernel on the AIA interrupt controllers, a 7.1 kernel that runs
+`dmatest` on the DMA engine through the IOMMU, and a guest Linux under
 the bundled hypervisor, with and without a guest interrupt file. They are described in
 [Running Linux](running-linux.md). A boot runs thousands of instructions through
 every part of the system, so it finds the bugs that the directed tests do not.

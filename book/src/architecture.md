@@ -14,7 +14,8 @@ order, and retire in order from the reorder buffer.
 ![Block diagram of the core](img/core.svg)
 
 Everything outside the core proper (L2, `mem_ctrl`, the memory bus, CLINT, the
-APLIC or PLIC, UART, the external MMIO port and the Debug Module) lives in the SoC, `heliodor_soc_smp`. See
+APLIC or PLIC, UART, the external MMIO port, the I/O path with the DMA engine and
+the IOMMU, and the Debug Module) lives in the SoC, `heliodor_soc_smp`. See
 [SoC integration](soc-integration.md).
 
 ## Front end
@@ -84,7 +85,11 @@ units follow one contract, so adding a unit does not change the scheduler.
 | `pmp_check` | Physical memory protection. |
 | `pma_pkg` | Physical memory attribute table (`PMA_REGIONS`); every physical address decode in the core and the SoC goes through it. |
 | `l2cache` | Shared 512 KiB (by default), 4-way L2 with a coherence directory (sharer mask and owner per line). Its tag and directory words go through one pipelined tag port, and its data arrays are banks that read all four ways in parallel. |
-| `mem_ctrl` | The coherent home node. It serves each hart's data and instruction read slots, recalls lines owned by other harts, performs the home side of cache-block operations, buffers writes, and drives the AXI4 master port. |
+| `mem_ctrl` | The coherent home node. It serves each hart's data and instruction read slots and the I/O slots, recalls lines owned by other harts, performs the home side of cache-block operations, buffers writes, and drives the AXI4 master port. |
+| `io_axi_slv` | The I/O path's AXI4 slave: it splits DMA bursts into line operations on the I/O slots of `mem_ctrl`, and turns writes to an IMSIC window into MSIs. |
+| `io_axi_mux` | Merges two AXI4 masters of the I/O path (the I/O slave port and the DMA engine, and inside the IOMMU the translated bursts and the IOMMU's own accesses). |
+| `iommu` | RISC-V IOMMU in front of `io_axi_slv`. |
+| `dma_engine` | Descriptor-driven DMA engine, a master of the I/O path. |
 | `memory_bus` | Arbitrates the memory-mapped device accesses (CLINT, APLIC or PLIC, IMSIC, UART, debug memory, and the writes to the external MMIO port) of all harts. |
 
 A cache-block operation writes a dirty line back through the write buffer to DRAM,
@@ -160,7 +165,7 @@ synthesis build defines neither. In a Verilator build, pass them with
 | `src/core/` | `heliodor_core`, the per-configuration wrappers `heliodor_core_w2` and `heliodor_core_w4`, `heliodor_soc_smp`, `soc_pkg`, `csr`, `imsic_file`, `decoder`, the FP leaf units, `vector_unit`, `vrf` |
 | `src/cache/` | Array-level instruction cache, D-cache tag bank, `l2cache` with its tag and data banks, `mem_ctrl`, `memory_bus` |
 | `src/mmu/` | `pmp_check` (with `pmp_decode`), and the instruction and data MMU wrappers |
-| `src/peripheral/` | `clint`, `aplic`, `plic`, `uart`, `mmio_axi` (the external MMIO port), `axi4_sram`; `dm/` holds the Debug Module |
+| `src/peripheral/` | `clint`, `aplic`, `plic`, `uart`, `mmio_axi` (the external MMIO port), `io_axi_slv`, `io_axi_mux`, `iommu`, `dma_engine`, `axi4_sram`; `dm/` holds the Debug Module |
 | `src/pkg/` | Shared packages and type definitions |
 | `tb/` | Veryl testbenches and harnesses |
 | `sim/verilator/` | SystemVerilog wrappers for running the harnesses on Verilator |

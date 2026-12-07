@@ -37,6 +37,7 @@ boots without a Linux toolchain. They are:
 | 7.1 | 2, 4 | `linux_boot_fw_71.hex` | `linux_dram_71_2hart.hex`, `linux_dram_71_4hart.hex` |
 | 7.1 with vector | 1 | `linux_boot_fw_71v.hex` | `linux_dram_71v.hex` |
 | 7.1 on AIA | 1, 2 | `linux_boot_fw_71a.hex` | `linux_dram_71a.hex`, `linux_dram_71a_2hart.hex` |
+| 7.1 with the IOMMU and the DMA engine | 1, 2 | `linux_boot_fw_71io.hex` | `linux_dram_71io.hex`, `linux_dram_71io_2hart.hex` |
 
 The 4-hart 5.15 firmware waits for `mtime` instead of counting loop iterations
 when it starts the secondary harts, so that the start-up does not depend on the
@@ -49,8 +50,19 @@ only if the result is correct.
 
 The `71a` image runs on the default interrupt architecture of the SoC, the APLIC
 and the IMSICs (see [Time and interrupts](soc-integration.md#time-and-interrupts));
-its firmware is built with `-DAIA`. Every other image describes a PLIC, so its
-tests build the SoC with `IRQ_ARCH` set to `PLIC`.
+its firmware is built with `-DAIA`. Every other image except `71io` describes a
+PLIC, so its tests build the SoC with `IRQ_ARCH` set to `PLIC`.
+
+The `71io` image adds the [IOMMU](soc-integration.md#iommu) and the
+[DMA engine](soc-integration.md#dma-engine) to the AIA platform. The kernel has
+the `riscv-iommu` driver, the engine's dmaengine driver
+(`test/linux/drivers/heliodor-dma.c`, compatible `heliodor,dma`) and `dmatest`,
+with DMA through an IOMMU domain and strict invalidation. During the boot
+`dmatest` runs 16 copies on each of the two channels, and `/init` powers off only
+if the IOMMU probed, the engine is in an IOMMU DMA domain and both channels
+report no failure. Its firmware hides the engine's machine page from supervisor
+mode with PMP. The test uses `MAP_BOOT_AIA_IOMMU`, the PMA table with both
+devices.
 
 ## Build an image
 
@@ -63,10 +75,13 @@ toolchain/fetch.sh linux
 source toolchain/env.sh
 git clone --depth 1 --branch v5.15 \
     https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git test/linux/src/v5.15
-test/linux/build.sh 515        # variants: 515 | 66 | 71 | 71v | 71a
+test/linux/build.sh 515        # variants: 515 | 66 | 71 | 71v | 71a | 71io
 ```
 
-The variants use kernel tags `v5.15`, `v6.6`, `v7.1` (for `71`, `71v` and `71a`). To use
+The variants use kernel tags `v5.15`, `v6.6`, `v7.1` (for `71`, `71v`, `71a` and
+`71io`). The `71io` build applies `test/linux/patches/71io-dma.patch` to the
+kernel source: it adds the engine's driver to the tree, enables `IOMMU_DMA` for
+RISC-V, and runs `dmatest` late enough to find the channels. To use
 a checkout elsewhere, set `KERNEL_SRC=/path/to/linux`. The script builds the
 initramfs, the kernel `Image`, the device tree, the firmware and the combined
 DRAM image, and writes `test/hex/linux_boot_fw_<variant>.hex` and
@@ -107,6 +122,8 @@ veryl test --ignored --test test_w2_smp_linux_boot_71_2hart   # 7.1, 2 harts
 veryl test --ignored --test test_w2_linux_boot_71v            # 7.1 with vector
 veryl test --ignored --test test_soc_71a_linux_boot           # 7.1 on AIA, 1 hart
 veryl test --ignored --test test_soc_71a_smp_linux_boot_2hart # 7.1 on AIA, 2 harts
+veryl test --ignored --test test_soc_71io_linux_boot          # 7.1 with the IOMMU, 1 hart
+veryl test --ignored --test test_soc_71io_smp_linux_boot_2hart # 7.1 with the IOMMU, 2 harts
 ```
 
 Replace `w2` by `w4` for the 4-wide core, for example
@@ -114,7 +131,8 @@ Replace `w2` by `w4` for the 4-wide core, for example
 `test_soc_66_smp_linux_boot_4hart` and `test_soc_71_smp_linux_boot_4hart` (the
 `test_soc_*` tests run the default core, which is the 2-wide one). Cycle counts
 of all of these are in [Performance](performance.md). The 4-wide AIA boots are
-`test_w4_71a_linux_boot` and `test_w4_71a_smp_linux_boot_2hart`.
+`test_w4_71a_linux_boot` and `test_w4_71a_smp_linux_boot_2hart`, and the 4-wide
+IOMMU boots `test_w4_71io_linux_boot` and `test_w4_71io_smp_linux_boot_2hart`.
 
 A boot takes from several minutes (one hart) to over an hour (four harts), and
 the cycle counts are in the tens of millions. Progress lines show the cycle

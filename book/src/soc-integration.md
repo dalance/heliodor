@@ -3,8 +3,9 @@
 `heliodor_soc_smp` (in `src/core/heliodor_soc_smp.veryl`) is the system you
 integrate: 1, 2, 4 or 8 cores, the L2 cache and coherence directory, the memory
 controller, the CLINT, the external interrupt controller (an APLIC and an IMSIC
-per hart, or a PLIC), a UART, and a Debug Module. Its outside interface is one
-AXI4 master port for memory, a second AXI4 master port for external devices,
+per hart, or a PLIC), a UART, a Debug Module, and an I/O path with a DMA engine
+and an IOMMU. Its outside interface is one AXI4 master port for memory, a second
+AXI4 master port for external devices, an AXI4 slave port for DMA from outside,
 interrupt inputs, an APB slave port for the debugger, and observation outputs.
 
 ![Block diagram of heliodor_soc_smp](img/soc.svg)
@@ -24,13 +25,19 @@ interrupt inputs, an APB slave port for the debugger, and observation outputs.
 | `IRQ_ARCH` | `soc_pkg::IrqArch::AIA` | External interrupt architecture: `AIA` (an APLIC and an IMSIC per hart) or `PLIC` (see [Time and interrupts](#time-and-interrupts)) |
 | `IMSIC_IDS` | 255 | Interrupt identities of each IMSIC interrupt file: 63, 127, 191 and so on up to 2047 (a multiple of 64, minus 1). Used with `AIA` only. |
 | `GEILEN` | 1 | Guest interrupt files per hart, 0 to 63. Used with `AIA` only; with `PLIC` the core has none. |
+| `IO_SLOTS` | `soc_pkg::IO_SLOTS` (4) | I/O operations in flight on the memory side, 0 to 8: line operations of the [I/O path](#io-path). 0 removes the I/O path, and `IO_SLV`, `DMA_EN` and `IOMMU_EN` then have to be 0. |
+| `IO_SLV` | 1 | The [I/O slave port](#io-slave-port) |
+| `IO_ID_W`, `DID_W` | 4, 8 | ID width of the I/O slave port; width of the device ID in its `AxUSER` |
+| `DMA_EN` | 1 | The [DMA engine](#dma-engine) |
+| `IOMMU_EN` | 1 | The [IOMMU](#iommu) in front of the I/O path |
+| `IOTLB_N` | 16 | Entries of the IOMMU's IOTLB |
 | `UART_WRCNT` | 0 | Test aid: a read of `UART + 0x100` returns the number of UART writes |
 | `BP_ORACLE`, `BP_ORACLE_FILE` | 0, `""` | Measurement aid: a branch-prediction oracle in every core, for measuring the prediction ceiling of a single hart. Needs `HELIODOR_OBS`. Leave it at 0. |
 
 `AXI_ID_W`, the width of the AXI ID, is a constant of the module:
-`$clog2(N_HARTS * (D_SPH + 1) + 1)`, where `D_SPH` is the number of D-cache miss
-entries of a core (`MSHR_N` of the core configuration: 6 for `W2`, 4 for `W4`).
-It cannot be overridden.
+`$clog2(N_HARTS * (D_SPH + 1) + 1 + IO_SLOTS)`, where `D_SPH` is the number of
+D-cache miss entries of a core (`MSHR_N` of the core configuration: 6 for `W2`, 4
+for `W4`). It cannot be overridden.
 
 The power-on default of `PMA_REGIONS` is a single all-zero region. You must pass a
 real table.
@@ -75,9 +82,10 @@ The SoC only ever issues these transactions:
 - `ARID` is the number of the `mem_ctrl` slot that issued the read. Each hart
   has `D_SPH` data slots, one per D-cache miss entry, and one instruction slot.
   Data slot `k` of hart `h` is `k * N_HARTS + h`, the instruction slot of hart
-  `h` is `N_HARTS * D_SPH + h`, and the debug System Bus Access slot is
-  `N_HARTS * (D_SPH + 1)`. Uncached reads use data slot 0; the other data slots
-  issue line reads only. A slot has at most one read outstanding. Reads with
+  `h` is `N_HARTS * D_SPH + h`, the debug System Bus Access slot is
+  `N_HARTS * (D_SPH + 1)`, and I/O slot `k` is `N_HARTS * (D_SPH + 1) + 1 + k`.
+  Uncached reads use data slot 0; the other data slots and the I/O slots issue
+  line reads only. A slot has at most one read outstanding. Reads with
   different IDs may complete in any order; reads with the same ID must return in
   order.
 - `AWID` is always 0, so writes must complete and be observed in order.
@@ -146,11 +154,38 @@ If the PMA table has no `EXT` region, leave the port unconnected: its inputs
 default to 0. `tb/mmio_slave_model.veryl` is a simple slave used by the tests of
 the port.
 
+### I/O slave port {#io-slave-port}
+
+With `IO_SLV` (the default), an AXI4 slave port takes DMA from devices outside
+the SoC into the [I/O path](#io-path). Its signals are `i_io_aw*`/`o_io_awready`,
+`i_io_w*`/`o_io_wready`, `o_io_b*`/`i_io_bready`, `i_io_ar*`/`o_io_arready` and
+`o_io_r*`/`i_io_rready`: valid and ready, ID, address, `AxLEN`, `AxSIZE`,
+`AxBURST`, `AxUSER`, the data, the strobes, `WLAST`, the response and `RLAST`.
+
+| Item | Value |
+|---|---|
+| Data width | 64 bits |
+| Address width | `pma_pkg::PALEN` bits |
+| ID width | `IO_ID_W` |
+| `AxBURST`, `AxSIZE` | INCR, or WRAP of 2, 4, 8 or 16 beats from an address aligned to `AxSIZE`; `AxSIZE` 0 to 3. FIXED, a larger `AxSIZE` or another WRAP answers SLVERR on every beat. |
+| `AxUSER` | `{pv, pid[7:0], did[DID_W-1:0]}`: the PASID and the device ID that the IOMMU uses |
+| Exclusive access | Not supported: an exclusive access gets OKAY, which is the failure answer |
+| Ordering | `R` returns the bursts in `AR` order, `B` the bursts in `AW` order |
+
+A burst addresses `DRAM` (by the PMA table), or, as a write of four bytes at
+offset 0 of a page, an IMSIC window: that write is an MSI with the identity in
+the data. Any other address answers DECERR. A read of a line observes every
+earlier write to it by the harts and by the port, and a write completes (`B`)
+once the memory side has taken it, after which no read observes the old data.
+An MSI is sent only after every earlier write of the port has completed.
+
+If nothing drives the port, leave it unconnected: its inputs default to 0.
+
 ### Interrupts and time
 
 | Port | Direction | Meaning |
 |---|---|---|
-| `i_ext_irq_src` | in, 32 bits | External interrupt sources: bit `i` is source `i` of the APLIC (or the PLIC). Bit 10 is ORed with the UART's interrupt, so use the other bits (1 to 31 are valid sources; bit 0 is not a source). |
+| `i_ext_irq_src` | in, 32 bits | External interrupt sources: bit `i` is source `i` of the APLIC (or the PLIC). Bit 10 is ORed with the UART's interrupt, bits 12 and 13 with the DMA engine's (`DMA_EN`) and bits 14 to 16 with the IOMMU's (`IOMMU_EN`), so use the other bits (1 to 31 are valid sources; bit 0 is not a source). |
 | `i_mtime_tick` | in | One `mtime` tick per cycle it is high, when `MTIME_SRC` is `MTIME_EXTERNAL` |
 
 ### UART
@@ -246,9 +281,11 @@ so an `EXT` region never reaches an internal device. Give an `EXT` region
 | Debug code | `DM_BASE` (`0x4000`) | 4 KiB | `DEBUG`, executable |
 | Debug data | `DM_BASE + 0x1000` | 4 KiB | `DEBUG`, io-ordered |
 | CLINT | `0x0200_0000` | 64 KiB | `IO` |
+| IOMMU (`IOMMU_EN`) | `0x0301_0000` | 4 KiB | `IO` |
 | APLIC machine domain (`AIA`) or PLIC (`PLIC`) | `0x0C00_0000` | 4 MiB | `IO` |
 | APLIC supervisor domain (`AIA`) | `0x0D00_0000` | 16 KiB | `IO` |
 | UART | `0x1000_0000` | 4 KiB | `IO` |
+| DMA engine (`DMA_EN`): supervisor and machine page | `0x1001_0000` | 8 KiB | `IO` |
 | IMSIC machine window (`AIA`) | `0x2400_0000` | 1 MiB | `IO` |
 | IMSIC supervisor and guest window (`AIA`) | `0x2800_0000` | 1 MiB | `IO` |
 | External MMIO | `0x4000_0000` in `MAP_EXT` | 1 GiB | `EXT`, uncached, io-ordered |
@@ -263,12 +300,19 @@ The reference tables are in `tb/tb_platform_pkg.veryl`:
 | `MAP_AIA` | No ROM, 4 MiB of DRAM and the AIA devices: for the bare-metal tests |
 | `MAP_ARCH` | The same with the PLIC devices only |
 | `MAP_EXT` | `MAP_ARCH` with a 1 GiB `EXT` region at `0x4000_0000` |
+| `MAP_AIA_DMA`, `MAP_AIA_IOMMU` | `MAP_AIA` with the DMA engine's pages, and also the IOMMU's page |
+| `MAP_BOOT_AIA_IOMMU` | `MAP_BOOT_AIA` with the DMA engine's and the IOMMU's pages: for the Linux image that uses them |
+| `MAP_BOOT_64M` | `MAP_BOOT` with 64 MiB of DRAM |
 
 Copy one and change the sizes to match your memory, and add `EXT` regions for
 the devices behind the external MMIO port. The device windows (CLINT at
-`0x0200_0000`, APLIC or PLIC at `0x0C00_0000`, APLIC supervisor domain at
-`0x0D00_0000`, UART at `0x1000_0000`, IMSIC at `0x2400_0000` and `0x2800_0000`)
-are fixed in the SoC; only their PMA attributes come from the table. With `AIA`,
+`0x0200_0000`, IOMMU at `0x0301_0000`, APLIC or PLIC at `0x0C00_0000`, APLIC
+supervisor domain at `0x0D00_0000`, UART at `0x1000_0000`, DMA engine at
+`0x1001_0000`, IMSIC at `0x2400_0000` and `0x2800_0000`) are fixed in the SoC;
+only their PMA attributes come from the table. A device window that the table
+leaves out is a hole to the harts. The IOMMU resets in Bare mode, passing the
+I/O path's traffic through untranslated, so software that uses neither the DMA
+engine nor the IOMMU needs no entry for them. With `AIA`,
 the table must map the APLIC supervisor domain and both IMSIC windows as `IO`,
 each window large enough for its harts and files. A debug region must exist at
 `DM_BASE` (code) and `DM_BASE + 0x1000` (data) with target `DEBUG`, or the Debug
@@ -283,6 +327,8 @@ Module cannot run.
 | IMSIC (`AIA`) | One 4 KiB page per interrupt file, with `seteipnum_le` at offset 0; the rest of the page reads zero and ignores writes. In the machine window, page `h` is the machine file of hart `h`. In the supervisor window, page `(h << GW) + g` is the supervisor file (`g` = 0) or guest file `g` of hart `h`, where `GW = $clog2(GEILEN + 1)`. |
 | PLIC (`PLIC`) | priority of source `s` at `0x000000 + 4*s`; pending at `0x001000`; enable of context `c` at `0x002000 + 0x80*c`; threshold of context `c` at `0x200000 + 0x1000*c`; claim/complete at `0x200004 + 0x1000*c`. Context `2*h` is hart `h` machine mode, `2*h+1` supervisor mode. 31 sources, 3-bit priorities. |
 | UART (16550 subset) | THR/RBR at offset 0, IER at 1, IIR at 2, LSR at 5. Transmit only. |
+| DMA engine (`DMA_EN`) | See [DMA engine](#dma-engine) |
+| IOMMU (`IOMMU_EN`) | RISC-V IOMMU 1.0 register layout; see [IOMMU](#iommu) |
 
 ## Time and interrupts {#time-and-interrupts}
 
@@ -328,6 +374,114 @@ describe.
 | `MTIME_EXTERNAL` | One tick per cycle in which `i_mtime_tick` is high |
 | `MTIME_OFF` | `mtime` stays 0 |
 
+## I/O path {#io-path}
+
+The I/O path carries DMA into DRAM: the bursts of the [I/O slave
+port](#io-slave-port) and of the [DMA engine](#dma-engine), and the
+[IOMMU](#iommu)'s own reads and writes of its tables and queues. The IOMMU
+translates the bursts of the two masters. Then `io_axi_slv` splits each burst
+into line operations and runs them on the `IO_SLOTS` I/O slots of the memory
+controller, coherent with the caches of the harts:
+
+- A read of a line that a hart holds modified recalls the line first; otherwise
+  the data comes from the L2 or from DRAM. The I/O side has no cache, so a read
+  installs nothing and adds no sharer to the directory.
+- A write, with byte strobes, waits until no hart owns the line, invalidates
+  every cached copy, merges into the L2 on a hit, and reaches DRAM through the
+  write buffer. It completes when the write buffer takes it.
+- I/O writes take the memory write channel as one seat in the rotation with the
+  harts, so neither side can starve the other.
+
+Reads and writes of the I/O path to one line keep their order: writes to a line
+reach memory in `AW` order, and reads of a line take their data in `AR` order.
+
+### DMA engine {#dma-engine}
+
+`dma_engine` has two channels that run linked lists of descriptors. It is built
+to load the I/O path and measure it: copies, fills, strided and random line
+traffic, with byte, cycle and latency counters. Its registers are a supervisor
+page at `0x1001_0000` and a machine page at `0x1001_1000`, which firmware hides
+from supervisor mode with PMP. Channel `c`'s registers are at `0x100 * c` in
+each page. Every register is 64 bits wide with byte strobes; reserved offsets
+read zero.
+
+| Page, offset | Name | Access | Meaning |
+|---|---|---|---|
+| S `0x00` | `CTRL` | RW | [0] START (write 1 while idle: clears `STATUS` and the counters and runs the list at `DESC`; reads 0), [1] IE (wire interrupt), [2] MSIE (MSI when the channel stops) |
+| S `0x08` | `STATUS` | R/W1C | [0] BUSY, [1] DONE, [2] ERR, [5:4] the AXI response of the error, [10:8] where it occurred: 0 descriptor fetch, 1 read, 2 write, 3 MSI, 4 malformed descriptor |
+| S `0x10` | `DESC` | RW | The first descriptor (64-byte aligned); while busy, the current one |
+| S `0x18` | `MAXOUT` | RW | Requests in flight, 1 to `IO_SLOTS` (0 counts as 1); resets to `IO_SLOTS` |
+| S `0x20`, `0x28` | `MSIADDR`, `MSIDATA` | RW | Address and data (bits 31:0) of the MSI |
+| S `0x30` | `ERRADDR` | R | The address of the access that failed |
+| S `0x40` | `BYTES` | R | Bytes moved |
+| S `0x48` | `CYCLES` | R | Cycles busy |
+| S `0x50` | `REQS` | R | Requests completed |
+| S `0x58`, `0x60` | `LATSUM`, `LATMAX` | R | Sum and maximum of the request latencies, from the first address handshake to the last response |
+| S `0x68` | `XWAIT` | R | Cycles the channel's bursts waited for the IOMMU to walk |
+| M `0x00` | `DEVID` | RW | Device ID (`DID_W` bits; resets to the channel number) |
+| M `0x08` | `PASID` | RW | [7:0] PASID, [8] PV |
+
+`DEVID` and `PASID` travel in `AxUSER`, so one channel can stand for several
+devices when the IOMMU is tested.
+
+A descriptor is one 64-byte line of eight dwords: `NEXT` (0 ends the list),
+`CTRL`, `SRC`, `DST`, `LEN`, `STRIDE`, `PATTERN` and `SEED`. `CTRL` holds the
+operation in bits 1:0, `DIR` in bit 4, log2 of `ELEM / 8` in bits 9:8 (`ELEM` is
+8 to 64 bytes), `WIN` in bits 21:16 and `COUNT` in bits 63:32.
+
+| Operation | Effect |
+|---|---|
+| 0, copy | `LEN` bytes from `SRC` to `DST` (all three multiples of 8) |
+| 1, fill | `LEN` bytes of `PATTERN` at `DST` |
+| 2, stride | `COUNT` elements of `ELEM` bytes; `DIR` 0 reads at a stride of `STRIDE` and writes contiguously, `DIR` 1 the other way round |
+| 3, random | `COUNT` line accesses at lines that a 32-bit LFSR (seeded by `SEED`) picks in a window of 2^`WIN` lines: reads from `SRC` with the data dropped (`DIR` 0), or writes of `PATTERN` to `DST` (`DIR` 1) |
+
+A request is one burst inside a line (a copy's read and write are cut at the line
+boundaries of both sides). A channel issues and completes its requests in order,
+with up to `MAXOUT` in flight. It stops at the end of the list or at the first
+error response; then, with MSIE, it writes `MSIDATA` to `MSIADDR` after every
+earlier write has completed, and sets DONE or ERR. The wire interrupt, level
+`IE && (DONE || ERR)`, is source 12 for channel 0 and 13 for channel 1.
+
+### IOMMU {#iommu}
+
+`iommu` implements the RISC-V IOMMU specification 1.0 with its registers at
+`0x0301_0000`, the address QEMU's `virt` machine uses. `capabilities` reads
+`0x0000_0068_5042_0210`: Sv39 and Sv39x4, MSI page tables in flat mode,
+8-bit PASIDs (PD8), the hardware performance monitor, wire-signaled interrupts
+and a 40-bit physical address. It does not implement Sv48 or larger, MRIF-mode
+MSI page tables, ATS and page requests, hardware A/D updates (a leaf PTE needs A,
+and D for a write, or the walk faults), or big-endian structures. Svnapot 64 KiB
+pages work in both stages.
+
+`ddtp` resets to Bare, so the IOMMU passes every burst through untranslated
+until software sets it up: software that knows nothing about it can use DMA. The
+three interrupt wires (`icvec` vectors 0 to 2) are sources 14 to 16; `icvec`
+resets to 0, 1 and 2 for the command queue, the fault queue and the performance
+monitor.
+
+The IOMMU translates one burst at a time, round robin between reads and writes;
+a burst does not cross 4 KiB, so a burst needs one translation. It caches device
+contexts (4 entries) and process contexts (4 entries), translations in the IOTLB
+(`IOTLB_N` entries, each of the smaller page size of the two stages), non-leaf
+PTEs of both stages in a page walk cache (8 entries), and G-stage translations in
+a G-stage TLB (8 entries). When every lookup hits, a burst passes in one cycle. A
+miss walks the tables with one walker while later bursts wait; a first-stage miss
+on the first line of a page also prefetches the next page's translation. A burst
+that faults gets SLVERR on every beat, after the fault record is written.
+
+Commands: `IOTINVAL.VMA`, `IOTINVAL.GVMA` (the address is ignored: the whole
+GSCID is invalidated), `IODIR.INVAL_DDT`, `IODIR.INVAL_PDT` and `IOFENCE.C` with
+AV, WSI, PR and PW; any other command is illegal. Every request is treated as an
+untranslated, unprivileged (user) request. The performance monitor counts events
+1, 4, 5, 6, 7 and 8 of the specification with its ID filters, and three custom
+cycle events without filters: 16384 (the walker reads a page table), 16385 (it
+reads the DDT or a PDT) and 16386 (a burst waits while another is translated).
+
+Linux 7.1 drives the IOMMU with its `riscv-iommu` driver, and the DMA engine
+with the driver in `test/linux/drivers/heliodor-dma.c`; see
+[Running Linux](running-linux.md).
+
 ## Firmware requirements {#firmware-requirements}
 
 Every hart comes out of reset in machine mode at `RESET_PC` with the machine
@@ -353,7 +507,8 @@ the APLIC supervisor domain (`riscv,aplic`).
 ## Instantiating the SoC
 
 A minimal instance, with a 4-hart W2 SoC, the default `AIA` interrupt
-architecture, no external MMIO devices, and the observation outputs left open:
+architecture and I/O path, no external MMIO devices, nothing on the I/O slave
+port, and the observation outputs left open:
 
 ```veryl
 inst u_soc: heliodor_soc_smp #(
@@ -368,7 +523,7 @@ inst u_soc: heliodor_soc_smp #(
     i_axi_arready  : axi_arready      ,
     // ... the other AXI4 signals ...
     o_axi_err      : axi_err          ,
-    // the external MMIO port: unconnected
+    // the external MMIO port and the I/O slave port: unconnected
     o_uart_tx_valid: uart_tx_valid    ,
     o_uart_tx_data : uart_tx_data     ,
     i_ext_irq_src  : ext_irq          ,
@@ -390,7 +545,10 @@ inst u_soc: heliodor_soc_smp #(
 `tb/boot_soc_harness.veryl` is a complete, working integration: the SoC with an
 AXI4 slave model holding DRAM and ROM and a slave model on the external MMIO
 port, used by the Linux boot tests. It takes `IRQ_ARCH` with `PLIC` as its
-default, because most of the prebuilt Linux images describe a PLIC.
+default, because most of the prebuilt Linux images describe a PLIC. It builds
+the SoC's default I/O path and can drive the I/O slave port with a scripted
+master (`IO_SCRIPT`) or with random background traffic (`IO_LOAD`, see
+[Verification](verification.md#long-tests)).
 `tb/gdb_soc_harness.veryl` is the same with the debug port brought out. The
 generated SystemVerilog uses the project prefix: the module is
 `heliodor_soc_smp`, and its package of constants is `heliodor_soc_pkg`.

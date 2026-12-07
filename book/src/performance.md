@@ -131,9 +131,13 @@ at the default time base).
 | Linux 7.1 with vector | 1 | 15,904,089 | 13,530,206 |
 | Linux 7.1 on AIA | 1 | 15,007,052 | 12,938,067 |
 | Linux 7.1 on AIA | 2 | 26,537,727 | 32,605,075 |
+| Linux 7.1 with the IOMMU and `dmatest` | 1 | 22,068,705 | TBD |
+| Linux 7.1 with the IOMMU and `dmatest` | 2 | TBD | TBD |
 | Guest Linux under the hypervisor | 1 | 14,186,311 | 12,167,835 |
 | Guest Linux under the hypervisor, on AIA | 1 | 14,821,653 | 12,656,678 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
+| RVWMO litmus battery under DMA load | 4 | 4,419,879 | |
+| Linux 5.15 under DMA load | 4 | TBD | |
 
 The 4-wide core is faster on the single-hart boots. On the 6.6 and 7.1 two-hart
 boots it takes more cycles than the 2-wide core. A boot is a poor measure of
