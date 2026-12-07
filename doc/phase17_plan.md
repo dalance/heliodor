@@ -631,6 +631,55 @@ Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,32
 - 誤りの注入: 実際の配列のビットを反転させる仕組みが要る。M-mode の custom CSR (0x7C0 台) で「次に書く語の指定したビットを反転する」を配列ごとに指定し、C のテスト (test/ras) が各配列の訂正、再読み込み、毒、RNMI を確かめる。RERI の `eid` は記録の経路の試験に使う。
 - 長いゲート: 手順 3〜5 はメモリ系を変えるので、手順ごとに N=4 boot を回す。`ECC_EN` を on にした構成でも全ゲートを回し、サイクル数が変わらないことを確かめる。
 
+#### 手順 1 の設計と結果 (2026-12-08)
+
+構成と端子:
+
+- `soc_pkg::RNMI_EN` (0) を `heliodor_soc_smp` の `RNMI_EN` の既定にし、コアの `RNMI_EN` へ渡す。RNMI の vector は SoC の引数 `RNMI_IRQ_VEC`、`RNMI_EXC_VEC` で、既定はリセット PC に `soc_pkg::RNMI_IRQ_OFF` (0x3f00)、`RNMI_EXC_OFF` (0x3f80) を足した番地 (ブートの ROM の終わり、ベアメタルでは DRAM の先頭のページ)。コアには `i_rnmi_irq_pc`、`i_rnmi_exc_pc` (静的) として入る。
+- SoC の入力 `i_rnmi` (hart ごと、level) をそのまま各コアの `i_rnmi` に入れる (手順 2 の RERI はここに OR する)。SoC の出力 `o_crit_err` (hart ごと) は Smdbltrp の critical-error の状態。
+
+コア (`RNMI_EN` が 0 なら定数で畳まれ、回路は変わらない):
+
+- CSR (`csr.veryl`): `mnscratch`、`mnepc` (bit 0 は 0)、`mncause`、`mnstatus` (NMIE、MNPV、MNPP。Zicfilp が無いので MNPELP は無い)。NMIE はリセットで 0、書き込みで立てられるが落とせない。MNPP の予約値 2 は U になる。`mncause` は RNMI に入るときだけ書かれ、ソフトウェアの書き込みは無視する (spike は定数の CSR で、書き込みは無視される)。存在の判定は `csr_pkg::csr_rnmi` と `DecCsr.rnmi`。
+- mstatus.MDT (bit 42): リセットで 1。MDT を 1 にする書き込みは MIE を 0 にする (結果の MDT が 1 なら MIE を落とす。sstatus の書き込みも同じ `legal_mstatus` を通る。spike と同じ)。RNMI 以外の M への trap で 1、MRET と M での SRET で 0、MNRET は M 以外へ戻るときに 0 (MPRV も 0、U か V = 1 へ戻るなら SDT も、VU へなら vsstatus.SDT も 0)。
+- NMIE が 0 の間は割込みを一切受けず (`o_irq_pending`)、MPRV も効かない (`o_data_priv`)。RNMI は NMIE が 1 で `i_rnmi` が立っているときの最優先の割込みとして既存の割込みの経路 (`IrqReq.nmi`、commit の受け付け) を通る。cause は割込みで番号 0 (`mncause` = 1 << 63)。
+- `trap_unit`: RNMI、または MDT が 1 で NMIE が 1 のときの M への trap (unexpected trap) は RNMI の handler (`RNMI_IRQ_VEC`) へ入る (`CsrTrap.nmi`)。csr は `mnepc`、`mncause` (unexpected trap なら mcause に書くはずの値)、`mnstatus` (MNPP、MNPV、NMIE = 0) だけを書き、M、V = 0 にする。mstatus、mepc、mcause、mtval は変えない。NMIE が 0 で MDT が 0 の M への trap は普段の M の trap と同じ CSR の更新で `RNMI_EXC_VEC` へ入る (MDT は 1 になる)。
+- critical error: NMIE が 0 で MDT が 1 の M への例外は、commit が trap にせず head に留める (`trap_unit.o_crit`、`commit.o_crit`)。何も retire せず、割込みも受けない (NMIE が 0)。Debug Mode の停止要求だけは受ける。記録 (retire record) も出ない。この条件は head の例外だけから計算し、`i_trap_fire` を経由する組合せのループを作らない。icount の breakpoint が critical error になる場合は扱わない (MDT が 1 の M で icount を使う場合だけ)。
+- MNRET (0x70200073) は decoder で xRET として decode し (`XretKind::MNRET`、空いていた 4 つめ)、M 以外と `RNMI_EN` が 0 のときは illegal instruction (cause 2、tval は命令。従来の未定義の SYSTEM の扱いと同じ)。commit の xRET の飛び先は `mnepc`。
+- 観測: `IrqEvent` に `nmi` を足した (valid の次、幅 136)。`rvfi_tracer` の hash は {nmi, cause} を吸うので、nmi が 0 なら従来と同じ値。
+
+spike の cosim:
+
+- `spike_cosim` と `spike_cosim_smp` の引数 `RNMI` が 0 でなければ、ISA 文字列に `_smrnmi_smdbltrp` を足し、vector をリセット PC と `platform::RNMI_IRQ_OFF`、`RNMI_EXC_OFF` から作る。
+- spike (`b86c9bba`) は RNMI の発生源を持たず、`mncause` は定数、`mnstatus` は NMIE を落とせない。shim は hart ごとにこの 2 つを自前の CSR (`hc_mncause_t`、`hc_mnstatus_t`、ソフトウェアから見た動作は spike と同じで、shim だけが値を入れられる) に差し替える。
+- DUT が RNMI を受けたとき (`IrqEvent.nmi`): `hc_rnmi` が spike の pc を `mnepc` に、1 << 63 を `mncause` に、今の特権と V を MNPP、MNPV に書き、NMIE を落として M、V = 0、`RNMI_IRQ_VEC` へ移す。spike の pc が DUT の epc と違えば不一致。
+- spike は NMIE が 0 の M への trap を RNMI の例外 vector 0 へ飛ばす (処理系定義で、spike は 0 を選んでいる)。shim はその step の後に pc を `RNMI_EXC_VEC` に直す。
+- spike は unexpected trap (MDT が 1、NMIE が 1) を RNMI に入れず、普段の M の trap として扱う (「RNMI is not modeled」)。shim は step の前に mstatus、mepc、mcause、mtval、mtval2、mtinst、tcontrol を保存し、step が M の trap だったら spike が書いた mepc と mcause を `mnepc`、`mncause` に移してから保存した値を戻し、RNMI に入れる。trap の記録の比較 (cause、tval、tval2、tinst) は spike の普段の値と行う。割込みが unexpected trap になる場合も同じ。
+- critical error では spike の `take_trap` は何も書かずに Debug Mode に入り、trap として記録されない。DUT も記録を出さないので、比較はそこで止まる (失敗にはならない)。
+
+ゲート:
+
+- 既存のソフトウェアは Smrnmi を知らない。`RNMI_EN` が 1 だとリセットで NMIE が 0、MDT が 1 なので、割込みは入らず、最初の M への trap が critical error になる (riscv-tests の env は M の ecall で終わる)。golden lockstep の旧コアも Smrnmi を持たない (MDT が mstatus の読みに出る)。そこで `arch_soc_harness` と `boot_soc_harness` に `RNMI_EN` を足し、既定を 0 に固定した (SoC の既定が手順 6 で 1 になっても、この 2 つは 0 のまま)。lockstep、5.15 の boot、riscv-tests、directed の probe、ACT はこの 2 つを通るので、どれも 0 で走る。`gdb_soc_harness` と `spec_soc_harness` は SoC の既定に従う (手順 6 で決める)。
+- `boot_soc_harness` に `RNMI_PA` (その番地への store の下位 N_HARTS ビットを RNMI の入力にする tb の doorbell) と `CRIT_EXP` (hart 0 が tohost = 1 の後に critical error に入ったら合格。それ以外で critical error に入った hart は失敗) を足した。
+
+ファームウェア: `linux_boot_fw.S` に `-DRNMI` を足した。全 hart が最初に MDT を落として NMIE を立て、ROM の 0x3f00 と 0x3f80 に RNMI の handler と例外の handler を置く (x9、x11、x12 に記録し、x3 に 0xEC と 0xED を書いて止まる)。`.org` で置くので、`-DRNMI` のときだけ linker relaxation を止める。`-DRNMI` 無しの出力は、変更前の .S と同じ flag (無し、RVA23、71io の組) で byte 単位で一致した。`-DRNMI` の版は vector が 0x3f00、0x3f80 に来ることを確かめたが、Linux の boot はまだ回していない (手順 6 で回す)。
+
+directed テスト (`test/ras/rnmi.S`、`tb/test_ras.veryl`、boot_soc_harness、`RNMI_EN` 1):
+リセット値と CSR の WARL、MDT と MIE、NMIE が 0 の間の割込みの保留と NMIE を立てた後の受け付け、MNRET (S へは MDT を落とし M へは保つ)、doorbell からの RNMI を M、S、U、VS で (mncause、mnepc の範囲、MNPP と MNPV、MDT を変えないこと、元のモードへの復帰)、RNMI の handler の中の例外が RNMI の例外 vector へ入り MDT を立てること、NMIE が 0 の間 MPRV が効かないこと (S と U から隠したページを MPP = U、MPRV で読めて、NMIE を立てると access fault)、MDT が 1 の M の illegal instruction が RNMI に入ること (mncause 2、mnepc、mcause と MDT は変わらない)、最後に tohost = 1 の後で RNMI の handler の中で MDT を立てて例外を起こし critical error で止まること。
+
+- `test_rnmi_w2`、`test_rnmi_w4` (既定の suite): 合格、6,559 / 6,265 サイクル。
+- `test_cosim_spike_rnmi_w2`、`_w4` (`#[ignore]`、spike と lockstep): 合格。1,406 記録、割込み 7 (うち RNMI 6)、critical error の前の tohost の store で比較を終える。
+
+仕様の解釈 (spike に合わせたもの):
+
+- Smdbltrp の本文は「NMIE が 0 の M で起きた trap も unexpected trap」とし、NMIE が 0 なので critical error になる。spike は MDT が 1 のときだけ unexpected とし、MDT が 0 なら RNMI の例外 vector へ入れる。cosim を合わせるため spike に従った (directed テストの RNMI の handler の中の例外はこの動作を確かめている)。本文どおりにするなら、M で NMIE が 0 の trap を常に critical error にすればよく、RNMI の例外 vector は U や S から NMIE が 0 のまま来た場合だけに使われる。
+- 本文は「MIE を 1 にできるのは MDT が既に 0 のときだけ」とする。spike (と DUT) は書き込みの結果の MDT が 1 なら MIE を 0 にするので、MDT を 0 にして MIE を 1 にする 1 回の書き込みでは MIE が 1 になる。
+- `mncause` は書き込みを無視する (spike の定数の CSR と同じ)。
+
+既存のゲートの値 (`RNMI_EN` 0): default の `veryl test` は 894 / 0 (新しい 2 本を除く 892 本は変更前の `bb7a11d3` と出力の全行が一致、`fell_back` 0)。`veryl check` は警告ゼロ。長いゲートも一致した: lockstep 10,244,837 (hash 60e504ab77211f61)、N=1 10,244,783、hvlinux_aia 14,821,653。
+
+残したこと: `-DRNMI` のファームウェアで Linux を boot すること、`gdb_soc_harness` と `spec_soc_harness` の `RNMI_EN` (手順 6)、仕様の本文どおりの unexpected trap (上) を構成で選べるようにするかどうか。
+
 ## 8. M4 軽い拡張 (概要)
 
 【決定】(2026-12-08、ユーザ) M3 の後に、実装の軽い拡張をまとめて入れ、既定で on にする。
