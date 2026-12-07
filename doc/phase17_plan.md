@@ -579,6 +579,48 @@ Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,32
 - Smrnmi (`mnscratch`、`mnepc`、`mncause`、`mnstatus`、`mnret`) と Smdbltrp/Ssdbltrp。
 - 面積の見積もり (未測定): コアの SRAM が 1 割弱増え、L2 のデータが 12.5 % 増える。SRAM の幅が変わるので、合成と配置の作業と時期を合わせる。
 
+上の概要は §7.1 の決定で改めた (保護は SRAM だけ、L2 のデータはパリティ、毒はコアの中だけ)。
+
+### 7.1 M3 の設計 (2026-12-08)
+
+#### 現状の調査
+
+- L2 は DRAM へ write-through で、L2 のデータは常に clean (`l2cache.veryl` の冒頭)。唯一の写しになりうるのは L1D のデータ、dcache の書き戻しバッファ、SB、mem_ctrl の write buffer、I/O スレーブの書きデータで、後の 4 つはフロップ。
+- SRAM (`sram_1r1w`、`sram_1r1w_wm`) は L1D のデータ (64 ビットの sub-bank、バイトの書き込み許可)、L1I のデータ (256 ビット、64 ビット単位の許可)、STLB (102 ビット)、L2 の tag と directory (`{own, shr, tag}`)、L2 のデータ (512 ビット、バイトの許可)、BTB と TAGE。L1D と L1I の tag、TLB、MSHR、SB、PRF、VRF はフロップ。
+- NMI の入力は無い。Ssdbltrp (menvcfg.DTE、mstatus.SDT、cause 16) は実装済み、Smdbltrp (MDT) と Smrnmi は無い。`XretKind` に空きが 1 つ、`RetryReason` に空きが 2 つある。
+- バスエラーの sticky ビット (`o_axi_err`、`o_mmio_err`) は SoC の端子に出ているだけで、割込みにつながっていない。
+- spike (`b86c9bba`) は Smrnmi (CSR と MNRET) と Smdbltrp を持つが、RNMI の発生源は持たない。RERI は無い。Linux 7.1 に RISC-V の RAS ドライバ (RERI、SSE、APEI) は無く、誤りの処理は M-mode のファームウェアに置く。
+
+#### 決定 (2026-12-08、ユーザ)
+
+- 保護するのは正しさに関わる SRAM だけ: L1D のデータ、L1I のデータ、STLB、L2 の tag と directory、L2 のデータ。BTB と TAGE (壊れても予測を外すだけ) とフロップの配列 (tag の複製、TLB、SB、PRF など) は保護しない。一般的なコアも保護は SRAM のマクロに置く。
+- 符号: L1D のデータと L2 の tag と directory は SECDED (64 ビットあたり 8 ビット)。L2 のデータ、L1I のデータ、STLB はパリティ (64 ビットあたり 1 ビット、STLB は行あたり 1 ビット) で、誤りなら無効にして読み直す。L2 のデータの増分は 12.5 % でなく約 1.6 %。
+- 毒はコアの中だけ: 訂正できない dirty な L1D のデータは line に毒の印を付け、それを読んだ load は precise な例外 (cause 19、hardware error) になる。毒の line が書き戻しや snoop でコアの外へ出るときは封じ込められないので、RERI に記録して RNMI を上げる。L2、mem_ctrl、DMA、AXI に毒のビットは足さない。
+
+#### 構成定数
+
+| 定数 | 既定 (開発中 → 完了時) | 意味 |
+|---|---|---|
+| `RNMI_EN` | 0 → 1 | Smrnmi と Smdbltrp、RNMI の入力 |
+| `RERI_EN` | 0 → 1 | SoC のエラー記録のバンク |
+| `ECC_EN` | 0 → 合成と合わせて決める | 上の SRAM の検査ビット |
+
+ゲートの扱い: golden lockstep の旧コアは Smrnmi を持たないので、lockstep と 5.15 のゲートは AIA と同じく `RNMI_EN` 0 に固定する見込み (手順 1 で確かめる)。`ECC_EN` は誤りが無ければ動きを変えない (検査は並行して行い、誤りのときだけ再実行する) ので、サイクル数は変わらないはず。SRAM の幅が変わるので、`ECC_EN` を既定にする時期は §1 の決定どおり合成と配置の作業と合わせる。
+
+#### 手順
+
+1. **Smrnmi と Smdbltrp。** CSR `mnscratch`、`mnepc`、`mncause`、`mnstatus` (0x740〜0x744)、MNRET (`XretKind` の空き)、mstatus.MDT。コアに RNMI の入力と、SoC の定数で RNMI の割込みと例外の vector を足す。Smdbltrp の二重 trap は RNMI へ入る。cosim は spike の ISA 文字列に `smrnmi_smdbltrp` を足し、RNMI への入りは shim が spike へ注入する。ファームウェアは起動時に NMIE を立て、RNMI の処理 (記録して止まる) を持つ。
+2. **RERI。** SoC に RERI 1.0 のエラー記録のバンクを MMIO で置く: hart ごとに 1 つ (コアの SRAM と毒)、メモリ系に 1 つ (L2、mem_ctrl のバスエラー、I/O)。訂正できた誤りは APLIC の新しいソース (17)、訂正できない誤りは RNMI で知らせる。誤りの注入は RERI の `control_i.eid`。既存の sticky のバスエラーもこのバンクへ記録する (端子はそのまま)。
+3. **パリティの SRAM (clean なもの)。** L1I のデータ: 誤りなら MISS を返し、line を無効にして取り直す (既存の MISS の経路)。STLB: 誤りなら miss として walk し直し、行を無効にする。L2 のデータ: 誤りなら mem_ctrl が DRAM から読み直す (line の directory は保つ)。いずれも RERI に訂正済み (CE) として記録する。
+4. **L2 の tag と directory の SECDED。** 検査は x 段で並行に行い、誤りなら mem_ctrl の「完了できない操作は何も変えずに出し直す」規則で再実行し、その間に訂正した語を書き戻す。訂正できなければ RNMI (directory を失うと一貫性を保証できない)。
+5. **L1D のデータの SECDED と毒。** 検査は V 段で並行に行う。訂正できる誤りは新しい `RetryReason` (ECC) で load を返し、訂正した語を書き戻してから再発行する。64 ビットに満たない store は SB のドレインで読み、合わせ、検査ビットを作って書く (read-modify-write)。訂正できない誤りは line に毒を付け、load は cause 19、書き戻しと snoop は RNMI。
+6. **既定と検証。** `RNMI_EN`、`RERI_EN` を on にし、基準とドキュメントを取り直す。`ECC_EN` は合成と配置の結果を見て決める。
+
+#### 検証
+
+- 誤りの注入: 実際の配列のビットを反転させる仕組みが要る。M-mode の custom CSR (0x7C0 台) で「次に書く語の指定したビットを反転する」を配列ごとに指定し、C のテスト (test/ras) が各配列の訂正、再読み込み、毒、RNMI を確かめる。RERI の `eid` は記録の経路の試験に使う。
+- 長いゲート: 手順 3〜5 はメモリ系を変えるので、手順ごとに N=4 boot を回す。`ECC_EN` を on にした構成でも全ゲートを回し、サイクル数が変わらないことを確かめる。
+
 ## 8. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
