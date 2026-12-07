@@ -28,15 +28,19 @@ MACROS = [
     ("btb", r"/u_bpu/u_btb/"),
     ("dir", r"/u_bpu/u_dir/"),
     ("dc", r"/u_dc/"),
+    ("itlb", r"/u_iptw/"),
+    ("dtlb", r"/u_dptw/"),
 ]
 L = {
     "en": dict(front="Front end", ren="Decode · rename · dispatch", exe="Schedule · execute",
                mem="Load / store · memory", cm="Commit", vu="Vector unit", sram="SRAM macro",
                ic="I-cache", btb="BTB", dir="Direction predictor", dc="D-cache data",
+               itlb="I-STLB", dtlb="D-STLB",
                mm="1 mm"),
     "ja": dict(front="フロントエンド", ren="デコード · リネーム · ディスパッチ", exe="スケジュール · 実行",
                mem="ロード / ストア · メモリ", cm="コミット", vu="ベクトルユニット", sram="SRAM マクロ",
                ic="I-cache", btb="BTB", dir="方向予測器", dc="D-cache データ",
+               itlb="I-STLB", dtlb="D-STLB",
                mm="1 mm"),
 }
 

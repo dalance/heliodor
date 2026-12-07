@@ -10,11 +10,11 @@ Two things matter for any synthesis build:
   the logic that only feeds the observation ports then do not exist, which removes
   a large part of the netlist; see [Observation ports](architecture.md#observation-ports).
   Leave the observation outputs unconnected.
-- **Memories.** The cache and L2 data arrays, the L2 tags and the branch
-  predictor tables are SRAMs, and each is an instance of `sram_1r1w` or
-  `sram_1r1w_wm`: one read port with a registered read, one write port (with a
-  write mask in `sram_1r1w_wm`), read-old when a row is read and written in the
-  same cycle, and no reset. On an FPGA they map to block RAM or URAM. For a
+- **Memories.** The cache and L2 data arrays, the L2 tags, the branch
+  predictor tables and the second-level TLBs are SRAMs, and each is an
+  instance of `sram_1r1w` or `sram_1r1w_wm`: one read port with a registered
+  read, one write port (with a write mask in `sram_1r1w_wm`), read-old when a
+  row is read and written in the same cycle, and no reset. On an FPGA they map to block RAM or URAM. For a
   technology with SRAM macros, replace these two modules with macro wrappers of
   the same names and ports, as the [ASIC flow](#asic) does.
 
@@ -80,11 +80,12 @@ modules in lockstep with the generated ones on random traffic.
 ![Floorplan of the 2-wide core](img/floorplan.svg)
 
 The macros are placed by hand along the core edges, each with its pin edge
-facing the logic: the I-cache arrays at the top, the BTB on the left,
-the direction predictor at the bottom and the D-cache data on the right. Each
-group takes as few rows or columns as fit its edge. The gaps
-between macros are wide enough for a power stripe, so the standard cell rows in
-them are powered. The figure colors each tile of the core by the unit with the
+facing the logic: the I-cache arrays at the top, the instruction-side
+second-level TLB (I-STLB) and the BTB on the left, the direction predictor at
+the bottom, and the data-side one (D-STLB) and the D-cache data on the
+right. Each group takes as few rows or columns as fit its edge. The gaps
+between macros are wide enough for a power stripe, so the standard cell rows
+in them are powered. The figure colors each tile of the core by the unit with the
 most cell area in it, with the colors of the [block diagram](architecture.md);
 the paler a tile, the fewer cells it holds.
 
@@ -103,33 +104,35 @@ For the 2-wide core:
 
 | | |
 |---|---|
-| Die | 9.8 mm × 9.8 mm |
-| Standard cell area | 29.9 mm² |
-| SRAM macro area | 11.3 mm² (91 macros) |
-| Utilization | 43% |
-| Minimum clock period | 36.2 ns (setup slack −6.2 ns at 30 ns) |
-| Power | 1.03 W (OpenROAD estimate) |
-| Worst IR drop | 16 mV (1.3%) |
+| Die | 11.0 mm × 11.0 mm |
+| Standard cell area | 34.7 mm² |
+| SRAM macro area | 15.9 mm² (139 macros) |
+| Utilization | 42% |
+| Minimum clock period | 33.1 ns (setup slack −3.1 ns at 30 ns) |
+| Power | 1.14 W (OpenROAD estimate) |
+| Worst IR drop | 16 mV (1.4%) |
 | Detailed routing violations | 0 |
 
-The run takes about 30 hours on four threads: about 10 hours in the timing
-repair after global routing and 7 in detailed routing.
+The run takes about 38 hours on four threads: about 15 hours in the timing
+repair after global routing and 8 in detailed routing.
 Timing does not close at 30 ns, and a few antenna, hold, slew and capacitance
 violations remain. These figures change as the design changes; use them as an order
 of magnitude.
 
-![Signal routing of the 2-wide core](img/layout.png)
+![Layout of the 2-wide core](img/layout.png)
 
-The die with its signal routing: Metal2 in blue, Metal3 in green, Metal4 in
-orange and Metal5 in red. The power grid above them is left out.
+The die with a few layers, each shaded by its density: the active area of the
+cells in green, Metal5 in red where the routing is dense, Via3 in blue, which
+shows the structure of the macros, and the upper vias of the power grid in
+yellow and white. The filler and decap cells are left out.
 
 <img src="img/layout_macro.png" alt="The corner of a D-cache macro" width="49%"> <img src="img/layout_cells.png" alt="The transistors of the logic cells" width="49%">
 
-Left, 120 µm around the lower left corner of a D-cache macro (top right) in the
-platform's layer colors up to Metal3: the cells on the left, and the wires from
-the pins along the bottom edge of the macro. Right, 30 µm of the densest logic
-with only the well, active area, gate and contact layers; the filler and decap
-cells are left out.
+Left, 120 µm around the lower left corner of a D-cache macro (top right): the
+cells on the left, and the Metal2 wires from the pins along the bottom edge of
+the macro. Right, 30 µm of the densest logic. Both show the active area in
+green, the gates in red, the contacts in white, Metal2 in blue and Via4 in
+yellow, without the filler and decap cells.
 
 The GDS is `work/results/ihp-sg13g2/heliodor_<target>/base/6_final.gds` in the
 staging directory. To view it, open it in [KLayout](https://www.klayout.de/) and

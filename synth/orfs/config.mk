@@ -7,6 +7,8 @@ export PLATFORM        = ihp-sg13g2
 export VERILOG_FILES      = $(shell cat $(HELIODOR_STAGE)/files.f)
 export VERILOG_TOP_PARAMS = W4 $(HELIODOR_W4) OBS 0
 export SYNTH_HDL_FRONTEND = slang
+# The D-cache tag flops are updated in a loop over every set and way.
+export SYNTH_SLANG_ARGS   = --unroll-limit=1000000
 export SYNTH_HIERARCHICAL = 1
 export SDC_FILE           = $(HELIODOR_STAGE)/constraint.sdc
 
@@ -20,8 +22,10 @@ export ADDITIONAL_FAST_LIBS += $(wildcard $(MACROS)/lib/*_fast_*.lib)
 export GLOBAL_CONNECT_TCL = $(HELIODOR_STAGE)/global_connect.tcl
 export PDN_TCL            = $(HELIODOR_STAGE)/pdn.tcl
 
-# Any array still inferred stays flops; a large one is a missed macro.
-export SYNTH_MEMORY_MAX_BITS = 8192
+# Any array still inferred stays flops; a large one is a missed macro. The
+# largest that belong in flops are the D-cache tag copies, read in the cycle
+# of their index.
+export SYNTH_MEMORY_MAX_BITS = 16384
 
 # TopMetal1 is the only vertical layer that crosses the macros freely.
 export MAX_ROUTING_LAYER = TopMetal1

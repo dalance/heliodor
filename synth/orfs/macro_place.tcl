@@ -2,13 +2,14 @@
 # bottom in R0) facing the core or a gap open to it:
 #
 #   top     the icache arrays in strips, pins down
-#   left    the BTB in columns, pins down into the gap below each macro
+#   left    the instruction-side second-level TLB and the BTB in columns, pins
+#           down into the gap below each macro
 #   bottom  the direction predictor in strips from the left corner, pins up
-#   right   the dcache in columns, like the BTB
+#   right   the data-side second-level TLB and the dcache in columns
 #
-# The front end's macros so line the top and the left, and the dcache keeps
-# the right side for the back end. Each group takes as few strips or columns
-# as fit its edge.
+# The front end's macros so line the top and the left, and the data side
+# keeps the right side for the back end. Each group takes as few strips or
+# columns as fit its edge.
 #
 # Macros in a strip abut. Strips, columns and the macros in a column keep
 # HELIODOR_SRAM_GAP (um) apart, wide enough for a TopMetal1 power stripe.
@@ -163,6 +164,8 @@ set ic  [srams *u_ic/u_array*]
 set dir [srams *u_bpu/u_dir*]
 set btb [srams *u_bpu/u_btb*]
 set dc  [srams *u_dc/u_data*]
+set itlb [srams *u_iptw/*]
+set dtlb [srams *u_dptw/*]
 
 set y $cy1
 foreach r [strips $ic] {
@@ -177,8 +180,8 @@ foreach r [strips $dir] {
 }
 set lo $y
 
-columns $btb $lo $hi left
-columns $dc  $lo $hi right
+columns [concat $itlb $btb] $lo $hi left
+columns [concat $dtlb $dc]  $lo $hi right
 
 set all [llength [srams *]]
 if {$placed != $all} {
