@@ -25,7 +25,12 @@
  *     takes the interrupt; an invalid MSI PTE (262)
  *  13 HPM: a counter overflow interrupt (source 16), inhibit, iohpmcycles
  *  14 a fault-queue interrupt (source 15)
- *  15 3LVL; an illegal command sets cmd_ill
+ *  15 the page walk cache: a cached first-stage level-1 PTE serves a
+ *     later miss until IOTINVAL.VMA (by PSCID, and by an address under
+ *     it); a G-stage level-1 PTE and the G-stage TLB until
+ *     IOTINVAL.GVMA; IOTINVAL.VMA of an address inside a 2 MiB page drops
+ *     the page's IOTLB entry; a prefetched translation until IOTINVAL.VMA
+ *  16 3LVL; an illegal command sets cmd_ill
  *
  * A failed check prints the line, the value and the expected value on the
  * UART and writes tohost = (step << 8) | 0xF0; a trap (mcause << 8) | 0xE0.
@@ -619,9 +624,10 @@ int main(void)
     CHECK(IR64(HPMCTR(2)) - c1[2], 3);
     CHECK(IR64(HPMCTR(3)) - c1[3], 1);
     CHECK(IR64(HPMCTR(4)) - c1[4], 3);
-    /* each first-stage walk translates its PTE addresses (one for the
-     * descriptor's gigabyte page, three for 4 KiB pages) and the result */
-    CHECK(IR64(HPMCTR(5)) - c1[5], 10);
+    /* G-stage walks: the descriptor's gigabyte page (it also translates
+     * the first-stage tables and the descriptor from the G-stage TLB) and
+     * the two 4 KiB pages */
+    CHECK(IR64(HPMCTR(5)) - c1[5], 3);
     CHECK(IR64(HPMCTR(7)) - c1[7], 0);
     no_fault();
 
@@ -782,8 +788,93 @@ int main(void)
     IW32(IPSR, 2);
     CHECK(IR32(IPSR), 0);
 
-    /* 15 */
+    /* 15: device 5, PSCID 7: IOVA 0x4060_0000 + n * 4K at pages 40 + n
+     * through level-0 table l0a, or at pages 44 + n through l0b */
     step = 15;
+    inval_all();
+    u64 l0a = alloc_pages(1, 0x1000), l0b = alloc_pages(1, 0x1000);
+    for (int n = 0; n < 4; n++) {
+        w64(l0a + 8 * n, pte_of(BUFP(40 + n), LEAF));
+        w64(l0b + 8 * n, pte_of(BUFP(44 + n), LEAF));
+        fill_pat(BUFP(40 + n), 64, 0x0100000000000000UL);
+        fill_pat(BUFP(44 + n), 64, 0x0200000000000000UL);
+    }
+    u64 l1e = slot(s1, 0x40600000UL, 1, 0, 0);
+    w64(l1e, pte_of(l0a, PTE_V));
+    fence();
+    CHECK(dma(D0, 0x40600000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0100000000000000UL, BUFP(40));
+    w64(l1e, pte_of(l0b, PTE_V));
+    fence();
+    CHECK(dma(D0, 0x40601000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0100000000000000UL, BUFP(41));
+    cmd(IOTINVAL_VMA(0, 1, 8, 0, 0), 0);
+    iofence();
+    CHECK(dma(D0, 0x40602000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0100000000000000UL, BUFP(42));
+    cmd(IOTINVAL_VMA(0, 1, 7, 0, 0), 0);
+    iofence();
+    CHECK(dma(D0, 0x40603000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0200000000000000UL, BUFP(47));
+    w64(l1e, pte_of(l0a, PTE_V));
+    fence();
+    cmd(IOTINVAL_VMA(1, 1, 7, 0, 0), (0x40603000UL >> 12) << 10);
+    iofence();
+    CHECK(dma(D0, 0x40602000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0100000000000000UL, BUFP(42));
+    /* a 2 MiB page moved: IOTINVAL.VMA of another 4 KiB page in it */
+    CHECK(dma(D0, 0x40205000UL, 0x40001000UL, 64, 0), ST_DONE);
+    for (u64 i = 0; i < 64; i += 8)
+        CHECK(r64(BUFP(3) + i), r64(BUF + 0x5000 + i));
+    w64(slot(s1, 0x40200000UL, 1, 0, 0), pte_of(0x80000000UL, LEAF));
+    fence();
+    cmd(IOTINVAL_VMA(1, 1, 7, 0, 0), (0x40207000UL >> 12) << 10);
+    iofence();
+    CHECK(dma(D0, 0x40205000UL, 0x40001000UL, 64, 0), ST_DONE);
+    for (u64 i = 0; i < 64; i += 8)
+        CHECK(r64(BUFP(3) + i), r64(0x80005000UL + i));
+    /* a miss prefetches the next page's translation, which IOTINVAL.VMA
+     * of that page drops */
+    inval_all();
+    CHECK(dma(D0, 0x40600000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0100000000000000UL, BUFP(40));
+    w64(l0a + 8, pte_of(BUFP(45), LEAF));
+    fence();
+    CHECK(dma(D0, 0x40601000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0100000000000000UL, BUFP(41));
+    cmd(IOTINVAL_VMA(1, 1, 7, 0, 0), (0x40601000UL >> 12) << 10);
+    iofence();
+    CHECK(dma(D0, 0x40601000UL, 0x40001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(3), 64, 0x0200000000000000UL, BUFP(45));
+    /* device 0x85 (GSCID 3): IOVA 0x5000_0000 at GPA 0x4000_3000, which
+     * the G stage maps through level-0 table g0b at page 23 instead */
+    set_mode(M_BARE);
+    set_mode(M_2LVL);
+    dma_dev(0x85, 0);
+    u64 g0b = alloc_pages(1, 0x1000);
+    for (int n = 0; n < 4; n++)
+        w64(g0b + 8 * n, pte_of(BUFP(20 + n), LEAF));
+    fill_pat(BUFP(23), 64, 0x0300000000000000UL);
+    u64 g1e = slot(g1, 0x40000000UL, 1, 1, 0);
+    u64 g1old = r64(g1e);
+    fence();
+    CHECK(dma(D0, 0x50000000UL, 0x50001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(9), 64, 0x5000000000000000UL, BUFP(16));
+    w64(g1e, pte_of(g0b, PTE_V));
+    fence();
+    cmd(IOTINVAL_GVMA(1, 3), 0);
+    iofence();
+    CHECK(dma(D0, 0x50000000UL, 0x50001000UL, 64, 0), ST_DONE);
+    check_pat(BUFP(21), 64, 0x0300000000000000UL, BUFP(23));
+    w64(g1e, g1old);
+    fence();
+    cmd(IOTINVAL_GVMA(1, 3), 0);
+    iofence();
+    dma_dev(5, 0);
+    no_fault();
+
+    /* 16 */
+    step = 16;
     set_mode(M_BARE);
     set_mode(M_3LVL);
     dc_set(M_3LVL, 0x99, TC_V, 0, 7, atp(s1, SV39), 0, 0, 0);

@@ -21,11 +21,23 @@
 /// DDT walk (1, 2 or 3 levels), the process context from the PDTC or a PDT
 /// walk, and the address from the IOTLB or a walk by the one walker
 /// (first stage, MSI page table, G stage; the G stage also translates
-/// first-stage PTE and PDT addresses). Later requests wait meanwhile.
-/// IOTLB entries are 4 KiB, tagged {first stage on, G stage on, GSCID,
-/// PSCID, IOVA page}, and hold the two-stage result with its combined
-/// read and write permission; a hit without the permission walks again.
-/// MSI translations are not cached. ddtp writes flush the DDTC and PDTC.
+/// first-stage PTE and PDT addresses). Later requests wait meanwhile. A
+/// request whose contexts and translation all hit takes one cycle, and
+/// the next request is taken as one leaves.
+///
+/// IOTLB entries are tagged {first stage on, G stage on, GSCID, PSCID,
+/// IOVA page, size}, the size being the smaller of the two stages' leaf
+/// pages (4 KiB under an MSI page table), and hold the two-stage result
+/// with its combined read and write permission; a hit without the
+/// permission walks again. MSI translations are not cached. The page walk
+/// cache holds non-leaf PTEs of either stage (a first-stage entry keeps
+/// the PTE's next-table address, a GPA under a G stage), so most walks
+/// read only the leaf; the G-stage TLB holds leaf G-stage translations of
+/// any size, for the PTE addresses and the final GPA. A first-stage-only
+/// miss on the first line of a page, or the first hit on a prefetched
+/// entry, prefetches the next page's leaf PTE from the same table into the
+/// IOTLB while the translator serves other requests. ddtp writes flush the
+/// DDTC and PDTC.
 ///
 /// A faulting burst goes on to io_axi_slv as a FIXED burst, which answers
 /// SLVERR on every beat (and takes the W beats of a write), so the error
@@ -36,24 +48,33 @@
 ///
 /// Commands IOTINVAL.VMA, IOTINVAL.GVMA, IODIR.INVAL_DDT, IODIR.INVAL_PDT
 /// and IOFENCE.C (AV, WSI, PR, PW); others, and set reserved bits, are
-/// illegal. A command takes effect while no request is being translated;
-/// IOTINVAL invalidates by GSCID and PSCID and, for IOTINVAL.VMA, by page;
-/// IOTINVAL.GVMA ignores the address. IOFENCE.C with PR or PW waits for
-/// the bursts already passed on to complete. cqcsr.busy and fqcsr.busy
-/// read 1 only while the queue turns on or off; ddtp.busy reads 0.
+/// illegal. A command takes effect while no request is being translated,
+/// and a prefetch in flight then fills nothing. IOTINVAL.VMA invalidates
+/// by GSCID, PSCID and page (an IOTLB entry whose page holds the address,
+/// and the first-stage walk cache entries above the address);
+/// IOTINVAL.GVMA ignores the address and drops the GSCID's G-stage TLB
+/// and walk cache entries, first-stage ones included. IOFENCE.C with PR
+/// or PW waits for the bursts already passed on to complete. cqcsr.busy
+/// and fqcsr.busy read 1 only while the queue turns on or off; ddtp.busy
+/// reads 0.
 ///
 /// # Interrupts and events
 ///
 /// Three wires (o_irq), vectors 0 to 2 of icvec (a larger vector is not
 /// written). HPM events 1 (each burst), 4 (IOTLB miss), 5 (DDT walk), 6
 /// (PDT walk), 7 (first-stage walk) and 8 (G-stage walk, also for each
-/// implicit translation) with the ID filters of the spec.
+/// implicit translation) with the ID filters of the spec, and three custom
+/// events that count cycles, without the filters: 16384 (the translator
+/// reads a page table), 16385 (it reads the DDT or a PDT) and 16386 (a
+/// request waits while the translator serves another).
 pub module iommu #(
     param ID_W   : u32 = 5            ,
     param DID_W  : u32 = 8            ,
     param IOTLB_N: u32 = 16           ,
     param DDTC_N : u32 = 4            ,
     param PDTC_N : u32 = 4            ,
+    param PWC_N  : u32 = 8            ,
+    param GTLB_N : u32 = 8            ,
     const USER_W : u32 = 1 + 8 + DID_W,
     const OW     : u32 = ID_W + 1     ,
 ) (
@@ -147,6 +168,8 @@ pub module iommu #(
     const TW  : u32 = if IOTLB_N >= 2 ? $clog2(IOTLB_N) : 1;
     const DW  : u32 = if DDTC_N >= 2 ? $clog2(DDTC_N) : 1;
     const PW  : u32 = if PDTC_N >= 2 ? $clog2(PDTC_N) : 1;
+    const WW  : u32 = if PWC_N >= 2 ? $clog2(PWC_N) : 1;
+    const GW  : u32 = if GTLB_N >= 2 ? $clog2(GTLB_N) : 1;
     const NHPM: u32 = 7;
 
     const CAPS: logic<64> = {25'd0, 1'b1, PAL as 6, 1'b0, 1'b1, 2'b01, 5'd0, 1'b1, 4'd0, 1'b1, 7'd0, 1'b1, 1'b0, 8'h10};
@@ -245,6 +268,25 @@ pub module iommu #(
         :
             pte[53:10]
         ;
+    }
+
+    // The page of vpn in a page of level lvl that starts at page ppn.
+    function sp_ppn (
+        ppn: input logic<PAL - 12>,
+        lvl: input logic<2>       ,
+        vpn: input logic<PAL - 12>,
+    ) -> logic<PAL - 12> {
+        return if lvl == 2'd2 ? {ppn[PAL - 13:18], vpn[17:0]} : if lvl == 2'd1 ? {ppn[PAL - 13:9], vpn[8:0]} : ppn;
+    }
+
+    // Page vpn lies in the page of level lvl at page tag.
+    function sp_hit (
+        tag: input logic<29>,
+        lvl: input logic<2> ,
+        vpn: input logic<29>,
+    ) -> logic {
+        return tag[28:18] == vpn[28:18] && (lvl == 2'd2 || tag[17:9] == vpn[17:9])
+            && (lvl != 2'd0 || tag[8:0] == vpn[8:0]);
     }
 
     // The table index of page vpn at level lvl (11 bits at the root of
@@ -442,6 +484,10 @@ pub module iommu #(
     var g_w    : logic    ;
     var tl_hv  : logic    ; // the IOTLB hit without permission at tl_hix
     var tl_hix : logic<TW>;
+    var gt_hv  : logic    ; // the same for the G-stage TLB
+    var gt_hix : logic<GW>;
+    var s_lv   : logic<2> ; // the levels of the first-stage leaf
+    var g_lv   : logic<2> ; // and of the G-stage leaf of the final GPA
     var f_cause: logic<12>;
     var f_iv2  : logic<64>;
     var t_mreq : logic    ;
@@ -449,8 +495,22 @@ pub module iommu #(
     var t_maddr: logic<64>;
     var t_mlen : logic<3> ;
 
-    // Events of this cycle (bit i is event ID i).
+    // Events of this cycle (bit i is event ID i), and the custom events
+    // (bit i is event ID 16384 + i).
     var ev: logic<9>;
+    var cv: logic<4>;
+
+    // The translation prefetch: the leaf PTE of the page after a
+    // first-stage-only page that missed, or whose prefetched entry was hit
+    // for the first time, when the same level-0 table maps it.
+    const P_IDLE  : logic<2>        = 2'd0;
+    const P_REQ   : logic<2>        = 2'd1;
+    const P_RD    : logic<2>        = 2'd2;
+    var   pf_st   : logic<2>       ;
+    var   pf_kill : logic          ; // a command applied meanwhile
+    var   pf_addr : logic<64>      ;
+    var   pf_vpn  : logic<PAL - 12>;
+    var   pf_pscid: logic<20>      ;
 
     // The command queue.
     var c_st   : logic<3> ;
@@ -467,6 +527,7 @@ pub module iommu #(
     // The memory engine.
     var m_st  : logic      <3>     ;
     var m_cl  : logic              ; // 1: the command queue
+    var m_pf  : logic              ; // 1: the prefetch
     var m_wr  : logic              ;
     var m_addr: pma_pkg::Pa        ;
     var m_len : logic      <3>     ;
@@ -484,6 +545,8 @@ pub module iommu #(
     var tl_pscid: logic<20>       [IOTLB_N];
     var tl_vpn  : logic<PAL - 12> [IOTLB_N];
     var tl_ppn  : logic<PAL - 12> [IOTLB_N];
+    var tl_lvl  : logic<2>        [IOTLB_N];
+    var tl_pf   : logic           [IOTLB_N]; // prefetched, not hit yet
     var tl_r    : logic           [IOTLB_N];
     var tl_w    : logic           [IOTLB_N];
     var tl_rr   : logic<TW>                ;
@@ -503,6 +566,30 @@ pub module iommu #(
     var pd_pscid: logic<20>       [PDTC_N] ;
     var pd_fsc  : logic<64>       [PDTC_N] ;
     var pd_rr   : logic<PW>                ;
+    // The page walk cache: non-leaf PTEs of either stage. wc_l1 marks a
+    // level-1 PTE (it points at a level-0 table and covers vpn[28:9]);
+    // otherwise a level-2 PTE covering vpn[28:18]. A first-stage entry
+    // keeps the next table's address as the PTE holds it (a GPA under a
+    // G stage, wc_sg).
+    var wc_v    : logic     [PWC_N];
+    var wc_g    : logic     [PWC_N];
+    var wc_sg   : logic     [PWC_N];
+    var wc_gscid: logic<16> [PWC_N];
+    var wc_pscid: logic<20> [PWC_N];
+    var wc_l1   : logic     [PWC_N];
+    var wc_vpn  : logic<20> [PWC_N];
+    var wc_ppn  : logic<44> [PWC_N];
+    var wc_rr   : logic<WW>        ;
+    // The G-stage TLB: leaf G-stage translations, for the PTE and PDT
+    // addresses of a two-stage walk and the final GPA.
+    var gt_v    : logic           [GTLB_N];
+    var gt_gscid: logic<16>       [GTLB_N];
+    var gt_vpn  : logic<29>       [GTLB_N];
+    var gt_lvl  : logic<2>        [GTLB_N];
+    var gt_ppn  : logic<PAL - 12> [GTLB_N];
+    var gt_r    : logic           [GTLB_N];
+    var gt_w    : logic           [GTLB_N];
+    var gt_rr   : logic<GW>               ;
 
     // ------------------------------------------------------------------
     // Derived values.
@@ -527,7 +614,7 @@ pub module iommu #(
     let fq_addr: logic<64> = ({20'd0, fqb_ppn} << 12) + ({32'd0, fqt & fq_mask} << 5);
     let fq_full: logic     = ((fqt + 32'd1) & fq_mask) == (fqh & fq_mask);
 
-    let t_mdone: logic = m_st == M_DONE && !m_cl;
+    let t_mdone: logic = m_st == M_DONE && !m_cl && !m_pf;
     let c_mdone: logic = m_st == M_DONE && m_cl;
 
     // DDTC and PDTC lookups.
@@ -568,19 +655,55 @@ pub module iommu #(
         }
     }
 
-    // IOTLB lookup.
+    // The contexts of the request from the DDTC and PDTC alone (f_ok), for
+    // the one-cycle hit path of T_START.
+    var f_ok   : logic    ;
+    var f_s    : logic    ;
+    var f_pscid: logic<20>;
+    var f_fsppn: logic<44>;
+    let f_tc   : logic<3>  = dd_tc[dd_hi];
+    let f_fsc  : logic<64> = dd_fsc[dd_hi];
+    let f_gat  : logic<64> = dd_gat[dd_hi];
+    let f_g    : logic     = f_gat[63:60] == 4'd8;
+    always_comb {
+        f_ok    = dd_hit;
+        f_s     = 1'b0;
+        f_pscid = 20'd0;
+        f_fsppn = f_fsc[43:0];
+        if rq_pv && !f_tc[1] {
+            f_ok = 1'b0;
+        } else if !f_tc[1] {
+            f_s     = f_fsc[63:60] == 4'd8;
+            f_pscid = dd_pscid[dd_hi];
+        } else if (!rq_pv && !f_tc[2]) || f_fsc[63:60] == 4'd0 {
+            f_s = 1'b0;
+        } else if pd_hit {
+            f_s     = pd_fsc[pd_hi][63:60] == 4'd8;
+            f_pscid = pd_pscid[pd_hi];
+            f_fsppn = pd_fsc[pd_hi][43:0];
+        } else {
+            f_ok = 1'b0;
+        }
+    }
+
+    // IOTLB lookup, with the contexts of f_ok in T_START.
     var tl_hit : logic    ;
     var tl_hi  : logic<TW>;
     var tl_vi  : logic<TW>;
     let tl_ok  : logic     = tl_hit && (if rq_wr ? tl_w[tl_hi] : tl_r[tl_hi]);
     let tl_pscq: logic<20> = if c_s ? c_pscid : 20'd0;
+    let k_st   : logic     = t_st == T_START;
+    let k_s    : logic     = if k_st ? f_s : c_s;
+    let k_g    : logic     = if k_st ? f_g : c_g;
+    let k_gscid: logic<16> = if !k_g ? 16'd0 : if k_st ? f_gat[59:44] : cd_gat[59:44];
+    let k_pscid: logic<20> = if !k_s ? 20'd0 : if k_st ? f_pscid : c_pscid;
     always_comb {
         tl_hit = 1'b0;
         tl_hi  = '0;
         tl_vi  = tl_rr;
         for i in 0..IOTLB_N {
-            if tl_v[i] && tl_s[i] == c_s && tl_g[i] == c_g && tl_gscid[i] == c_gscid && tl_pscid[i] == tl_pscq
-                && tl_vpn[i] == rq_addr[PAL - 1:12] {
+            if tl_v[i] && tl_s[i] == k_s && tl_g[i] == k_g && tl_gscid[i] == k_gscid && tl_pscid[i] == k_pscid
+                && sp_hit(tl_vpn[i] as 29, tl_lvl[i], rq_addr[PAL - 1:12] as 29) {
                 tl_hit = 1'b1;
                 tl_hi  = i as TW;
             }
@@ -592,14 +715,100 @@ pub module iommu #(
         }
     }
 
+    // Page walk cache lookups: the deepest first-stage entry for the
+    // request's page (ws_*), and for the G-stage address g_gpa (wg_*).
+    var ws_hit: logic    ;
+    var ws_l1 : logic    ;
+    var ws_ppn: logic<44>;
+    var wg_hit: logic    ;
+    var wg_l1 : logic    ;
+    var wg_ppn: logic<44>;
+    var wc_vi : logic<WW>;
+    always_comb {
+        ws_hit = 1'b0;
+        ws_l1  = 1'b0;
+        ws_ppn = 44'd0;
+        wg_hit = 1'b0;
+        wg_l1  = 1'b0;
+        wg_ppn = 44'd0;
+        wc_vi  = wc_rr;
+        for i in 0..PWC_N {
+            if wc_v[i] && !wc_g[i] && wc_sg[i] == k_g && wc_gscid[i] == k_gscid && wc_pscid[i] == k_pscid
+                && wc_vpn[i][19:9] == s_vpn[28:18] && (!wc_l1[i] || wc_vpn[i][8:0] == s_vpn[17:9])
+                && !(ws_hit && ws_l1) {
+                ws_hit = 1'b1;
+                ws_l1  = wc_l1[i];
+                ws_ppn = wc_ppn[i];
+            }
+            if wc_v[i] && wc_g[i] && wc_gscid[i] == c_gscid && wc_vpn[i][19:9] == g_gpa[40:30]
+                && (!wc_l1[i] || wc_vpn[i][8:0] == g_gpa[29:21]) && !(wg_hit && wg_l1) {
+                wg_hit = 1'b1;
+                wg_l1  = wc_l1[i];
+                wg_ppn = wc_ppn[i];
+            }
+        }
+        for i in 0..PWC_N {
+            if !wc_v[PWC_N - 1 - i] {
+                wc_vi = (PWC_N - 1 - i) as WW;
+            }
+        }
+    }
+
+    var gt_hit: logic          ;
+    var gt_hi : logic      <GW>;
+    var gt_vi : logic      <GW>;
+    let gt_ok : logic           = gt_hit && (if !g_impl && rq_wr ? gt_w[gt_hi] : gt_r[gt_hi]);
+    let g_vpn : logic      <29> = g_gpa[40:12];
+    let gt_pa : pma_pkg::Pa     = {sp_ppn(gt_ppn[gt_hi], gt_lvl[gt_hi], g_vpn[PAL - 13:0]), g_gpa[11:0]};
+    always_comb {
+        gt_hit = 1'b0;
+        gt_hi  = '0;
+        gt_vi  = gt_rr;
+        for i in 0..GTLB_N {
+            if gt_v[i] && gt_gscid[i] == c_gscid && sp_hit(gt_vpn[i], gt_lvl[i], g_vpn) {
+                gt_hit = 1'b1;
+                gt_hi  = i as GW;
+            }
+        }
+        for i in 0..GTLB_N {
+            if !gt_v[GTLB_N - 1 - i] {
+                gt_vi = (GTLB_N - 1 - i) as GW;
+            }
+        }
+    }
+
     // Cache fills and invalidations.
-    let dc_ok    : logic            = !m_err && rb0[0]
+    let dc_ok  : logic     = !m_err && rb0[0]
         && !dc_bad(m_rb[0], m_rb[1], m_rb[2], m_rb[3], m_rb[4], m_rb[5], m_rb[6], m_rb[7]);
-    let pc_ok    : logic            = !m_err && rb0[0] && !pc_bad(m_rb[0], m_rb[1]);
-    let dd_fill  : logic            = t_st == T_DDTW && t_mdone && t_lvl == 2'd0 && dc_ok;
-    let pd_fill  : logic            = t_st == T_PCW && t_mdone && pc_ok;
-    let tl_fill  : logic            = t_st == T_FILL && pa_ok(w_pa);
-    let tl_wi    : logic<TW>        = if tl_hv ? tl_hix : tl_vi;
+    let pc_ok  : logic     = !m_err && rb0[0] && !pc_bad(m_rb[0], m_rb[1]);
+    let dd_fill: logic     = t_st == T_DDTW && t_mdone && t_lvl == 2'd0 && dc_ok;
+    let pd_fill: logic     = t_st == T_PCW && t_mdone && pc_ok;
+    let tl_fill: logic     = t_st == T_FILL && pa_ok(w_pa);
+    let rb_nl  : logic     = t_mdone && !m_err && rb0[0] && !rb0[1] && !rb0[3] && !pte_bad(rb0, 2'd1, 1'b0);
+    let ws_fill: logic     = t_st == T_SW && rb_nl && t_lvl != 2'd0;
+    let wg_fill: logic     = t_st == T_GW && rb_nl && g_lvl != 2'd0;
+    let g_leaf : logic<44> = pte_ppn(rb0, g_lvl, g_gpa[40:12]);
+    let gt_fill: logic     = t_st == T_GW && t_mdone && !m_err && (rb0[1] || rb0[3])
+        && !pte_bad(rb0, g_lvl, !g_impl && rq_wr) && g_leaf[43:PAL - 12] == '0;
+    let gt_wi  : logic<GW> = if gt_hv ? gt_hix : gt_vi;
+    let g_pg   : logic<2>  = if rb0[63] ? 2'd0 : g_lvl;
+    // A superpage IOTLB entry could cover GPAs of the MSI page table.
+    let tl_lv  : logic<2>  = if c_g && cd_msip[63:60] == 4'd1 ? 2'd0 : if s_lv <: g_lv ? s_lv : g_lv;
+    let tl_wi  : logic<TW> = if tl_hv ? tl_hix : tl_vi;
+    let pf_leaf: logic<44> = pte_ppn(rb0, 2'd0, pf_vpn as 29);
+    let pf_fill: logic     = m_st == M_DONE && m_pf && !pf_kill && !m_err && (rb0[1] || rb0[3])
+        && !pte_bad(rb0, 2'd0, 1'b0) && pf_leaf[43:PAL - 12] == '0 && !tl_fill;
+    // The hit path takes a prefetched entry for the first time.
+    let pf_hit: logic = t_st == T_START && ddtp_mode != 4'd1 && f_ok && f_s && !f_g && tl_ok && tl_pf[tl_hi];
+    // The next page, through the same level-0 table, of a pf_hit or of a
+    // first-stage-only walk for the first line of a page (where a
+    // sequential stream enters it; other misses would only keep the memory
+    // engine from the walks).
+    let pf_dem   : logic            = tl_fill && c_s && !c_g && s_lv == 2'd0 && rq_addr[11:6] == 6'd0 && rq_addr[20:12]
+        != 9'h1ff;
+    let pf_trig  : logic            = (pf_dem || (pf_hit && ws_hit && ws_l1 && rq_addr[20:12] != 9'h1ff)) && pf_st
+        == P_IDLE;
+    let pf_tbl   : logic<64>        = if pf_dem ? t_a : {20'd0, ws_ppn} << 12;
     let c_apply  : logic            = c_st == C_WAIT && t_st == T_IDLE;
     let cq_hold  : logic            = c_st == C_WAIT || c_st == C_FNC || c_st == C_FW || c_st == C_FEND;
     let i_vma    : logic            = c_apply && cmd0[6:0] == 7'd1 && cmd0[9:7] == 3'd0;
@@ -643,17 +852,55 @@ pub module iommu #(
             for i in 0..PDTC_N {
                 pd_v[i] = 1'b0;
             }
+            for i in 0..PWC_N {
+                wc_v[i] = 1'b0;
+            }
+            for i in 0..GTLB_N {
+                gt_v[i] = 1'b0;
+            }
+            wc_rr = '0;
+            gt_rr = '0;
             tl_rr = '0;
             dd_rr = '0;
             pd_rr = '0;
         } else {
             for i in 0..IOTLB_N {
                 if i_vma && tl_v[i] && (if i_gv ? tl_g[i] && tl_gscid[i] == i_gscid : !tl_g[i])
-                    && (!i_pscv || (tl_s[i] && tl_pscid[i] == i_pscid)) && (!i_av || (tl_vpn[i] as 52) == i_page) {
+                    && (!i_pscv || (tl_s[i] && tl_pscid[i] == i_pscid))
+                    && (!i_av
+                        || (i_page[51:PAL - 12] == '0
+                            && sp_hit(tl_vpn[i] as 29, tl_lvl[i], i_page[PAL - 13:0] as 29))) {
                     tl_v[i] = 1'b0;
                 }
                 if i_gvma && tl_v[i] && tl_g[i] && (!i_gv || tl_gscid[i] == i_gscid) {
                     tl_v[i] = 1'b0;
+                }
+            }
+            for i in 0..PWC_N {
+                if i_vma && !wc_g[i] && (if i_gv ? wc_sg[i] && wc_gscid[i] == i_gscid : !wc_sg[i])
+                    && (!i_pscv || wc_pscid[i] == i_pscid)
+                    && (!i_av
+                        || (wc_vpn[i][19:9] == {2'd0, i_page[26:18]}
+                            && (!wc_l1[i] || wc_vpn[i][8:0] == i_page[17:9]))) {
+                    wc_v[i] = 1'b0;
+                }
+                if i_gvma && (wc_g[i] || wc_sg[i]) && (!i_gv || wc_gscid[i] == i_gscid) {
+                    wc_v[i] = 1'b0;
+                }
+            }
+            if ws_fill || wg_fill {
+                wc_v[wc_vi] = 1'b1;
+                wc_rr       = wc_vi + 1;
+            }
+            for i in 0..GTLB_N {
+                if i_gvma && (!i_gv || gt_gscid[i] == i_gscid) {
+                    gt_v[i] = 1'b0;
+                }
+            }
+            if gt_fill {
+                gt_v[gt_wi] = 1'b1;
+                if !gt_hv {
+                    gt_rr = gt_vi + 1;
                 }
             }
             for i in 0..DDTC_N {
@@ -673,6 +920,10 @@ pub module iommu #(
                     tl_rr = tl_vi + 1;
                 }
             }
+            if pf_fill {
+                tl_v[tl_vi] = 1'b1;
+                tl_rr       = tl_vi + 1;
+            }
             if dd_fill {
                 dd_v[dd_vi] = 1'b1;
                 dd_rr       = dd_vi + 1;
@@ -686,15 +937,49 @@ pub module iommu #(
 
     // Cache payload: written with the valid bit, no reset.
     always_ff (clk) {
+        if pf_hit {
+            tl_pf[tl_hi] = 1'b0;
+        }
+        if pf_fill {
+            tl_s[tl_vi]     = 1'b1;
+            tl_g[tl_vi]     = 1'b0;
+            tl_gscid[tl_vi] = 16'd0;
+            tl_pscid[tl_vi] = pf_pscid;
+            tl_vpn[tl_vi]   = pf_vpn;
+            tl_lvl[tl_vi]   = 2'd0;
+            tl_ppn[tl_vi]   = pf_leaf[PAL - 13:0];
+            tl_r[tl_vi]     = rb0[1];
+            tl_w[tl_vi]     = rb0[2] && rb0[7];
+            tl_pf[tl_vi]    = 1'b1;
+        }
         if tl_fill {
+            tl_pf[tl_wi]    = 1'b0;
             tl_s[tl_wi]     = c_s;
             tl_g[tl_wi]     = c_g;
             tl_gscid[tl_wi] = c_gscid;
             tl_pscid[tl_wi] = tl_pscq;
             tl_vpn[tl_wi]   = rq_addr[PAL - 1:12];
+            tl_lvl[tl_wi]   = tl_lv;
             tl_ppn[tl_wi]   = w_pa[PAL - 1:12];
             tl_r[tl_wi]     = s_r && g_r;
             tl_w[tl_wi]     = s_w && g_w;
+        }
+        if gt_fill {
+            gt_gscid[gt_wi] = c_gscid;
+            gt_vpn[gt_wi]   = g_vpn;
+            gt_lvl[gt_wi]   = g_pg;
+            gt_ppn[gt_wi]   = g_leaf[PAL - 13:0];
+            gt_r[gt_wi]     = rb0[1];
+            gt_w[gt_wi]     = rb0[2] && rb0[7];
+        }
+        if ws_fill || wg_fill {
+            wc_g[wc_vi]     = wg_fill;
+            wc_sg[wc_vi]    = c_g;
+            wc_gscid[wc_vi] = c_gscid;
+            wc_pscid[wc_vi] = if wg_fill ? 20'd0 : c_pscid;
+            wc_l1[wc_vi]    = if wg_fill ? g_lvl == 2'd1 : t_lvl == 2'd1;
+            wc_vpn[wc_vi]   = if wg_fill ? g_gpa[40:21] : s_vpn[28:9];
+            wc_ppn[wc_vi]   = rb0[53:10];
         }
         if dd_fill {
             dd_did[dd_vi]   = rq_did;
@@ -733,10 +1018,11 @@ pub module iommu #(
     var e_rlast  : logic    ;
 
     let up_aw : logic = if i_s_arvalid && i_s_awvalid ? up_pref : i_s_awvalid;
-    let t_take: logic = t_st == T_IDLE && !cq_hold && (i_s_arvalid || i_s_awvalid);
+    let out_hs: logic = t_st == T_OUT && (if rq_wr ? x_awready : x_arready);
+    // A request is taken while idle or as the last one leaves.
+    let t_take: logic = (t_st == T_IDLE || out_hs) && !cq_hold && (i_s_arvalid || i_s_awvalid);
     assign o_s_arready = t_take && !up_aw;
     assign o_s_awready = t_take && up_aw;
-    let out_hs: logic = t_st == T_OUT && (if rq_wr ? x_awready : x_arready);
 
     inst u_mux: io_axi_mux #(
         ID_W  : ID_W  ,
@@ -858,6 +1144,7 @@ pub module iommu #(
         if_reset {
             m_st   = M_IDLE;
             m_cl   = 1'b0;
+            m_pf   = 1'b0;
             m_wr   = 1'b0;
             m_addr = '0;
             m_len  = 3'd0;
@@ -877,6 +1164,7 @@ pub module iommu #(
                     m_err  = 1'b0;
                     if t_mreq {
                         m_cl   = 1'b0;
+                        m_pf   = 1'b0;
                         m_wr   = t_mwr;
                         m_addr = t_maddr[PAL - 1:0];
                         m_len  = t_mlen;
@@ -887,12 +1175,21 @@ pub module iommu #(
                         m_st = if t_mwr ? M_AW : M_AR;
                     } else if c_mreq {
                         m_cl    = 1'b1;
+                        m_pf    = 1'b0;
                         m_wr    = c_mwr;
                         m_addr  = c_maddr[PAL - 1:0];
                         m_len   = if c_mwr ? 3'd0 : 3'd1;
                         m_sz2   = c_mwr;
                         m_wd[0] = {cmd0[63:32], cmd0[63:32]};
                         m_st    = if c_mwr ? M_AW : M_AR;
+                    } else if pf_st == P_REQ {
+                        m_cl   = 1'b0;
+                        m_pf   = 1'b1;
+                        m_wr   = 1'b0;
+                        m_addr = pf_addr[PAL - 1:0];
+                        m_len  = 3'd0;
+                        m_sz2  = 1'b0;
+                        m_st   = M_AR;
                     }
                 }
                 M_AR: {
@@ -953,6 +1250,11 @@ pub module iommu #(
     ;
     let pte_sa : logic<64> = t_a + {50'd0, vidx(s_vpn, t_lvl), 3'd0};
     let pte_ga : logic<64> = g_a + {50'd0, vidx(g_gpa[40:12], g_lvl), 3'd0};
+
+    assign cv[0] = t_st == T_SI || t_st == T_SW || t_st == T_GI || t_st == T_GW || t_st == T_MI || t_st == T_MW;
+    assign cv[1] = t_st == T_DDTI || t_st == T_DDTW || t_st == T_PCI || t_st == T_PCW;
+    assign cv[2] = (i_s_arvalid || i_s_awvalid) && !t_take;
+    assign cv[3] = 1'b0;
 
     always_ff (clk, rst) {
         if_reset {
@@ -1031,6 +1333,10 @@ pub module iommu #(
             g_w      = 1'b0;
             tl_hv    = 1'b0;
             tl_hix   = '0;
+            gt_hv    = 1'b0;
+            gt_hix   = '0;
+            s_lv     = 2'd0;
+            g_lv     = 2'd0;
             f_cause  = 12'd0;
             f_iv2    = 64'd0;
             t_mreq   = 1'b0;
@@ -1038,6 +1344,11 @@ pub module iommu #(
             t_maddr  = 64'd0;
             t_mlen   = 3'd0;
             ev       = 9'd0;
+            pf_st    = P_IDLE;
+            pf_kill  = 1'b0;
+            pf_addr  = 64'd0;
+            pf_vpn   = '0;
+            pf_pscid = 20'd0;
             c_st     = C_IDLE;
             cmd0     = 64'd0;
             cmd1     = 64'd0;
@@ -1057,20 +1368,7 @@ pub module iommu #(
             ev     = 9'd0;
             fq_new = 1'b0;
             case t_st {
-                T_IDLE: {
-                    if t_take {
-                        rq_wr   = up_aw;
-                        up_pref = !up_aw;
-                        rq_id   = if up_aw ? i_s_awid : i_s_arid;
-                        rq_addr = if up_aw ? i_s_awaddr : i_s_araddr;
-                        rq_len  = if up_aw ? i_s_awlen : i_s_arlen;
-                        rq_size = if up_aw ? i_s_awsize : i_s_arsize;
-                        rq_bst  = if up_aw ? i_s_awburst : i_s_arburst;
-                        rq_user = if up_aw ? i_s_awuser : i_s_aruser;
-                        ev[1]   = 1'b1;
-                        t_st    = T_START;
-                    }
-                }
+                T_IDLE: {}
                 T_START: {
                     cd_ok   = 1'b0;
                     c_s     = 1'b0;
@@ -1088,6 +1386,17 @@ pub module iommu #(
                         t_st    = T_FLT;
                         f_cause = 12'd260;
                         f_iv2   = 64'd0;
+                    } else if f_ok && (if !f_s && !f_g ? 1'b1 : !(f_s && rq_addr[PAL - 1:38] != '0) && tl_ok) {
+                        cd_ok   = 1'b1;
+                        cd_dtf  = f_tc[0];
+                        cd_gat  = f_gat;
+                        c_s     = f_s;
+                        c_pscid = f_pscid;
+                        c_fsppn = f_fsppn;
+                        if f_s || f_g {
+                            out_a = {sp_ppn(tl_ppn[tl_hi], tl_lvl[tl_hi], rq_addr[PAL - 1:12]), rq_addr[11:0]};
+                        }
+                        t_st = T_OUT;
                     } else {
                         t_st = T_DC;
                     }
@@ -1235,8 +1544,10 @@ pub module iommu #(
                     }
                 }
                 T_TLB: {
-                    s_r = 1'b1;
-                    s_w = 1'b1;
+                    s_r  = 1'b1;
+                    s_w  = 1'b1;
+                    s_lv = 2'd2;
+                    g_lv = 2'd2;
                     if !c_s && !c_g {
                         t_st = T_OUT;
                     } else if c_s && rq_addr[PAL - 1:38] != '0 {
@@ -1244,7 +1555,7 @@ pub module iommu #(
                         f_cause = c_pf;
                         f_iv2   = 64'd0;
                     } else if tl_ok {
-                        out_a = {tl_ppn[tl_hi], rq_addr[11:0]};
+                        out_a = {sp_ppn(tl_ppn[tl_hi], tl_lvl[tl_hi], rq_addr[PAL - 1:12]), rq_addr[11:0]};
                         t_st  = T_OUT;
                     } else {
                         ev[4]  = 1'b1;
@@ -1252,8 +1563,8 @@ pub module iommu #(
                         tl_hix = tl_hi;
                         if c_s {
                             ev[7] = 1'b1;
-                            t_lvl = 2'd2;
-                            t_a   = {20'd0, c_fsppn} << 12;
+                            t_lvl = if !ws_hit ? 2'd2 : if ws_l1 ? 2'd0 : 2'd1;
+                            t_a   = {20'd0, (if ws_hit ? ws_ppn : c_fsppn)} << 12;
                             t_st  = T_SP;
                         } else {
                             t_gpa = rq_addr as 64;
@@ -1299,6 +1610,7 @@ pub module iommu #(
                             f_iv2   = 64'd0;
                         } else if rb0[1] || rb0[3] {
                             t_gpa = {8'd0, pte_ppn(rb0, t_lvl, s_vpn), rq_addr[11:0]};
+                            s_lv  = if rb0[63] ? 2'd0 : t_lvl;
                             s_r   = rb0[1];
                             s_w   = rb0[2] && rb0[7];
                             t_st  = T_MSI;
@@ -1379,11 +1691,21 @@ pub module iommu #(
                         t_st    = T_FLT;
                         f_cause = c_gpf;
                         f_iv2   = {g_gpa[63:2], 1'b0, g_impl};
+                    } else if gt_ok {
+                        w_pa = gt_pa as 64;
+                        g_r  = gt_r[gt_hi];
+                        g_w  = gt_w[gt_hi];
+                        if !g_impl {
+                            g_lv = gt_lvl[gt_hi];
+                        }
+                        t_st = g_ret;
                     } else {
-                        ev[8] = 1'b1;
-                        g_lvl = 2'd2;
-                        g_a   = {20'd0, cd_gat[43:0]} << 12;
-                        t_st  = T_GI;
+                        gt_hv  = gt_hit;
+                        gt_hix = gt_hi;
+                        ev[8]  = 1'b1;
+                        g_lvl  = if !wg_hit ? 2'd2 : if wg_l1 ? 2'd0 : 2'd1;
+                        g_a    = {20'd0, (if wg_hit ? wg_ppn : cd_gat[43:0])} << 12;
+                        t_st   = T_GI;
                     }
                 }
                 T_GI: {
@@ -1411,9 +1733,12 @@ pub module iommu #(
                             f_cause = c_gpf;
                             f_iv2   = {g_gpa[63:2], 1'b0, g_impl};
                         } else if rb0[1] || rb0[3] {
-                            w_pa = {8'd0, pte_ppn(rb0, g_lvl, g_gpa[40:12]), g_gpa[11:0]};
+                            w_pa = {8'd0, g_leaf, g_gpa[11:0]};
                             g_r  = rb0[1];
                             g_w  = rb0[2] && rb0[7];
+                            if !g_impl {
+                                g_lv = g_pg;
+                            }
                             t_st = g_ret;
                         } else {
                             g_a   = {8'd0, rb0[53:10], 12'd0};
@@ -1459,6 +1784,45 @@ pub module iommu #(
                 }
                 default: {
                     t_st = T_IDLE;
+                }
+            }
+            if t_take {
+                rq_wr   = up_aw;
+                up_pref = !up_aw;
+                rq_id   = if up_aw ? i_s_awid : i_s_arid;
+                rq_addr = if up_aw ? i_s_awaddr : i_s_araddr;
+                rq_len  = if up_aw ? i_s_awlen : i_s_arlen;
+                rq_size = if up_aw ? i_s_awsize : i_s_arsize;
+                rq_bst  = if up_aw ? i_s_awburst : i_s_arburst;
+                rq_user = if up_aw ? i_s_awuser : i_s_aruser;
+                ev[1]   = 1'b1;
+                if ddtp_mode == 4'd1 {
+                    out_a   = if up_aw ? i_s_awaddr : i_s_araddr;
+                    out_bad = 1'b0;
+                    t_st    = T_OUT;
+                } else {
+                    t_st = T_START;
+                }
+            }
+
+            // ------------------------------------------------------------
+            // The prefetch.
+            // ------------------------------------------------------------
+            if pf_st == P_REQ && m_st == M_IDLE && !t_mreq && !c_mreq {
+                pf_st = P_RD;
+            } else if pf_st == P_RD && m_st == M_DONE && m_pf {
+                pf_st = P_IDLE;
+            } else if pf_trig {
+                pf_st    = P_REQ;
+                pf_kill  = 1'b0;
+                pf_addr  = pf_tbl + {52'd0, rq_addr[20:12] + 9'd1, 3'd0};
+                pf_vpn   = rq_addr[PAL - 1:12] + 1;
+                pf_pscid = if pf_dem ? c_pscid : f_pscid;
+            }
+            if c_apply {
+                pf_kill = 1'b1;
+                if pf_st == P_REQ {
+                    pf_st = P_IDLE;
                 }
             }
 
@@ -1572,8 +1936,19 @@ pub module iommu #(
                 hpm_cyc = hpm_cyc + 63'd1;
             }
             for k in 0..NHPM {
-                if !hpm_inh[k + 1] && ev[hpm_evt[k][3:0]] && hpm_evt[k][14:4] == 11'd0
-                    && hpm_hit(hpm_evt[k], hpm_evt[k][3:0], d24, rq_pv, {12'd0, rq_pid}, c_g, c_gscid, c_s, c_pscid) {
+                if !hpm_inh[k + 1]
+                    && ((hpm_evt[k][14:4] == 11'd0 && ev[hpm_evt[k][3:0]]
+                            && hpm_hit(
+                                hpm_evt[k],
+                                hpm_evt[k][3:0],
+                                d24,
+                                rq_pv,
+                                {12'd0, rq_pid},
+                                c_g,
+                                c_gscid,
+                                c_s,
+                                c_pscid,
+                            )) || (hpm_evt[k][14:2] == 13'h1000 && cv[hpm_evt[k][1:0]])) {
                     if hpm_ctr[k] == '1 && !hpm_evt[k][63] {
                         hpm_evt[k][63] = 1'b1;
                         ip_pm          = 1'b1;
@@ -1677,7 +2052,12 @@ pub module iommu #(
                         hpm_ctr[k] = wm_ctr[k];
                     }
                     if wi == (44 + k) as 9 {
-                        hpm_evt[k] = if wm_evt[k][14:0] >: 15'd8 ? {wm_evt[k][63:15], 15'd0} : wm_evt[k];
+                        hpm_evt[k] = if wm_evt[k][14:0] >: 15'd8
+                            && (wm_evt[k][14:0] <: 15'd16384 || wm_evt[k][14:0] >: 15'd16386) ?
+                            {wm_evt[k][63:15], 15'd0}
+                        :
+                            wm_evt[k]
+                        ;
                     }
                 }
             }

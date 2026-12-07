@@ -400,7 +400,7 @@ S のページ (`0x1001_0000`) と M のページ (`0x1001_1000`) のどちら�
 - fault になった burst は FIXED burst として `io_axi_slv` へ送る。`io_axi_slv` は FIXED に全ての beat で SLVERR を返し、書き込みの W も受け取るので、エラーの応答は同じマスタの他の応答の中で順序を保つ。fault record は burst を送る前に書く。
 - capabilities は `0x0000_0068_5042_0210` (version 1.0、Sv39、Sv39x4、MSI_FLAT、IGS = WSI、HPM、PAS 40、PD8)。fctl は WSI = 1 の読み出し専用。pq 系のレジスタ、`msi_cfg_tbl`、`tr_req_*` は 0 を読む。
 - 割込み: icvec のベクタ 0〜2 を 3 本のワイヤにし、APLIC のソース `soc_pkg::IOMMU_SRC` + v (14、15、16) につなぐ。icvec のリセット値は civ 0、fiv 1、pmiv 2 (cq 14、fq 15、pmu 16)。各フィールドは 2 ビットで、3 以上の書き込みはそのフィールドを変えない。piv は 0 固定。
-- キャッシュ: DDTC は DC の必要な部分 (tc の DTF、PDTV、DPE と iohgatp、PSCID、fsc、msiptp、MSI の mask と pattern)、PDTC は {device_id, process_id} を tag にした PC。IOTLB は 4 KiB の entry で、tag は {1 段目あり, G 段あり, GSCID, PSCID, IOVA の page}、中身は合成した PPN と読み書きの許可。許可の無いヒットは walk をやり直してその entry を上書きする。MSI の変換は IOTLB に入れない。
+- キャッシュ: DDTC は DC の必要な部分 (tc の DTF、PDTV、DPE と iohgatp、PSCID、fsc、msiptp、MSI の mask と pattern)、PDTC は {device_id, process_id} を tag にした PC。IOTLB は 4 KiB の entry で、tag は {1 段目あり, G 段あり, GSCID, PSCID, IOVA の page}、中身は合成した PPN と読み書きの許可 (手順 5 で大きいページの entry、walk の cache、G 段の TLB、先読みを足した。下の「性能」)。許可の無いヒットは walk をやり直してその entry を上書きする。MSI の変換は IOTLB に入れない。
 - ウォーカーは 1 つで、G 段の変換をサブルーチンとして 1 段目の PTE の番地、PDT の番地、最後の GPA に使う。Svnapot の 64 KiB の page は両方の段で扱う (Linux 7.1 の page table が常に使う)。A が無い、書き込みで D が無い leaf は page fault (AMO_HWAD なし)。
 - HPM: `iohpmcycles` と `iohpmctr1`〜`7`。事象 1 (burst ごと)、4 (IOTLB ミス)、5 (DDT walk)、6 (PDT walk)、7 (1 段目の walk)、8 (G 段の walk、暗黙の変換も 1 回ずつ数える) と、仕様の ID のフィルタ (DMASK を含む)。それ以外の eventID の書き込みは 0 になる。`iocountinh` のリセット値は 0。
 - DMA エンジンの `XWAIT` は、そのチャネルの burst が IOMMU の中で walk か fault record の書き込みを待つサイクル数 (DDTC、PDTC、IOTLB に当たるときの数サイクルも含む。Bare では 0)。
@@ -414,7 +414,7 @@ S のページ (`0x1001_0000`) と M のページ (`0x1001_1000`) のどちら�
 - DTF は DC が見つかった後の fault の記録を全て止める (仕様で DTF でも記録するのは 256〜259 などの DC を探す段階の fault)。
 - `iohgatp` が Bare で `msiptp` が Off でない DC は misconfigured (仕様の推奨)。
 
-テスト: `test/iommu/iommu.c` (ファームウェアは表を組むので C で書いた。`start.S`、`iommu.ld`、`Makefile`、`iommu.hex`) と `tb/test_iommu.veryl`。DMA エンジンのチャネル 0 を要求元にし、DEVID と PASID を M のページで変える。`test_iommu_ops` (Bare、Off、1LVL の 1 段、HPM の数、DDTC と IOTLB のヒット、Svnapot と 2 MiB page、1 段目の fault、無効な DC、misconfigured な DC、DTF、PDTV の無い PASID、IOTINVAL.VMA、2LVL の 2 段、G 段の fault (暗黙の walk を含む)、PD8、無効な PC、IODIR.INVAL_PDT、IODIR.INVAL_DDT、IOTINVAL.GVMA、IOFENCE.C の AV と WSI、MSI の flat 変換で hart が割込みを受けること、無効な MSI PTE、HPM の overflow 割込み、inhibit、fault queue の割込み、3LVL、不正命令)、同じものを止まる DRAM で回す `test_iommu_ops_bp`、Bare で DMA のテストを回す `test_iommu_dma_ops_bare`、`test_iommu_dma_ops_slv_bare`、`test_iommu_dma_coh_2hart_bare`。いずれも `#[ignore]` なしで、9 万サイクル以下。
+テスト: `test/iommu/iommu.c` (ファームウェアは表を組むので C で書いた。`start.S`、`iommu.ld`、`Makefile`、`iommu.hex`) と `tb/test_iommu.veryl`。DMA エンジンのチャネル 0 を要求元にし、DEVID と PASID を M のページで変える。`test_iommu_ops` (Bare、Off、1LVL の 1 段、HPM の数、DDTC と IOTLB のヒット、Svnapot と 2 MiB page、1 段目の fault、無効な DC、misconfigured な DC、DTF、PDTV の無い PASID、IOTINVAL.VMA、2LVL の 2 段、G 段の fault (暗黙の walk を含む)、PD8、無効な PC、IODIR.INVAL_PDT、IODIR.INVAL_DDT、IOTINVAL.GVMA、IOFENCE.C の AV と WSI、MSI の flat 変換で hart が割込みを受けること、無効な MSI PTE、HPM の overflow 割込み、inhibit、fault queue の割込み、3LVL、不正命令)、同じものを止まる DRAM で回す `test_iommu_ops_bp`、Bare で DMA のテストを回す `test_iommu_dma_ops_bare`、`test_iommu_dma_ops_slv_bare`、`test_iommu_dma_coh_2hart_bare`。いずれも `#[ignore]` なしで、10 万サイクル以下。
 
 #### Linux
 
@@ -445,6 +445,92 @@ S のページ (`0x1001_0000`) と M のページ (`0x1001_1000`) のどちら�
 
   - 各チャネル 16 回の copy (最大 2 KiB、strict なので unmap ごとに IOTINVAL.VMA と IOFENCE.C)。チャネルが busy だったサイクルの約半分が変換待ち (XWAIT) で、DMA の要求が IOMMU の walk を通ったことを示す。
 - 繰延: IOMMU の HPM は Linux 7.1 に perf のドライバが無いので boot では読んでいない。dmatest の負荷は小さく、性能の比較は手順 5 で bare-metal の負荷で行う。`build.sh` の 71 と 71a は今の toolchain では /init の `-march=rv64imac_zicsr -mabi=lp64d` が通らない (71io は `rv64imafdc_zicsr`)。
+
+##### 性能 (手順 5、2026-12-07)
+
+測定: `test/iommu/iommu_bw.c` (`make -C test/iommu`) と `tb/test_iommu.veryl` の `test_iommu_bw` (`#[ignore]`、PMA は DRAM 32 MiB の `tb_platform_pkg::MAP_AIA_IOMMU_32M`)。hart 0 が表を組み、DMA のチャネル 0 を 1 本だけ走らせる。各ケースの前に IOTLB、DDTC、PDTC、walk の cache を全て無効化する。`test_iommu_bw_none` は同じ Bare のケースを IOMMU の無い SoC で回す (`-DNO_IOMMU` の `iommu_bw_bare.hex`)。
+
+- モード: N (IOMMU なし)、B (Bare)、1 (1 段、Sv39、4 KiB page)、2 (1 段、2 MiB page)、3 (2 段、Sv39 と Sv39x4 のどちらも 4 KiB)、4 (2 段、どちらも 2 MiB)。変換ありの IOVA は SPA − 0x4000_0000 (2 段では GPA = IOVA)。
+- ケース: S は 256 KiB の順の copy (MAXOUT 4、読み 64 page と書き 64 page で IOTLB の 16 entry を超える)、R は 4 MiB の窓への 512 回の line のランダムな読み (MAXOUT 4)、L は同じ窓への 256 回 (MAXOUT 1、遅延)。
+- 数えるもの: DMA の BYTES、CYCLES、遅延 (LATSUM / REQS、LATMAX)、XWAIT と、IOMMU の HPM (IOTLB ミス、DDT walk、1 段目の walk、G 段の walk)。内訳のために仕様の custom の範囲に cycle を数える事象を 3 つ足した: 16384 (translator が page table を読んでいる)、16385 (DDT か PDT を読んでいる)、16386 (要求が他の要求の変換の後ろで待っている)。ID のフィルタは効かない。
+
+改善前の内訳 (B/cy は BYTES / CYCLES):
+
+| ケース | B/cy | 遅延 平均/最大 | XWAIT / CYCLES | IOTLB ミス | 1 段目 walk | G 段 walk | page table を読む cycle | 後ろで待つ cycle |
+|---|---|---|---|---|---|---|---|---|
+| NS | 4.52 | 53.5 / 70 | - | - | - | - | - | - |
+| BS | 4.20 | 57.9 / 63 | 0 % | 0 | 0 | 0 | 0 | 3 |
+| 1S | 3.22 | 75.0 / 224 | 41 % | 129 | 129 | 0 | 8,174 | 8,604 |
+| 1R | 0.76 | 125.5 / 142 | 96 % | 512 | 512 | 0 | 37,660 | 42,128 |
+| 1L | 0.63 | 97.8 / 115 | 53 % | 257 | 257 | 0 | 11,763 | 0 |
+| 2S | 3.35 | 72.5 / 171 | 39 % | 129 | 129 | 0 | 5,114 | 6,067 |
+| 2R | 1.05 | 101.9 / 106 | 95 % | 512 | 512 | 0 | 26,062 | 30,071 |
+| 3S | 2.32 | 99.9 / 707 | 57 % | 129 | 129 | 516 | 39,062 | 34,495 |
+| 3R | 0.19 | 369.3 / 374 | 99 % | 512 | 512 | 2,048 | 160,720 | 166,752 |
+| 3L | 0.18 | 344.0 / 344 | 86 % | 257 | 257 | 1,028 | 74,016 | 0 |
+| 4R | 0.47 | 175.7 / 180 | 98 % | 512 | 512 | 1,536 | 62,416 | 67,812 |
+
+- DDT walk は各ケース 1 回 (最初の要求) で、DDTC と PDTC のミスは無視できる。
+- ランダム (R、L): XWAIT の 87〜96 % が page table の読み。1 回の walk は 1 段で 3 回、2 段で 15 回の読み (3R で 1 ミス 314 cycle)。MAXOUT 4 の R では、後ろの要求がその walk を待つ cycle が全体の 95 % を超える。
+- 順 (S): 1S の XWAIT 33,417 cycle のうち page table の読みは 8,174 (24 %) で、残りはヒットした burst ごとに translator が DC、PC、TLB の 3 状態を回る時間 (8,193 burst × 3 cycle)。2 MiB の page (2S) でも IOTLB の entry が 4 KiB なので 4 KiB ごとにミスした。
+- 判断: 表引きが支配的なので【決定】の順に page walk cache、G 段の TLB、大きいページの IOTLB entry を入れた。順では次にヒットの経路が支配的だったので、ヒットを 1 cycle で通す経路を入れ、残ったミスに順の先読みを入れた。
+
+入れたもの (全て既定で有効、構成定数はモジュールの param):
+
+1. page walk cache (`PWC_N` = 8): 両方の段の non-leaf の PTE を持つ fully associative の表。entry は {段、2 段の下の 1 段目か、GSCID、PSCID、level 1 か 2、VPN の上位 20 ビット、次の表の PPN 44 ビット} で 104 ビット。1 段目の entry は PTE に書かれた次の表の番地 (G 段の下では GPA) を持つので G 段に依存しない。walk は最も深いヒットから始まり、多くは leaf だけを読む。IOTINVAL.VMA は GSCID、PSCID と、AV のときは番地を覆う entry (level 1 と 2 の両方) を消す (仕様は leaf だけを求めるが、表を外す Linux の無効化でも正しくなる側に倒した)。IOTINVAL.GVMA は GSCID の G 段の entry と、その GSCID の下の 1 段目の entry を消す。
+2. G 段の TLB (`GTLB_N` = 8): G 段の leaf の変換を page の大きさごと持つ。entry は {GSCID、GPA の page 29 ビット、大きさ、SPA の page 28 ビット、R、W} で 78 ビット。1 段目の PTE と PDT の番地、最後の GPA の変換に使う。許可の無いヒットは walk をやり直してその entry を上書きする。IOTINVAL.GVMA で消す。HPM の事象 8 は G 段の TLB に外れて表を引くときだけ数える (`test_iommu_ops` の 2 段の G 段 walk の数は 10 から 3 になった)。
+3. 大きいページの IOTLB entry: entry に大きさ (2 ビット) を足し、2 つの段の leaf の小さい方の大きさで持つ。MSI の page table を持つ device context では 4 KiB に限る (大きな entry が MSI の GPA を覆わないように)。IOTINVAL.VMA の番地は entry の大きさで比べる。4 KiB に割った entry だと、2 MiB の page の中の別の番地への IOTINVAL.VMA がその entry を残してしまうので、これは正しさの修正でもある。
+4. ヒットを 1 cycle で通す経路: T_START で DDTC、PDTC、IOTLB を続けて引き、全てヒットすれば次の cycle に出す (以前は DC、PC、TLB の 3 状態)。前の要求を出す cycle に次の要求を受け付ける。Bare は受け付けた次の cycle に出す。
+5. 順の変換の先読み: 1 段だけの context で、page の最初の line へのミス、または先読みした entry への最初のヒットのとき、同じ level 0 の表にある次の page の leaf PTE を読んで IOTLB に入れる (entry に先読みの印 1 ビット、状態は番地 64、VPN 28、PSCID 20 ビット)。translator はその間も他の要求を通す。読みの間にコマンドが効いたら結果を捨てる。全てのミスで先読みする版は、ランダムで先読みが walk の読みを待たせ、1R が 1.32 から 0.92 B/cy に落ちたので、page の最初の line に限った。
+
+帯域 (B/cy) の推移:
+
+| ケース | 改善前 | + PWC | + G 段 TLB、大きい page | + 1 cycle のヒット | + Bare の短縮、先読み |
+|---|---|---|---|---|---|
+| NS / NR / NL | 4.52 / 5.64 / 1.42 | | | | |
+| BS | 4.20 | 4.20 | 4.20 | 4.20 | 4.38 |
+| BR | 5.40 | 5.40 | 5.40 | 5.40 | 5.52 |
+| BL | 1.36 | 1.36 | 1.36 | 1.36 | 1.39 |
+| 1S | 3.22 | 3.39 | 3.39 | 3.84 | 4.01 |
+| 1R | 0.76 | 1.32 | 1.32 | 1.32 | 1.31 |
+| 1L | 0.63 | 0.85 | 0.85 | 0.85 | 0.85 |
+| 2S | 3.35 | 3.42 | 3.58 | 4.09 | 4.09 |
+| 2R | 1.05 | 1.33 | 5.00 | 5.31 | 5.31 |
+| 2L | 0.82 | 0.98 | 1.27 | 1.35 | 1.35 |
+| 3S | 2.32 | 3.27 | 3.32 | 3.75 | 3.75 |
+| 3R | 0.19 | 0.87 | 0.99 | 0.99 | 0.99 |
+| 3L | 0.18 | 0.69 | 0.77 | 0.77 | 0.77 |
+| 4S | 2.98 | 3.28 | 3.58 | 4.08 | 4.08 |
+| 4R | 0.47 | 0.87 | 4.96 | 5.26 | 5.26 |
+| 4L | 0.42 | 0.70 | 1.26 | 1.34 | 1.34 |
+
+改善後の内訳:
+
+| ケース | B/cy | 遅延 平均/最大 | XWAIT / CYCLES | IOTLB ミス | 1 段目 walk | G 段 walk | page table を読む cycle | 後ろで待つ cycle |
+|---|---|---|---|---|---|---|---|---|
+| 1S | 4.01 | 60.5 / 179 | 1 % | 22 | 22 | 0 | 809 | 649 |
+| 1R | 1.31 | 90.8 / 130 | 96 % | 512 | 512 | 0 | 20,906 | 23,891 |
+| 1L | 0.85 | 71.9 / 89 | 37 % | 257 | 257 | 0 | 5,643 | 0 |
+| 2S | 4.09 | 59.5 / 122 | 0 % | 3 | 3 | 0 | 59 | 18 |
+| 2R | 5.31 | 44.3 / 82 | 2 % | 3 | 3 | 0 | 68 | 41 |
+| 3S | 3.75 | 64.1 / 267 | 9 % | 129 | 129 | 164 | 5,324 | 4,579 |
+| 3R | 0.99 | 105.9 / 180 | 97 % | 512 | 512 | 636 | 27,731 | 31,629 |
+| 3L | 0.77 | 79.5 / 141 | 43 % | 257 | 257 | 325 | 7,161 | 0 |
+| 4S | 4.08 | 59.5 / 137 | 0 % | 3 | 3 | 3 | 106 | 32 |
+| 4R | 5.26 | 44.3 / 95 | 3 % | 3 | 3 | 3 | 115 | 68 |
+
+(「後ろで待つ cycle」は改善前は translator が idle でない間、改善後は受け付けられない間に入力に要求がある cycle。)
+
+残り:
+
+- 2 MiB の page (2、4) は Bare とほぼ同じ (順 7 %、ランダム 4 % 以内)。順の差は、変換ありの burst が Bare より 1 cycle 長く translator に居ること (受け付けた cycle に引く形にすればなくなるが、入力から 3 つの表を続けて引く経路になるので入れていない)。
+- 4 KiB の順 (1S) は Bare より 8 % 遅い。2 段 (3S) は先読みが 1 段だけの context に限られるので 14 % 遅い。
+- 4 KiB のランダムで全ての要求がミスする場合 (1R、3R) は Bare の 1/4 ほど。1 回の walk は 1 段で leaf の 1 回 (約 41 cycle)、2 段で 2 回ほどの読みになったが、1 つのウォーカーが順に処理するので、後ろの要求が待つ時間が全体の 95 % を占める。これを縮めるのは【決定】の複数のウォーカー (と、ミス中のヒット) で、メモリ engine を複数の読みが飛ぶ形にし、ウォーカーごとの状態と表の参照口を持つ大きな変更になる。今回は入れず、要否は判断を仰ぐ。MAXOUT 1 の遅延 (1L) は leaf を 1 回読む分 (Bare の 43 に対して 72 cycle) で、ウォーカーを増やしても縮まない。
+- 2 段の先読み、AW の後の 1〜2 cycle の隙間、hart の負荷の下での W channel の取り合いは見ていない。
+
+Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,321)、dmatest は両チャネル 16 tests 0 failures。XWAIT / CYCLES は ch0 1,131 / 8,980、ch1 1,247 / 10,003 (前は 4,444 / 9,337 と 4,641 / 9,721) で、busy の約半分から 1 割強になった。
+
+テスト: `test_iommu_ops` に段 15 を足した (iommu.c の見出し)。1 段目の level 1 の PTE が cache に残って後のミスに使われ、IOTINVAL.VMA (PSCID の指定、または下の番地の指定) で消えること、G 段の level 1 の PTE と G 段の TLB が IOTINVAL.GVMA で消えること、2 MiB の page の中の別の 4 KiB への IOTINVAL.VMA がその page の IOTLB entry を消すこと、ミスが次の page の変換を先読みし、その page への IOTINVAL.VMA で消えること。2 段の G 段 walk の数の期待値は 10 から 3 にした。
 
 #### 手順
 
