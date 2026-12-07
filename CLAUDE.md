@@ -154,13 +154,13 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      and in `boot_soc_harness`; the gates above build it but leave it idle.
      `--ignored --test test_soc_71io_linux_boot` (Linux 7.1 with the IOMMU and
      dmatest on the DMA engine, **22,068,705 cycles**) and `--ignored --test
-     test_soc_71io_smp_linux_boot_2hart` (N=2, **TBD cycles**); W4 is
+     test_soc_71io_smp_linux_boot_2hart` (N=2, **29,656,064 cycles**); W4 is
      `test_w4_71io_*`. Under DMA load (`tb/io_load_master.veryl` on the I/O slave
      port: random reads of the software's memory, random writes to a region it
      never uses, checked against a shadow and read back at the end):
      `--ignored --test test_litmus_4hart_ioload` (**4,419,879 cycles**) and `--ignored
      --test test_soc_smp_linux_boot_4hart_ioload` (5.15 N=4 on a 64 MiB DRAM,
-     **TBD cycles**). Run them after any change to mem_ctrl or the I/O path.
+     **20,691,749 cycles**). Run them after any change to mem_ctrl or the I/O path.
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
   default core, `test_cbench_w2_{dhrystone,coremark}` and the
   `test_cbench_w4_*` counterparts, that print cycles + retired instructions

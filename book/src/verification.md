@@ -75,9 +75,9 @@ them to run for which change.
 | `test_soc_71a_smp_linux_boot_2hart` | pass, 26,537,727 cycles | about 1 h | Errors in the AIA interrupt path (the APLIC, the IMSIC files and their CSRs, inter-processor MSIs) under Linux 7.1 on two harts |
 | `test_soc_hvlinux_aia` | pass, 14,821,653 cycles | about 10 min | Errors in a guest interrupt file, with the guest Linux taking its interrupts from it |
 | `test_soc_71io_linux_boot` | pass, 22,068,705 cycles | about 10 min | Errors in the IOMMU and the DMA engine under Linux 7.1: the `riscv-iommu` driver translates the DMA of `dmatest` |
-| `test_soc_71io_smp_linux_boot_2hart` | pass, TBD cycles | about 1 h | The same on two harts |
+| `test_soc_71io_smp_linux_boot_2hart` | pass, 29,656,064 cycles | about 1 h | The same on two harts |
 | `test_litmus_4hart_ioload` | pass, 4,419,879 cycles | about 30 min | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
-| `test_soc_smp_linux_boot_4hart_ioload` | pass, TBD cycles | about 3 h | The four-hart boot with the same DMA load |
+| `test_soc_smp_linux_boot_4hart_ioload` | pass, 20,691,749 cycles | about 3 h | The four-hart boot with the same DMA load |
 
 The boots above other than the AIA and `71io` ones build the SoC with the PLIC,
 because their images describe a PLIC and the golden trace comes from a core
