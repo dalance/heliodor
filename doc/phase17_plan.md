@@ -975,6 +975,41 @@ timing と Phase 18 への申し送り:
 
 入れないもの (別に判断する): Zbkc/Zbc (次点)、AES (Zkne/Zknd)、ベクタの暗号 (Zvbc、Zvkned、Zvknhb)、CFI (Zicfilp/Zicfiss)、Smctr/Ssctr (Linux の perf と参照モデルが対応してから)、命令トレース (E-Trace、実チップに向かう段階で)。
 
+### 8.1 M4 の設計 (2026-12-09)
+
+#### 現状の調査
+
+- ALU (`fu_alu`) は RV64I、Zba、Zbb、Zbs、Zicond を持つ。Zbkb のうち ror/rol/rori/rorw/rolw/roriw、andn/orn/xnor、rev8 は Zbb と同じ符号で既にある。無いのは pack、packh、packw、brev8 (zip/unzip は RV32 だけ)。zext.h (RV64) は packw の rs2 = x0 の符号なので、decoder の zext.h は packw に一般化できる。Zbkx (xperm4、xperm8) と Zknh (sha256sig0/1、sha256sum0/1、sha512sig0/1、sha512sum0/1) は無い。
+- `alu_pkg::AluOp` は 6 ビットで 64 個を使い切っている。uop は `opclass_pkg::UOP_W` = 7 ビットなので、AluOp を 7 ビットにすれば uop の幅は変わらない (`exec_port` の `uop[5:0]` の切り出しを 7 ビットに直す)。
+- `mseccfg` (0x747) は Smmpm の PMM (33:32) だけが書ける。`mcountinhibit` (0x320) と `scountinhibit` (0x120、Smcdeleg) は 0 を読む。`mcycle`、`minstret`、`mhpmcounter` の増分を止めるのは Debug Mode の stopcount (`cnt_stop`) と、hpm の mhpmevent の xINH だけ。
+- PMP の判定は `pmp_pkg::fault(PmpRes, acc, priv)` の 1 か所で、新コアでは `ifu` (取り込み)、`mem_pipe` (load/store/AMO/CBO と prefetch の可否)、`ptw` (PTE の読み書きと walk の終わりの判定) の 5 か所から呼ぶ。PMP の CSR の書き込みは他の CSR の書き込みと同じく nonspec で、後ろを NEXT_PC で流し直す。TLB は PMP の結果を持たない。旧コアの `pmp_check`/`pmp_range_check` は `tb/test_mmu` だけが使う。
+- `seed` (0x015) は無い (decode が illegal にする)。コアにエントロピーの入力は無い。
+- spike (`b86c9bba`): PMP があれば常に Smepmp の MML、MMWP、RLB を実装している (今は `mi_csr_warl` が `mseccfg` に ~0 を書いて違いが出るので run_gc の SPIKE_GAPS に入れてある)。`seed` は ISA に Zkr があれば実装し、値は `/dev/urandom` から読む。`mcountinhibit` は TM 以外が書け、CY と IR で mcycle、minstret を止める。`scountinhibit` は `mcountinhibit & mcounteren` を読むが、書き込みは `mcountinhibit = mcounteren & val` で、委譲していない bit を 0 にしてしまう (仕様は委譲していない bit を変えない)。
+- テスト: riscv-tests に `rv64uzbkb`、`rv64uzbkx` がある (今は作っていない)。ACT (pin `8b9ddedc`) には Zbkb、Zbkx、Zknh、Zkr (priv) の suite があり、Sm の suite は `mcountinhibit` の CY/TM/IR を読み書きする。Smepmp の test は無い (生成器は Sail 0.16 が MML を持たないので MML/MMWP/RLB を 0 にしている)。golden lockstep の旧コアはどれも持たない。
+
+#### 決定と選んだこと
+
+- 構成定数は足さない。§1 の決定 (構成定数で入れ、開発中の既定は今の挙動) は M1〜M3 の機構のためで、M4 は §8 の決定どおり最初から既定で on にする。B や Zicond と同じく ISA の一部として常に入れる。既存のソフトウェアはどれも使わないので、ゲートのサイクル数は変わらない見込み (各手順で確かめる)。
+- エントロピー源は SoC に 1 本の入力 (`i_es_valid`、`i_es_data` 16 ビット、`o_es_ready`) とし、SoC の中で空いている hart の buffer へ round-robin で配る。各 hart は 16 ビットの buffer を 1 つ持つ。入力をつながなければ `seed` は常に WAIT を返す。BIST と DEAD は返さない (源の健全性検査は SoC 側の責任とし、状態の入力は足さない)。
+- `seed` の読みは `csrrw` の issue のとき (CSR の op は nonspec なので ROB の先頭) に buffer を見て、有効なら {ES16, 値}、空なら {WAIT, 0}。commit の書き込みで buffer を空にする (WAIT を読んだ後に buffer が埋まっていても空にする。同じ値を 2 度返さないことを優先し、1 語を捨てうる)。
+- Linux の DTB とファームウェアは変えない (ISA 文字列に新しい拡張を足さず、`mseccfg.SSEED` も立てない)。Linux 7.1 は DT に Zkr があると KASLR の種に `seed` を読むので、使い方の確かめは OpenSBI が `mseccfg` を設定する M5 に回す。
+
+#### 手順
+
+1. **Zbkb、Zbkx、Zknh。** AluOp を 7 ビットにし、PACK、PACKH、PACKW、BREV8、XPERM4、XPERM8、SHA256SIG0/1、SHA256SUM0/1、SHA512SIG0/1、SHA512SUM0/1 を足す (ZEXT_H は PACKW に畳む)。どれも 1 サイクルの ALU の op で、データに依らない時間 (Zkt) を保つ。decoder の OP (funct7 0000100、0010100)、OP-32 (packw)、OP-IMM (funct3 001 の funct7 0001000、funct3 101 の brev8) を足す。
+2. **書ける `mcountinhibit` と `scountinhibit`。** CY、IR、HPM3〜31 を書けるようにし (TM は 0)、立っている bit のカウンタは増えない。Sscofpmf の overflow は増分のときだけなので、止めている間は起きない。`scountinhibit` は menvcfg.CDE のとき、`mcounteren` の立っている bit だけが `mcountinhibit` の別名で、他は 0 を読み、書き込みは委譲した bit だけを変える (仕様どおり。spike は委譲していない bit を落とすので、そこを試すテストは GC の SPIKE_GAPS に入れる)。
+3. **Smepmp。** `mseccfg` の MML (bit 0)、MMWP (1) は 1 だけ書ける (リセットまで)。RLB (2) は「どれかの pmpcfg に L が立っていて RLB が 0」の間は 0 から変えられない。RLB が 1 の間は L の立った pmpcfg と pmpaddr も書ける。MML が 1 で RLB が 0 のとき、L が立ち X が立つか RW = 01 の (RWX = 111 を除く) pmpcfg のバイトの書き込みは無視する。MML のときは RW = 01 を落とさない。`pmp_pkg::fault` に MML と MMWP を渡し、Smepmp の許可の表 (spike の `access_ok` と同じ) と、一致しないときの規則 (M だけが許され、MMWP なら M も拒否、MML なら M の実行も拒否) にする。コアの `o_pmp` の隣に 2 ビットを足して 5 か所の呼び手へ配る。`mi_csr_warl` の `mseccfg` の確かめを直し、SPIKE_GAPS から外す。
+4. **Zkr。** `seed` (0x015) を `csr_exists` に足し、decode で読みだけの命令 (csrrs/csrrc で rs1 = x0、csrrsi/csrrci で uimm = 0) は illegal、S は SSEED、U は USEED が無ければ illegal、V = 1 は SSEED があり書く命令なら virtual instruction、他は illegal (spike と同じ)。`mseccfg` の USEED (bit 8)、SSEED (bit 9) を書けるようにする。コアに `i_es_valid`、`i_es_data`、`o_es_ready`、SoC に上の round-robin の配り手を足す。`arch_soc_harness` と `boot_soc_harness` に決まった列を出す LFSR の源を置く (他の harness は源なし、WAIT)。cosim は 0x015 の読みを DUT の値にする (`CsrKind::DutValued`)。
+5. **ACT と仕上げ。** `heliodor.yaml` (拡張の宣言、`COUNTINHIBIT_EN`) と `sail.json` (Zbkb、Zbkx、Zknh、Zkr、mcountinhibit) をまとめて直し、ACT の ELF を作り直し、GA を W2/W4 で回す。旧コアが持たない suite と test は `lockstep=0` (`GOLDEN_OFF_*` か `golden_off.list`) にし、GL-C の final を取り直す。`heliodor.yaml` の拡張の宣言は cosim の spike の ISA 文字列にもなるので、手順 1〜4 で宣言だけを先に足す (ELF は手順 5 で 1 回だけ作る)。README、book (ISA の一覧、SoC の端子) を直し、節目のゲートを全部回す。
+
+#### 検証
+
+- 手順 1: riscv-tests の `rv64uzbkb`、`rv64uzbkx` を作って `m2_scalar.list` に足す (旧コアが持たないので lockstep=0)。directed の `m4_zkn.S` (Zknh の 8 つ、brev8、xperm4/8 の範囲外の index、pack 系の符号拡張、zext.h が packw と同じ値) の期待値は Python の参照実装で作る。
+- 手順 2: directed の `m4_cntinh.S`: 各 bit を立てて mcycle、minstret、hpm (命令の event) が止まり、落とすと動くこと、TM が 0、CSR の書き込みと inhibit の組、CDE と mcounteren を変えたときの `scountinhibit` の読み書きと VS からの virtual instruction。
+- 手順 3: directed の `m4_smepmp*.S`: MML と MMWP はリセットまで落とせないので、RLB と lock の規則 → MML の表 (16 通りの LRWX × M と S/U × R/W/X) と一致しないときの規則 → MMWP の順に 1 本に並べるか、分けた image にする。pmpcfg の書き込みの制限、HLVX、PTW の PTE の読みも確かめる。
+- 手順 4: directed の `m4_seed.S`: M、S、U、VS、VU と SSEED/USEED の組の trap、OPST、続けて読んだ値が違うこと、源の無い harness で WAIT になること。
+- どの手順も、新しい directed test と riscv-tests は spike との cosim (`run_gc.py`) でも回す。ゲートは §7.1 と同じ手順ごとの組 (既定の試験を test_w2_、test_w4_、残りに分けて、lockstep、hvlinux_aia、N=2)。手順 5 の後に節目のゲートを全部回す。
+
 ## 9. M5 標準ブート (概要)
 
 【決定】(2026-12-08、ユーザ) M4 の直後、周波数を上げるフェーズの前に行う。理由: M4 の Smepmp と `mcountinhibit` は OpenSBI が使う機能で、使う側で確かめると検証が閉じる。M4 の後は ISA が増えないのでやり直しが無い。周波数のフェーズでパイプラインを組み替える前に、自作のファームウェアが通らない経路 (PMP の設定、HSM の停止と再開、SBI PMU、ドメイン) をゲートに持っておける。
