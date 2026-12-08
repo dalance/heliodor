@@ -55,6 +55,18 @@
 /// merged in, as the read does not see that write. i_inj arms an injected
 /// error: the next data write of line i_inj_pa stores dword i_inj_pa[5:3]
 /// with the wrong bit.
+///
+/// SECDED (ECC_EN): a tag word carries Hamming check bits and an overall
+/// parity bit. The words of the valid ways at x are checked in parallel
+/// with the compare; an error in any of them makes the verdict unsound, so
+/// o_x_terr tells mem_ctrl to drop the executing op (it issues again) and
+/// the module writes the corrected word back in the same cycle, or, for an
+/// uncorrectable word, invalidates the way: the line itself is clean in
+/// DRAM, but its directory entry is lost (o_ras_t reports a UEC). The
+/// check runs on every read of the port, whether or not an op executes.
+/// i_inj_t arms an injected tag word error: the next action that leaves
+/// line i_inj_pa valid stores it with tag bit 0 (i_inj_pa[4] 0) or the own
+/// bit (1) flipped, and with i_inj_pa[3] also the bit next to it.
 pub module l2cache #(
     param N_HARTS: u32 = 1            ,
     // mem_ctrl's transaction slots: the victim exclusion is per slot, the
@@ -108,11 +120,18 @@ pub module l2cache #(
     i_inst_fix: input  logic       = 1'b0,
     i_inj     : input  logic       = 1'b0,
     i_inj_pa  : input  logic<64>   = 0   ,
+
+    o_x_terr: output logic          ,
+    o_ras_t : output soc_pkg::RasErr,
+    i_inj_t : input  logic           = 1'b0,
 ) {
     const SETS  : u32 = 1 << IDX_W;
     const TAG_W : u32 = $bits(pma_pkg::Pa) - IDX_W - 6;
     const WORD_W: u32 = TAG_W + N_HARTS + 1;
     const ROW_W : u32 = if ECC_EN ? 520 : 512; // the data and the parity byte
+    // Hamming check bits for WORD_W data bits, plus the overall parity bit.
+    const TCHK_W: u32 = if WORD_W + 6 <= 32 ? 6 : if WORD_W + 7 <= 64 ? 7 : 8;
+    const TW_W  : u32 = if ECC_EN ? WORD_W + TCHK_W : WORD_W;
 
     let t_idx: logic<IDX_W> = i_t_addr[IDX_W + 5:6];
 
@@ -126,9 +145,11 @@ pub module l2cache #(
     var plru: logic<3> [SETS];
 
     // Tag words.
-    var tw_rd: logic<WORD_W>  [4];
+    var tw_rd: logic<TW_W>    [4];
     var tw_we: logic<4>          ;
-    var tw_wd: logic<WORD_W>     ;
+    var tw_wd: logic<WORD_W>     ; // the action's word
+    var tw_wr: logic<TW_W>    [4]; // the word written to each way
+    var lv_wr: logic<4>          ; // ... and its valid bit
     var lv   : logic<4>          ;
     var own  : logic<4>          ;
     var shr  : logic<N_HARTS> [4];
@@ -142,14 +163,14 @@ pub module l2cache #(
     for k in 0..4 :gen_tag {
         inst u_tag: l2_tag_bank #(
             SETS: SETS  ,
-            W   : WORD_W,
+            W   : TW_W  ,
         ) (
             clk                               ,
             i_ridx : t_idx                    ,
             o_rdata: tw_rd[k]                 ,
             i_we   : tw_we[k]                 ,
             i_widx : x_idx                    ,
-            i_wdata: tw_wd                    ,
+            i_wdata: tw_wr[k]                 ,
         );
         var lv_q: logic [SETS];
         always_ff (clk, rst) {
@@ -158,7 +179,7 @@ pub module l2cache #(
                     lv_q[i] = 1'b0;
                 }
             } else if tw_we[k] {
-                lv_q[x_idx] = nw_lv;
+                lv_q[x_idx] = lv_wr[k];
             }
         }
         assign lv[k]  = lv_q[x_idx];
@@ -248,8 +269,118 @@ pub module l2cache #(
         }
     }
     assign tw_wd = {nw_own, nw_shr, x_tag};
-    for k in 0..4 :gen_tag_we {
-        assign tw_we[k] = nw_v && nw_way == k;
+    if ECC_EN :g_tecc {
+        const R: u32 = TCHK_W - 1;
+        // Hamming column of each word bit: the integers from 3 up that are
+        // not powers of two, so a single-bit syndrome names its bit.
+        var col  : logic<R>      [WORD_W];
+        var enc_d: logic<WORD_W> [5]     ; // ways 0-3 corrected, 4 the action's word
+        var enc_c: logic<TCHK_W> [5]     ;
+        var syn  : logic<R>      [4]     ;
+        var odd  : logic<4>              ;
+        var bad  : logic<4>              ;
+        var ue   : logic<4>              ;
+        var cdir : logic<4>              ; // the corrected bit is in own or shr
+        var inj_q: logic                 ;
+        var inj_a: logic<64>             ;
+        var imask: logic<WORD_W>         ;
+        always_comb {
+            var n: logic<8>;
+            n = 8'd3;
+            for i in 0..WORD_W {
+                if (n & (n - 8'd1)) == 8'd0 {
+                    n = n + 8'd1;
+                }
+                col[i] = n[R - 1:0];
+                n      = n + 8'd1;
+            }
+        }
+        always_comb {
+            for k in 0..4 {
+                var fl: logic<WORD_W>;
+                var hm: logic        ;
+                syn[k] = tw_rd[k][WORD_W + R - 1:WORD_W];
+                for i in 0..WORD_W {
+                    if tw_rd[k][i] {
+                        syn[k] ^= col[i];
+                    }
+                }
+                odd[k] = ^tw_rd[k];
+                hm     = (syn[k] & (syn[k] - 1)) == '0; // zero or one check bit
+                for i in 0..WORD_W {
+                    fl[i] = syn[k] == col[i];
+                }
+                bad[k]      = lv[k] && (syn[k] != '0 || odd[k]);
+                ue[k]       = bad[k] && !(odd[k] && (hm || fl != '0));
+                cdir[k]     = fl[WORD_W - 1:TAG_W] != '0;
+                enc_d[k]    = tw_rd[k][WORD_W - 1:0] ^ fl;
+            }
+            enc_d[4] = tw_wd;
+            for e in 0..5 {
+                var c: logic<R>;
+                c = '0;
+                for i in 0..WORD_W {
+                    if enc_d[e][i] {
+                        c ^= col[i];
+                    }
+                }
+                enc_c[e] = {^{c, enc_d[e]}, c};
+            }
+        }
+        let inj_hit: logic = inj_q && nw_v && nw_lv && {x_tag, x_idx} == inj_a[TAG_W + IDX_W + 5:6];
+        always_comb {
+            imask = '0;
+            if inj_hit {
+                if inj_a[4] {
+                    imask[WORD_W - 1] = 1'b1;
+                    imask[WORD_W - 2] = inj_a[3];
+                } else {
+                    imask[0] = 1'b1;
+                    imask[1] = inj_a[3];
+                }
+            }
+        }
+        for k in 0..4 :gen_tag_we {
+            assign tw_we[k] = (nw_v && nw_way == k) || bad[k];
+            assign tw_wr[k] = if bad[k] ? {enc_c[k], enc_d[k]} : {enc_c[4], tw_wd ^ imask};
+            assign lv_wr[k] = if bad[k] ? !ue[k] : nw_lv;
+        }
+        assign o_x_terr = bad != 4'd0;
+        // One report per cycle: an uncorrectable word first, else the
+        // lowest bad way.
+        always_comb {
+            var w: logic<2>;
+            w = if ue[0] ? 2'd0 : if ue[1] ? 2'd1 : if ue[2] ? 2'd2 : if ue[3] ? 2'd3 :
+                if bad[0] ? 2'd0 : if bad[1] ? 2'd1 : if bad[2] ? 2'd2 : 2'd3;
+            o_ras_t       = 0 as soc_pkg::RasErr;
+            o_ras_t.valid = bad != 4'd0;
+            o_ras_t.sev   = if ue[w] ? soc_pkg::RAS_UEC : soc_pkg::RAS_CE;
+            o_ras_t.ec    = if ue[w] || cdir[w] ? 8'd7 : 8'd5;
+            o_ras_t.tt    = 3'd6;
+            o_ras_t.av    = !ue[w];
+            o_ras_t.addr  = {enc_d[w][TAG_W - 1:0], x_idx, 6'd0} as 64;
+            o_ras_t.iv    = 1'b1;
+            o_ras_t.info  = {x_idx, w} as 64;
+        }
+        always_ff (clk, rst) {
+            if_reset {
+                inj_q = 1'b0;
+                inj_a = '0;
+            } else if i_inj_t {
+                inj_q = 1'b1;
+                inj_a = i_inj_pa;
+            } else if inj_hit {
+                inj_q = 1'b0;
+            }
+        }
+    } else {
+        for k in 0..4 :gen_tag_we {
+            assign tw_we[k] = nw_v && nw_way == k;
+            assign tw_wr[k] = tw_wd;
+            assign lv_wr[k] = nw_lv;
+        }
+        assign o_x_terr = 1'b0;
+        assign o_ras_t  = 0 as soc_pkg::RasErr;
     }
 
     // Data rows: all four ways read at the presented index, the hit way

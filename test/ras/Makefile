@@ -2,14 +2,15 @@
 # rnmi.ld with the RNMI vectors at their reset-PC offsets; reri.c (the RERI
 # error banks, reri.ld and reri_start.S), and reri_cosim.hex, its steps the
 # spike co-simulation can follow; ecc.c (parity errors injected into the
-# L1I, STLB and L2, with reri.ld and reri_start.S).
+# L1I, STLB and L2, with reri.ld and reri_start.S); ecctag.c (L2 tag word
+# errors, the same).
 CC      = riscv64-unknown-elf-gcc
 OBJCOPY = riscv64-unknown-elf-objcopy
 CFLAGS  = -march=rv64ima_zicsr -mabi=lp64 -nostdlib -nostartfiles -ffreestanding
 CCFLAGS = $(CFLAGS) -mcmodel=medany -O2 -fno-builtin -fno-tree-loop-distribute-patterns
 ELF2HEX = python3 ../c/bin2hex.py
 
-all: rnmi.hex reri.hex reri_cosim.hex ecc.hex
+all: rnmi.hex reri.hex reri_cosim.hex ecc.hex ecctag.hex
 
 rnmi.elf: rnmi.S rnmi.ld
 	$(CC) $(CFLAGS) -T rnmi.ld -o $@ rnmi.S
@@ -22,6 +23,9 @@ reri_cosim.elf: reri.c reri_start.S reri.ld
 
 ecc.elf: ecc.c reri_start.S reri.ld
 	$(CC) $(CCFLAGS) -march=rv64ima_zicsr_zifencei -T reri.ld -o $@ reri_start.S ecc.c
+
+ecctag.elf: ecctag.c reri_start.S reri.ld
+	$(CC) $(CCFLAGS) -T reri.ld -o $@ reri_start.S ecctag.c
 
 %.hex: %.elf
 	$(OBJCOPY) -O binary $< $*.bin
