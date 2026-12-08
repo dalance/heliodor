@@ -45,6 +45,15 @@
 /// Its interrupt wires (icvec vectors 0 to 2) are sources IOMMU_SRC to
 /// IOMMU_SRC + 2, and a DMA channel's XWAIT counts the cycles its burst
 /// waits on the IOMMU's walker.
+///
+/// With RERI_EN, RERI error banks (reri_bank) sit at soc_pkg::RERI_BASE, a
+/// page each: the memory system's in page 0, hart h's in page 1 + h. The
+/// memory bank logs mem_ctrl's AXI errors (record 1) and the external MMIO
+/// port's (record 2); its record 0 (L2) and the hart banks have no source
+/// yet. A low-priority RAS signal of any bank is interrupt source
+/// RERI_LO_SRC. A high-priority one is an RNMI of the bank's hart (hart 0
+/// for the memory bank) with RNMI_EN, else source RERI_HI_SRC, which also
+/// takes the platform-specific signal.
 pub module heliodor_soc_smp #(
     param N_HARTS    : u32                            = 2                    ,
     param RESET_PC   : u64                            = 64'h8000_0000        ,
@@ -110,6 +119,8 @@ pub module heliodor_soc_smp #(
     param RNMI_EN     : bit = soc_pkg::RNMI_EN,
     param RNMI_IRQ_VEC: u64 = RESET_PC + soc_pkg::RNMI_IRQ_OFF,
     param RNMI_EXC_VEC: u64 = RESET_PC + soc_pkg::RNMI_EXC_OFF,
+    // RERI error banks.
+    param RERI_EN: bit = soc_pkg::RERI_EN,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
@@ -322,6 +333,13 @@ pub module heliodor_soc_smp #(
         return IOMMU_EN && a[31:12] == soc_pkg::IOMMU_BASE[31:12];
     }
 
+    // The RERI error banks' window: 16 pages.
+    function reri_win (
+        a: input logic<32>,
+    ) -> logic {
+        return RERI_EN && a[31:16] == soc_pkg::RERI_BASE[31:16];
+    }
+
     // The DMA engine's window: its S and M pages.
     function dma_win (
         a: input logic<32>,
@@ -336,6 +354,7 @@ pub module heliodor_soc_smp #(
     var in_uart : logic [N_HARTS];
     var in_dma  : logic [N_HARTS];
     var in_iommu: logic [N_HARTS];
+    var in_reri : logic [N_HARTS];
     var in_plic : logic [N_HARTS];
     var in_imsic: logic [N_HARTS];
     var in_dram_w : logic [N_HARTS];
@@ -343,6 +362,7 @@ pub module heliodor_soc_smp #(
     var in_uart_w : logic [N_HARTS];
     var in_dma_w  : logic [N_HARTS];
     var in_iommu_w: logic [N_HARTS];
+    var in_reri_w : logic [N_HARTS];
     var in_plic_w : logic [N_HARTS];
     var in_imsic_w: logic [N_HARTS];
     var in_dm_w: logic [N_HARTS];
@@ -362,12 +382,14 @@ pub module heliodor_soc_smp #(
         assign in_uart[h]    = in_io[h] && c_dmem_addr[h][31:28] == 4'h1 && !dma_win(c_dmem_addr[h][31:0]);
         assign in_dma[h]     = in_io[h] && dma_win(c_dmem_addr[h][31:0]);
         assign in_iommu[h]   = in_io[h] && iommu_win(c_dmem_addr[h][31:0]);
+        assign in_reri[h]    = in_io[h] && reri_win(c_dmem_addr[h][31:0]);
         assign in_plic[h]    = in_io[h] && irqc_win(c_dmem_addr[h][31:24]);
         // S23: the write channel carries its own address.
         assign in_clint_w[h] = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h02;
         assign in_uart_w[h]  = in_io_w[h] && c_dmemw_addr[h][31:28] == 4'h1 && !dma_win(c_dmemw_addr[h][31:0]);
         assign in_dma_w[h]   = in_io_w[h] && dma_win(c_dmemw_addr[h][31:0]);
         assign in_iommu_w[h] = in_io_w[h] && iommu_win(c_dmemw_addr[h][31:0]);
+        assign in_reri_w[h]  = in_io_w[h] && reri_win(c_dmemw_addr[h][31:0]);
         assign in_plic_w[h]  = in_io_w[h] && irqc_win(c_dmemw_addr[h][31:24]);
         // IMSIC M and S windows (bits 31:24 0x24 and 0x28).
         assign in_imsic[h]   = AIA && in_io[h] && (c_dmem_addr[h][31:24] == 8'h24
@@ -529,6 +551,7 @@ pub module heliodor_soc_smp #(
     let sba_uart : logic                = sba_iocyc && sba_req.addr[31:28] == 4'h1 && !dma_win(sba_req.addr[31:0]);
     let sba_dma  : logic                = sba_iocyc && dma_win(sba_req.addr[31:0]);
     let sba_iommu: logic                = sba_iocyc && iommu_win(sba_req.addr[31:0]);
+    let sba_reri : logic                = sba_iocyc && reri_win(sba_req.addr[31:0]);
     let sba_plic : logic                = sba_iocyc && irqc_win(sba_req.addr[31:24]);
     assign bus_dramr_addr = if sba_iocyc ? sba_addr : bus_o_raddr;
     assign bus_dramw_addr = if sba_wown ? sba_addr : if io_wown ? io_addr[io_wk] : bus_o_waddr;
@@ -654,6 +677,23 @@ pub module heliodor_soc_smp #(
     var mmu_wstrb  : logic<8>;
     var mmu_rdata  : logic<64>;
     var mmu_irq    : logic<3>;
+    var reri_wen_w : logic;
+    var reri_ren_w : logic;
+    var reri_wstrb : logic<8>;
+    var reri_rdata : logic<64>;
+    var reri_lo    : logic;             // the low-priority RAS signal
+    var reri_hi    : logic;             // ... the high-priority one, without RNMI_EN
+    var reri_nmi   : logic<N_HARTS>;    // ... the high-priority one as RNMIs
+    var mc_ras_r    : logic      ;
+    var mc_ras_raddr: pma_pkg::Pa;
+    var mc_ras_rresp: logic<2>   ;
+    var mc_ras_b    : logic      ;
+    var mc_ras_baddr: pma_pkg::Pa;
+    var mc_ras_bresp: logic<2>   ;
+    var mc_ras_p    : logic      ;
+    var mm_ras      : logic<2>   ;
+    var mm_ras_addr : pma_pkg::Pa;
+    var mm_ras_resp : logic<2>   ;
     // P9.2 Phase B: write-grant OWNERSHIP VETO. A non-WB write whose target
     // line is OWNED by a hart other than the writer must wait: the owner's
     // dirty copy is the only truth and its later writeback would bury this
@@ -913,6 +953,13 @@ pub module heliodor_soc_smp #(
         i_bid         : i_axi_bid                           ,
         i_bresp       : i_axi_bresp                         ,
         o_axi_err     : o_axi_err                           ,
+        o_ras_r       : mc_ras_r                            ,
+        o_ras_raddr   : mc_ras_raddr                        ,
+        o_ras_rresp   : mc_ras_rresp                        ,
+        o_ras_b       : mc_ras_b                            ,
+        o_ras_baddr   : mc_ras_baddr                        ,
+        o_ras_bresp   : mc_ras_bresp                        ,
+        o_ras_p       : mc_ras_p                            ,
         o_wb_full     : ctrl_wb_full                        ,
         i_drain       : sys_drain                           ,
         o_axi_idle    : mc_idle                             ,
@@ -1032,7 +1079,17 @@ pub module heliodor_soc_smp #(
         mmu_wen_w   = 1'b0;
         mmu_ren_w   = 1'b0;
         mmu_wstrb   = 8'd0;
+        reri_wen_w  = 1'b0;
+        reri_ren_w  = 1'b0;
+        reri_wstrb  = 8'd0;
         for h in 0..N_HARTS {
+            if c_dmem_wen[h] && in_reri_w[h] {
+                reri_wen_w = 1'b1;
+                reri_wstrb = reri_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
+            }
+            if c_dmem_ren[h] && in_reri[h] {
+                reri_ren_w = 1'b1;
+            }
             if c_dmem_wen[h] && in_iommu_w[h] {
                 mmu_wen_w = 1'b1;
                 mmu_wstrb = mmu_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
@@ -1081,6 +1138,11 @@ pub module heliodor_soc_smp #(
         mmu_ren_w |= sba_iommu && !sba_req.write;
         if sba_iommu && sba_req.write {
             mmu_wstrb = sba_req.strb;
+        }
+        reri_wen_w |= sba_reri && sba_req.write;
+        reri_ren_w |= sba_reri && !sba_req.write;
+        if sba_reri && sba_req.write {
+            reri_wstrb = sba_req.strb;
         }
     }
 
@@ -1185,7 +1247,8 @@ pub module heliodor_soc_smp #(
     var ap_msi_s  : logic              ;
     var ap_msi_g  : logic<6>           ;
     var ap_msi_id : logic<IMSIC_IW>    ;
-    let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src | ({30'd0, dma_irq} << soc_pkg::DMA_SRC) | ({29'd0, mmu_irq} << soc_pkg::IOMMU_SRC);
+    let plic_src  : logic<32> = {21'd0, uart_irq, 10'd0} | i_ext_irq_src | ({30'd0, dma_irq} << soc_pkg::DMA_SRC) | ({29'd0, mmu_irq} << soc_pkg::IOMMU_SRC)
+        | ({31'd0, reri_lo} << soc_pkg::RERI_LO_SRC) | ({31'd0, reri_hi} << soc_pkg::RERI_HI_SRC);
     let plic_addr : logic<25> = if plic_wen_w ? bus_dramw_addr[24:0] : bus_dramr_addr[24:0];
     var imsic_wen : logic              ;
     if AIA :g_aplic {
@@ -1811,6 +1874,9 @@ pub module heliodor_soc_smp #(
         i_wdata  : bus_dram_wdata[bus_dramw_addr[5:3]]               ,
         i_wstrb  : ext_wstrb                                         ,
         o_err    : o_mmio_err                                        ,
+        o_ras    : mm_ras                                            ,
+        o_ras_addr: mm_ras_addr                                      ,
+        o_ras_resp: mm_ras_resp                                      ,
         o_arvalid: o_mmio_arvalid                                    ,
         i_arready: i_mmio_arready                                    ,
         o_araddr : o_mmio_araddr                                     ,
@@ -1835,6 +1901,103 @@ pub module heliodor_soc_smp #(
     assign o_mmio_arprot = 3'd0;
     assign o_mmio_awprot = 3'd0;
 
+    // RERI error banks. AXI errors are interconnect protocol errors (ec 22;
+    // 23 for a protocol fault of the slave): a read error is deferred to the
+    // access it faults (UED), a write error reaches no one (UEC). One report
+    // per record and cycle, the most severe.
+    if RERI_EN :g_reri {
+        var mem_err : soc_pkg::RasErr [soc_pkg::RERI_MEM_RECS];
+        var mem_sig : logic<3>                               ;
+        var mem_rd  : logic<64>                              ;
+        var hart_sig: logic<3>        [N_HARTS]              ;
+        var hart_rd : logic<64>       [N_HARTS]              ;
+        let rpage   : logic<4>                               = bus_dramr_addr[15:12];
+        let wpage   : logic<4>                               = bus_dramw_addr[15:12];
+        always_comb {
+            for r in 0..soc_pkg::RERI_MEM_RECS {
+                mem_err[r] = 0 as soc_pkg::RasErr;
+            }
+            if mc_ras_p {
+                mem_err[1].valid = 1'b1;
+                mem_err[1].sev   = soc_pkg::RAS_UEC;
+                mem_err[1].ec    = 8'd23;
+            } else if mc_ras_b || mc_ras_r {
+                mem_err[1].valid = 1'b1;
+                mem_err[1].sev   = if mc_ras_b ? soc_pkg::RAS_UEC : soc_pkg::RAS_UED;
+                mem_err[1].ec    = 8'd22;
+                mem_err[1].tt    = if mc_ras_b ? 3'd5 : 3'd4;
+                mem_err[1].av    = 1'b1;
+                mem_err[1].addr  = (if mc_ras_b ? mc_ras_baddr : mc_ras_raddr) as 64;
+                mem_err[1].iv    = 1'b1;
+                mem_err[1].info  = {62'd0, (if mc_ras_b ? mc_ras_bresp : mc_ras_rresp)};
+            }
+            if mm_ras != 2'b00 {
+                mem_err[2].valid = 1'b1;
+                mem_err[2].sev   = if mm_ras[1] ? soc_pkg::RAS_UEC : soc_pkg::RAS_UED;
+                mem_err[2].ec    = 8'd22;
+                mem_err[2].tt    = if mm_ras[1] ? 3'd5 : 3'd4;
+                mem_err[2].av    = 1'b1;
+                mem_err[2].addr  = mm_ras_addr as 64;
+                mem_err[2].iv    = 1'b1;
+                mem_err[2].info  = {62'd0, mm_ras_resp};
+            }
+        }
+        inst u_reri_mem: reri_bank #(
+            RECS   : soc_pkg::RERI_MEM_RECS,
+            INST_ID: 0                     ,
+        ) (
+            clk                                         ,
+            rst    : sys_rst                            ,
+            i_wen  : reri_wen_w && wpage == 4'd0        ,
+            i_waddr: bus_dramw_addr[11:0]               ,
+            i_wdata: bus_dram_wdata[bus_dramw_addr[5:3]],
+            i_wstrb: reri_wstrb                         ,
+            i_raddr: bus_dramr_addr[11:0]               ,
+            o_rdata: mem_rd                             ,
+            i_err  : mem_err                            ,
+            i_time : clint_mtime                        ,
+            o_sig  : mem_sig                            ,
+        );
+        for h in 0..N_HARTS :g_hart {
+            var errs: soc_pkg::RasErr [soc_pkg::RERI_HART_RECS];
+            assign errs = '{default: 0 as soc_pkg::RasErr};
+            inst u_reri: reri_bank #(
+                RECS   : soc_pkg::RERI_HART_RECS,
+                INST_ID: h + 1                  ,
+            ) (
+                clk                                         ,
+                rst    : sys_rst                            ,
+                i_wen  : reri_wen_w && wpage == (h + 1) as 4,
+                i_waddr: bus_dramw_addr[11:0]               ,
+                i_wdata: bus_dram_wdata[bus_dramw_addr[5:3]],
+                i_wstrb: reri_wstrb                         ,
+                i_raddr: bus_dramr_addr[11:0]               ,
+                o_rdata: hart_rd[h]                         ,
+                i_err  : errs                               ,
+                i_time : clint_mtime                        ,
+                o_sig  : hart_sig[h]                        ,
+            );
+            assign reri_nmi[h] = RNMI_EN && (hart_sig[h][1] || (h == 0 && mem_sig[1]));
+        }
+        always_comb {
+            reri_rdata = if rpage == 4'd0 ? mem_rd : 64'd0;
+            reri_lo    = mem_sig[0];
+            reri_hi    = mem_sig[2] || (!RNMI_EN && mem_sig[1]);
+            for h in 0..N_HARTS {
+                if rpage == (h + 1) as 4 {
+                    reri_rdata = hart_rd[h];
+                }
+                reri_lo = reri_lo || hart_sig[h][0];
+                reri_hi = reri_hi || hart_sig[h][2] || (!RNMI_EN && hart_sig[h][1]);
+            }
+        }
+    } else {
+        assign reri_rdata = 64'd0;
+        assign reri_lo    = 1'b0;
+        assign reri_hi    = 1'b0;
+        assign reri_nmi   = '0;
+    }
+
     var uart_wr_n: logic<32>;
     always_ff (clk, sys_rst) {
         if_reset {
@@ -1847,8 +2010,8 @@ pub module heliodor_soc_smp #(
     // Device-side access observation. The enables are hart-exclusive (only
     // the granted hart's are set), so the AND-OR over harts selects it; the
     // strobes come from the hart because the bus zeroes them outside DRAM.
-    let io_ren  : logic     = clint_ren_w || uart_ren_w || plic_ren_w || dma_ren_w || mmu_ren_w;
-    let io_wen  : logic     = clint_wen_w || uart_wen_w || plic_wen_w || dma_wen_w || mmu_wen_w;
+    let io_ren  : logic     = clint_ren_w || uart_ren_w || plic_ren_w || dma_ren_w || mmu_ren_w || reri_ren_w;
+    let io_wen  : logic     = clint_wen_w || uart_wen_w || plic_wen_w || dma_wen_w || mmu_wen_w || reri_wen_w;
     let io_rdat : logic<64> = if clint_ren_w ?
         clint_rdata
     : if plic_ren_w ?
@@ -1857,6 +2020,8 @@ pub module heliodor_soc_smp #(
         dma_rdata
     : if mmu_ren_w ?
         mmu_rdata
+    : if reri_ren_w ?
+        reri_rdata
     :
         {56'd0, uart_rdata} << {bus_dramr_addr[2:0], 3'd0}
     ;
@@ -1868,10 +2033,10 @@ pub module heliodor_soc_smp #(
         io_whart = 3'd0;
         io_wstrb = 8'd0;
         for h in 0..N_HARTS {
-            if c_dmem_ren[h] && (in_clint[h] || in_uart[h] || in_plic[h] || in_dma[h] || in_iommu[h]) {
+            if c_dmem_ren[h] && (in_clint[h] || in_uart[h] || in_plic[h] || in_dma[h] || in_iommu[h] || in_reri[h]) {
                 io_rhart = io_rhart | (h as 3);
             }
-            if c_dmem_wen[h] && (in_clint_w[h] || in_uart_w[h] || in_plic_w[h] || in_dma_w[h] || in_iommu_w[h]) {
+            if c_dmem_wen[h] && (in_clint_w[h] || in_uart_w[h] || in_plic_w[h] || in_dma_w[h] || in_iommu_w[h] || in_reri_w[h]) {
                 io_whart = io_whart | (h as 3);
                 io_wstrb = io_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
             }
@@ -2036,6 +2201,8 @@ pub module heliodor_soc_smp #(
             dma_rdata
         : if in_iommu[h] ?
             mmu_rdata
+        : if in_reri[h] ?
+            reri_rdata
         : if in_imsic[h] ?
             64'd0
         : if in_dm[h] ?
@@ -2059,7 +2226,7 @@ pub module heliodor_soc_smp #(
     }
 
     // N cores; the loop index is the hart ID.
-    let rnmi: logic<N_HARTS> = if RNMI_EN ? i_rnmi : 0;
+    let rnmi: logic<N_HARTS> = if RNMI_EN ? i_rnmi | reri_nmi : 0;
 
     for h in 0..N_HARTS :gen_core {
         var core_wdata: logic<64> [8];

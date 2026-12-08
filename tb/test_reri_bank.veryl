@@ -1,0 +1,208 @@
+// reri_bank unit test: the overwrite rules with reports of each class and
+// priority (mo, rdip, sticky class bits), the corrected-error counter
+// (cece, cec, the ceco overflow signal), sinv gated by rdip, status_i
+// writes refused while v is 1, the signal selects and their release on
+// invalidation, and valid_summary.
+module test_reri_bank_harness (
+    clk   : input  clock,
+    rst   : input  reset,
+    o_pass: output logic,
+    o_done: output logic,
+) {
+    var tc: logic<8>;
+    always_ff {
+        if_reset {
+            tc = 8'd0;
+        } else if tc != 8'hff {
+            tc = tc + 8'd1;
+        }
+    }
+
+    var wen  : logic                         ;
+    var waddr: logic<12>                     ;
+    var wdata: logic<64>                     ;
+    var raddr: logic<12>                     ;
+    var rdata: logic<64>                     ;
+    var errs : soc_pkg::RasErr [2]           ;
+    var sig  : logic<3>                      ;
+    let now  : logic<64>       = {56'd0, tc} + 64'd1000;
+
+    inst dut: reri_bank #(
+        RECS   : 2,
+        INST_ID: 7,
+    ) (
+        clk             ,
+        rst             ,
+        i_wen  : wen    ,
+        i_waddr: waddr  ,
+        i_wdata: wdata  ,
+        i_wstrb: 8'hff  ,
+        i_raddr: raddr  ,
+        o_rdata: rdata  ,
+        i_err  : errs   ,
+        i_time : now    ,
+        o_sig  : sig    ,
+    );
+
+    function rep (
+        sev : input logic<2> ,
+        pri : input logic<2> ,
+        addr: input logic<64>,
+    ) -> soc_pkg::RasErr {
+        var e: soc_pkg::RasErr;
+        e       = 0 as soc_pkg::RasErr;
+        e.valid = 1'b1;
+        e.sev   = sev;
+        e.pri   = pri;
+        e.ec    = 8'd3;
+        e.av    = 1'b1;
+        e.addr  = addr;
+        return e;
+    }
+
+    const CTL : logic<12> = 12'h040;
+    const ST  : logic<12> = 12'h048;
+    const ADDR: logic<12> = 12'h050;
+    const TS  : logic<12> = 12'h068;
+    // ELSE, CECE, CES = 1; SINV; SRDP
+    const C_CNT: logic<64> = 64'h7;
+    const SINV : logic<64> = 64'h1 << 48;
+    const SRDP : logic<64> = 64'h1 << 49;
+    // ec 3, SPA, TSV
+    const S_FIX: logic<64> = 64'h0302_1000;
+
+    always_comb {
+        wen     = 1'b0;
+        waddr   = 12'h0;
+        wdata   = 64'd0;
+        raddr   = ST;
+        errs[0] = 0 as soc_pkg::RasErr;
+        errs[1] = 0 as soc_pkg::RasErr;
+        case tc {
+            8'd2: {
+                wen   = 1'b1;
+                waddr = CTL;
+                wdata = C_CNT;
+            }
+            8'd3 : errs[0] = rep(soc_pkg::RAS_CE, 2'd1, 64'h100);
+            8'd5 : errs[0] = rep(soc_pkg::RAS_CE, 2'd2, 64'h200);
+            8'd7 : raddr = ADDR;
+            8'd8 : errs[0] = rep(soc_pkg::RAS_CE, 2'd1, 64'h300);
+            8'd10: raddr = ADDR;
+            8'd11: {
+                wen   = 1'b1;
+                waddr = ST;
+                wdata = 64'hfffe << 48;
+            }
+            8'd12: {
+                wen   = 1'b1;
+                waddr = CTL;
+                wdata = C_CNT | SINV;
+            }
+            8'd14: {
+                wen   = 1'b1;
+                waddr = CTL;
+                wdata = C_CNT | SINV | SRDP;
+            }
+            8'd15: {
+                wen   = 1'b1;
+                waddr = ST;
+                wdata = 64'hfffe << 48;
+            }
+            8'd17: errs[0] = rep(soc_pkg::RAS_CE, 2'd0, 64'h400);
+            8'd19: errs[0] = rep(soc_pkg::RAS_CE, 2'd0, 64'h500);
+            8'd21: errs[0] = rep(soc_pkg::RAS_UED, 2'd0, 64'h600);
+            8'd23: {
+                wen   = 1'b1;
+                waddr = CTL;
+                wdata = C_CNT | (64'h2 << 6);
+            }
+            8'd24: {
+                errs[0] = rep(soc_pkg::RAS_UEC, 2'd0, 64'h700);
+                errs[1] = rep(soc_pkg::RAS_UED, 2'd3, 64'h800);
+            }
+            8'd25: raddr = 12'h010;
+            8'd26: raddr = TS;
+            8'd28: {
+                wen   = 1'b1;
+                waddr = CTL;
+                wdata = SINV | SRDP;
+            }
+            8'd30: raddr = 12'h088;
+            8'd31: raddr = 12'h008;
+            default: {}
+        }
+    }
+
+    var ok: logic;
+    always_comb {
+        ok = 1'b1;
+        case tc {
+            // logged with rdip; a counted CE does not signal
+            8'd4: ok = rdata == ((64'h1 << 48) | S_FIX | 64'h80_0013) && sig == 3'b000;
+            // same class, higher pri: overwritten, mo set, rdip cleared
+            8'd6: ok = rdata == ((64'h2 << 48) | S_FIX | 64'h63);
+            8'd7: ok = rdata == 64'h200;
+            // lower pri: counted, not overwritten
+            8'd9 : ok = rdata == ((64'h3 << 48) | S_FIX | 64'h63);
+            8'd10: ok = rdata == 64'h200;
+            // a status_i write and a sinv without rdip leave the record
+            8'd13: ok = rdata == ((64'h3 << 48) | S_FIX | 64'h63);
+            // srdp and sinv together invalidate; status_i is written
+            8'd16: ok = rdata == ((64'hfffe << 48) | (64'h1 << 23));
+            8'd18: ok = rdata == ((64'hffff << 48) | S_FIX | 64'h80_0003) && sig == 3'b000;
+            // the overflow sets ceco and raises ces (low priority)
+            8'd20: ok = rdata == ((64'h0 << 48) | S_FIX | 64'h20_0043) && sig == 3'b001;
+            // a UED overwrites a CE: ce sticky, mo cleared, cec kept
+            8'd22: ok = rdata == (S_FIX | 64'h20_0007) && sig == 3'b001;
+            // a UEC with uecs = 2: the high-priority signal
+            8'd25: ok = rdata == 64'h7 && sig == 3'b011;
+            8'd26: ok = rdata == 64'd1024;
+            8'd27: ok = rdata == (S_FIX | 64'h20_000f);
+            // invalidation releases the record's signals
+            8'd29: ok = rdata == (S_FIX | 64'ha0_000e) && sig == 3'b000;
+            8'd30: ok = rdata == (S_FIX | 64'h80_0035);
+            8'd31: ok = rdata == {8'h01, 32'd0, 2'd0, 6'd2, 16'd7};
+            default: {}
+        }
+    }
+
+    var failed: logic;
+    always_ff {
+        if_reset {
+            failed = 1'b0;
+        } else if !ok {
+            failed = 1'b1;
+            $display("test_reri_bank: mismatch at tc=%d rdata=%h sig=%b", tc, rdata, sig);
+        }
+    }
+    assign o_done = tc == 8'd40;
+    assign o_pass = !failed;
+}
+
+#[test(test_reri_bank)]
+module test_reri_bank {
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+    var pass: logic;
+    var done: logic;
+    inst h: test_reri_bank_harness (
+        clk           ,
+        rst           ,
+        o_pass: pass  ,
+        o_done: done  ,
+    );
+    initial {
+        rst.assert(clk);
+        for _i in 0..100 {
+            clk.next(1);
+            if done {
+                break;
+            }
+        }
+        clk.next(1);
+        $display("test_reri_bank: pass=%b", pass);
+        $assert(pass, "test_reri_bank: fail");
+        $finish();
+    }
+}

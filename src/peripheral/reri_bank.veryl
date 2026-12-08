@@ -1,0 +1,258 @@
+/// One error bank of the RISC-V RAS Error-record Register Interface (RERI
+/// 1.0) in a 4 KiB page: the 64-byte header (vendor_n_imp_id, bank_info,
+/// valid_summary) and RECS error records of 64 bytes each from offset 64.
+/// Registers are 64-bit with byte strobes; reserved offsets read 0.
+///
+/// # Owns
+///
+/// - record r logs the reports of i_err[r] while control_i.else is 1, by
+///   the spec's overwrite rules (severity, then pri; sticky class bits; mo;
+///   rdip). A logged report sets tsv with i_time as the timestamp
+/// - a CE with control_i.cece counts in cec (ceco on overflow) and signals
+///   only through the overflow
+/// - control_i.eid counts down one per cycle; reaching 0 makes an invalid
+///   record valid (and sets rdip) and signals the class held in status_i
+/// - o_sig: [0] the low-priority, [1] the high-priority and [2] the
+///   platform-specific RAS signal, each the OR of the records' latched
+///   requests (select 1, 2 and 3 of ces, ueds and uecs)
+///
+/// # Rationale
+///
+/// - a request stays latched until software acknowledges the record (sinv
+///   clearing v, or an accepted status_i write), so the signal can be a
+///   level that an RNMI taken later still sees
+/// - software writes to status_i, addr_info_i, info_i, suppl_info_i and
+///   timestamp_i are taken only while v is 0 (they set up an injected
+///   record) and lose to a report logged in the same cycle; v and rdip are
+///   not written directly
+/// - an injection signals even with cece set: it is a synthesized record,
+///   not a counted error. It needs else for the signal, not for v
+pub module reri_bank #(
+    param RECS   : u32 = 1,
+    param INST_ID: u32 = 0,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    i_wen  : input  logic    ,
+    i_waddr: input  logic<12>,
+    i_wdata: input  logic<64>,
+    i_wstrb: input  logic<8> ,
+    i_raddr: input  logic<12>,
+    o_rdata: output logic<64>,
+
+    i_err : input  soc_pkg::RasErr [RECS],
+    i_time: input  logic<64>             ,
+    o_sig : output logic<3>              ,
+) {
+    // Writable bits: control_i else, cece, ces, ueds, uecs and eid; status_i
+    // every defined field but v and rdip.
+    const CTL_W: logic<64> = 64'h0000_ffff_0000_00ff;
+    const ST_W : logic<64> = 64'hffff_0000_ff33_fffe;
+
+    // Severity: 3 UEC, 2 UED, 1 CE, 0 an informational record.
+    function sev_of (
+        s: input logic<64>,
+    ) -> logic<2> {
+        return if s[3] ? 2'd3 : if s[2] ? 2'd2 : if s[1] ? 2'd1 : 2'd0;
+    }
+
+    // The latched request of a signalling select.
+    function sig_of (
+        sel: input logic<2>,
+    ) -> logic<3> {
+        return if sel == 2'd1 ? 3'b001 : if sel == 2'd2 ? 3'b010 : if sel == 2'd3 ? 3'b100 : 3'b000;
+    }
+
+    var wmask: logic<64>;
+    always_comb {
+        for b in 0..8 {
+            wmask[b step 8] = {i_wstrb[b] repeat 8};
+        }
+    }
+    let widx: logic<9> = i_waddr[11:3];
+    let ridx: logic<9> = i_raddr[11:3];
+
+    var rd_rec: logic<64> [RECS * 6];
+    var sig_rec: logic<3> [RECS];
+    var v_rec  : logic<63>;
+
+    for r in 0..RECS :g_rec {
+        var ctl_q : logic<64>;
+        var st_q  : logic<64>;
+        var addr_q: logic<64>;
+        var info_q: logic<64>;
+        var sup_q : logic<64>;
+        var ts_q  : logic<64>;
+        var pend_q: logic<3> ;
+
+        var ctl_n : logic<64>;
+        var st_n  : logic<64>;
+        var addr_n: logic<64>;
+        var info_n: logic<64>;
+        var sup_n : logic<64>;
+        var ts_n  : logic<64>;
+        var pend_n: logic<3> ;
+        var ovw   : logic    ;
+
+        let wsel : logic    = i_wen && widx[8:3] == (r + 1) as 6;
+        let wreg : logic<3> = widx[2:0];
+        let hw   : logic    = i_err[r].valid && ctl_q[0];
+        let nsev : logic<2> = if i_err[r].sev == soc_pkg::RAS_UEC ? 2'd3 : if i_err[r].sev == soc_pkg::RAS_UED ? 2'd2 : 2'd1;
+        let eid_w: logic    = wsel && wreg == 3'd0 && i_wstrb[5:4] != 2'b00;
+
+        always_comb {
+            ctl_n  = ctl_q;
+            st_n   = st_q;
+            addr_n = addr_q;
+            info_n = info_q;
+            sup_n  = sup_q;
+            ts_n   = ts_q;
+            pend_n = pend_q;
+
+            // Software. srdp is applied before sinv, so both together set
+            // rdip and clear v.
+            if wsel && wreg == 3'd0 {
+                ctl_n = (ctl_q & ~(wmask & CTL_W)) | (i_wdata & wmask & CTL_W);
+                if wmask[49] && i_wdata[49] {
+                    st_n[23] = 1'b1;
+                }
+                if wmask[48] && i_wdata[48] && st_n[23] && st_n[0] {
+                    st_n[0] = 1'b0;
+                    pend_n  = 3'b000;
+                }
+            }
+            if wsel && !st_q[0] && !hw {
+                case wreg {
+                    3'd1: {
+                        st_n   = (st_q & ~(wmask & ST_W)) | (i_wdata & wmask & ST_W);
+                        pend_n = 3'b000;
+                    }
+                    3'd2   : addr_n = (addr_q & ~wmask) | (i_wdata & wmask);
+                    3'd3   : info_n = (info_q & ~wmask) | (i_wdata & wmask);
+                    3'd4   : sup_n  = (sup_q & ~wmask) | (i_wdata & wmask);
+                    3'd5   : ts_n   = (ts_q & ~wmask) | (i_wdata & wmask);
+                    default: {}
+                }
+            }
+
+            // A hardware report.
+            ovw = 1'b0;
+            if hw {
+                if st_n[0] {
+                    if nsev >: sev_of(st_n) {
+                        st_n[6] = 1'b0;
+                        ovw     = 1'b1;
+                    } else if nsev == sev_of(st_n) {
+                        st_n[6] = 1'b1;
+                        if i_err[r].pri >: st_n[5:4] {
+                            ovw = 1'b1;
+                        }
+                    }
+                    st_n[23] = 1'b0;
+                    st_n[3]  = st_n[3] | (nsev == 2'd3);
+                    st_n[2]  = st_n[2] | (nsev == 2'd2);
+                    st_n[1]  = st_n[1] | (nsev == 2'd1);
+                } else {
+                    st_n[23] = 1'b1;
+                    st_n[3]  = nsev == 2'd3;
+                    st_n[2]  = nsev == 2'd2;
+                    st_n[1]  = nsev == 2'd1;
+                    st_n[6]  = 1'b0;
+                    ovw      = 1'b1;
+                }
+                if ovw {
+                    st_n[0]     = 1'b1;
+                    st_n[5:4]   = i_err[r].pri;
+                    st_n[7]     = i_err[r].c;
+                    st_n[10:8]  = i_err[r].tt;
+                    st_n[11]    = i_err[r].iv;
+                    st_n[15:12] = {3'd0, i_err[r].av};
+                    st_n[16]    = 1'b0;
+                    st_n[17]    = 1'b1;
+                    st_n[20]    = 1'b0;
+                    st_n[31:24] = i_err[r].ec;
+                    addr_n      = i_err[r].addr;
+                    info_n      = i_err[r].info;
+                    ts_n        = i_time;
+                }
+                if nsev == 2'd1 && ctl_n[1] {
+                    if st_n[63:48] == 16'hffff && !st_n[21] {
+                        st_n[21] = 1'b1;
+                        pend_n   = pend_n | sig_of(ctl_n[3:2]);
+                    }
+                    st_n[63:48] = st_n[63:48] + 16'd1;
+                } else {
+                    pend_n = pend_n | sig_of(if nsev == 2'd3 ? ctl_n[7:6] : if nsev == 2'd2 ? ctl_n[5:4] : ctl_n[3:2]);
+                }
+            }
+
+            // Injection.
+            if !eid_w && ctl_q[47:32] != 16'd0 {
+                ctl_n[47:32] = ctl_q[47:32] - 16'd1;
+                if ctl_q[47:32] == 16'd1 && !st_n[0] {
+                    st_n[0]  = 1'b1;
+                    st_n[23] = 1'b1;
+                    if ctl_n[0] {
+                        pend_n = pend_n | sig_of(if st_n[3] ? ctl_n[7:6] : if st_n[2] ? ctl_n[5:4] : ctl_n[3:2]);
+                    }
+                }
+            }
+        }
+
+        always_ff {
+            if_reset {
+                ctl_q  = 64'd1;
+                st_q   = 64'd0;
+                addr_q = 64'd0;
+                info_q = 64'd0;
+                sup_q  = 64'd0;
+                ts_q   = 64'd0;
+                pend_q = 3'b000;
+            } else {
+                ctl_q  = ctl_n;
+                st_q   = st_n;
+                addr_q = addr_n;
+                info_q = info_n;
+                sup_q  = sup_n;
+                ts_q   = ts_n;
+                pend_q = pend_n;
+            }
+        }
+
+        assign rd_rec[r * 6 + 0] = ctl_q & CTL_W;
+        assign rd_rec[r * 6 + 1] = st_q;
+        assign rd_rec[r * 6 + 2] = addr_q;
+        assign rd_rec[r * 6 + 3] = info_q;
+        assign rd_rec[r * 6 + 4] = sup_q;
+        assign rd_rec[r * 6 + 5] = ts_q;
+        assign sig_rec[r]        = pend_q;
+        assign v_rec[r]          = st_q[0];
+    }
+    if RECS <: 63 :g_vpad {
+        assign v_rec[62:RECS] = '0;
+    }
+
+    always_comb {
+        o_sig = 3'b000;
+        for r in 0..RECS {
+            o_sig = o_sig | sig_rec[r];
+        }
+    }
+
+    always_comb {
+        o_rdata = 64'd0;
+        if ridx == 9'd1 {
+            o_rdata = {8'h01, 32'd0, 2'd0, RECS as 6, INST_ID as 16};
+        } else if ridx == 9'd2 {
+            o_rdata = {v_rec, 1'b1};
+        }
+        for r in 0..RECS {
+            for k in 0..6 {
+                if ridx == ((r + 1) * 8 + k) as 9 {
+                    o_rdata = rd_rec[r * 6 + k];
+                }
+            }
+        }
+    }
+}

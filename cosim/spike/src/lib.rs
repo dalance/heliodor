@@ -1329,7 +1329,7 @@ struct SpikeCosim {
     /// Firmware ROM image at PA 0 (MAP = "boot").
     #[param(name = "ROM_HEX")]
     rom_hex: Option<String>,
-    /// Harness memory map: "arch" (default) or "boot".
+    /// Harness memory map: "arch" (default), "boot", "aia" or "ras".
     #[param(name = "MAP")]
     map: Option<String>,
     /// UDB architecture configuration spike is built from.
@@ -1414,7 +1414,7 @@ struct SpikeCosimSmp {
     /// Firmware ROM image at PA 0 (MAP = "boot").
     #[param(name = "ROM_HEX")]
     rom_hex: Option<String>,
-    /// Harness memory map: "arch" (default) or "boot".
+    /// Harness memory map: "arch" (default), "boot", "aia" or "ras".
     #[param(name = "MAP")]
     map: Option<String>,
     /// UDB architecture configuration spike is built from.

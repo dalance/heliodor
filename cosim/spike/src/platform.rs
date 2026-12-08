@@ -214,6 +214,9 @@ pub const IMSIC_S_BASE: u64 = 0x2800_0000;
 /// S and guest files take 2^ceil(log2(1 + GEILEN)) pages of the S window.
 pub const AIA_GEILEN: u64 = 1;
 
+/// The RERI error banks' window (soc_pkg::RERI_BASE), 16 pages.
+pub const RERI_BASE: u64 = 0x0304_0000;
+
 pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
     let dev = |base, size| Region { base, size, device: true };
     let mem = |base, size| Region { base, size, device: false };
@@ -236,6 +239,15 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             v.extend([dev(IMSIC_M_BASE, 0x10_0000), dev(IMSIC_S_BASE, 0x10_0000)]);
             (v, DRAM_BASE)
         }
-        _ => bail!("unknown MAP {name:?} (arch, boot or aia)"),
+        // The arch map and the RERI error banks (MAP_RAS); spike has no
+        // RERI, so the banks are a device window whose reads return the
+        // DUT's values.
+        "ras" => {
+            let mut v = vec![mem(DRAM_BASE, 4 << 20)];
+            v.extend(devices);
+            v.push(dev(RERI_BASE, 0x1_0000));
+            (v, DRAM_BASE)
+        }
+        _ => bail!("unknown MAP {name:?} (arch, boot, aia or ras)"),
     })
 }

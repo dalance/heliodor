@@ -1,18 +1,27 @@
 # RAS directed tests: rnmi.S (Smrnmi and Smdbltrp, one hart), laid out by
-# rnmi.ld with the RNMI vectors at their reset-PC offsets.
+# rnmi.ld with the RNMI vectors at their reset-PC offsets; reri.c (the RERI
+# error banks, reri.ld and reri_start.S), and reri_cosim.hex, its steps the
+# spike co-simulation can follow.
 CC      = riscv64-unknown-elf-gcc
 OBJCOPY = riscv64-unknown-elf-objcopy
 CFLAGS  = -march=rv64ima_zicsr -mabi=lp64 -nostdlib -nostartfiles -ffreestanding
+CCFLAGS = $(CFLAGS) -mcmodel=medany -O2 -fno-builtin -fno-tree-loop-distribute-patterns
 ELF2HEX = python3 ../c/bin2hex.py
 
-all: rnmi.hex
+all: rnmi.hex reri.hex reri_cosim.hex
 
 rnmi.elf: rnmi.S rnmi.ld
 	$(CC) $(CFLAGS) -T rnmi.ld -o $@ rnmi.S
 
-rnmi.hex: rnmi.elf
-	$(OBJCOPY) -O binary $< rnmi.bin
-	$(ELF2HEX) rnmi.bin $@
+reri.elf: reri.c reri_start.S reri.ld
+	$(CC) $(CCFLAGS) -T reri.ld -o $@ reri_start.S reri.c
+
+reri_cosim.elf: reri.c reri_start.S reri.ld
+	$(CC) $(CCFLAGS) -DCOSIM -T reri.ld -o $@ reri_start.S reri.c
+
+%.hex: %.elf
+	$(OBJCOPY) -O binary $< $*.bin
+	$(ELF2HEX) $*.bin $@
 
 clean:
 	rm -f *.elf *.bin *.hex
