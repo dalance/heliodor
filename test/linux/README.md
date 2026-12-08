@@ -73,8 +73,10 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
 - **AIA (`71a`)**: the 7.1 kernel already holds the IMSIC and APLIC drivers
   (`ARCH_RISCV` selects them), so `linux_dram_71a*.hex` are the `71` Image with
   the `heliodor_71a*.dts` DTBs, and `linux_boot_fw_71a.hex` is the `71` firmware
-  with `-DAIA`. The tests run them on the AIA SoC (`IRQ_ARCH` AIA,
-  `MAP_BOOT_AIA`).
+  with `-DAIA -DRNMI`. The tests run them on the AIA SoC (`IRQ_ARCH` AIA,
+  `MAP_BOOT_AIA`) with Smrnmi (`RNMI_EN`), as in the SoC's default; `71io`
+  does the same. `-DRNMI` makes every hart clear `mstatus.MDT` and set
+  `mnstatus.NMIE` first, and puts the RNMI handlers at the ROM's vectors.
 - **hart_lottery** PA changes every kernel build — `build.sh` reads it from
   `System.map` and passes `-DHART_LOTTERY_PA=` to the firmware (no manual edit).
 - **IKCONFIG**: keep `CONFIG_IKCONFIG=y` so a built `Image`'s `.config` is

@@ -815,6 +815,14 @@ sbi_hsm_hart_start:
     li   t5, 1
     blt  t3, t5, .Lhsm_skip_delay  /* target=0 only: no delay */
     li   t5, 0x80000
+#ifdef RNMI
+    /* The ROM is fetched uncached: keep the 6-byte loop inside one 8-byte
+     * block (pad only when it would cross one), or each iteration costs a
+     * second ROM read and the delay doubles. Only this build places the
+     * padding itself: a relaxed build leaves alignment to the linker, which
+     * ignores the limit, and its loop already sits inside one block. */
+    .p2align 3, , 4
+#endif
 .Lhsm_delay_loop:
     addi t5, t5, -1
     bnez t5, .Lhsm_delay_loop

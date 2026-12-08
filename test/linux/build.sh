@@ -10,7 +10,7 @@
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
 # (gitignored — fetch the matching kernel version there yourself; versions:
 #  515→v5.15, 66→v6.6, 71→v7.1, 71v→v7.1 + CONFIG_RISCV_ISA_V, 71a→v7.1 on
-#  the AIA platform: the 71 kernel, an AIA DTB and the -DAIA firmware,
+#  the AIA platform: the 71 kernel, an AIA DTB and the -DAIA -DRNMI firmware,
 #  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine: the 71v
 #  config without V plus configs/heliodor_kernel_71io.frag, the
 #  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
@@ -32,8 +32,8 @@ case "$variant" in
   66)  ksrc=v6.6;  dts=heliodor_66.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="";                          dtb_addr=0x80300000 ;;
   71)  ksrc=v7.1;  dts=heliodor_71.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
-  71a) ksrc=v7.1;  dts=heliodor_71a.dts; init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA"; dtb_addr=0x80300000 ;;
-  71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DDMA_M_PAGE=0x10011000"; dtb_addr=0x80300000
+  71a) ksrc=v7.1;  dts=heliodor_71a.dts; init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DRNMI"; dtb_addr=0x80300000 ;;
+  71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DDMA_M_PAGE=0x10011000 -DRNMI"; dtb_addr=0x80300000
         base_snap=heliodor_kernel_71v.config; extra_dts="heliodor_71io_2hart.dts:71io_2hart" ;;
   *)   echo "unknown variant '$variant'"; exit 1 ;;
 esac
