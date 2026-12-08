@@ -846,6 +846,81 @@ timing:
 
 残したこと: N=4 は手順 5 の後に回す。`ECC_EN` 1 の長いゲート (手順 6)。op を落とすことを直接に確かめるテスト (tag の誤りで偽のヒットを起こす配置)、tag の検査を x の後ろの段に移すかどうか (Phase 18 の合成を見て)。
 
+#### 手順 5 の設計と結果 (2026-12-08)
+
+構成:
+
+- 手順 3 の `ECC_EN` をそのまま使う。0 なら data の行は今の 64 ビット、検査、訂正、毒、merge buffer、修理の書き込み、ECC action の回路は `dcache` の generate (`g_ecc`) と `dcache_data`、`dcache_tags` の generate の中にあって定数で畳まれる (tag の読み手、clr の port の数も `ECC_EN` のときだけ 1 つ増える)。`dcache` の外へ出る線は、0 のときは今の値をそのまま通すか定数 0。
+- 符号は SECDED (72, 64) (`ecc_pkg`): dword ごとに Hamming の検査ビット 7 つと全体のパリティ 1 ビット。各データビットの列は手順 4 と同じく 3 から上の 2 のべきでない整数 (3〜71)。data の SRAM は論理的な形 (64 ビットの sub-bank を回転して置く形) のまま、行を 72 ビットにした。書き込み許可は 9 バイト (検査のバイトは dword を書くたびに書く)。
+- `ECC_EN` が 1 のとき、配列への書き込みは全て dword 単位 (8 バイト全てと検査のバイト) になる。fill の拍と dword を全部書く store はそのまま、dword の一部だけを書く store (drain の merge、STORE_EXCL、STORE_WT の hit) は read-modify-write になる (下)。
+
+load の検査 (V 段):
+
+- port の読みは V 段で、応答の選択と並行に、要求の使う dword (1 つか 2 つ) を復号する。HIT になるはずの応答に誤りがあれば、応答を RETRY に変える (新しい `RetryReason::ECC`)。`o_vhit` (mem_pipe の推測の wake を V で確かめる線) は検査を待たない。誤りのときは mem_pipe が R で wake を取り消す (`o_cancel` に、V で確かめた wake の応答が R で ECC か POISON の RETRY だったときの項を足した)。復号の XOR の木は `resp_q` (フロップ) の前に入るだけで、`o_vhit` と load の値の経路には入らない。
+- 訂正できる誤り: 直した dword を修理の書き込みの register に入れ (空いていれば、1 つ)、次のサイクルから、その bank を fill の拍が取らないサイクルに書く。他の書き込み (STORE_WT、STORE_EXCL、drain の merge) はその bank を避ける。V 段かそれ以降にその way へ書き込みや無効化があれば修理はやめる (古い語で上書きしない)。load は再発行で直った語を読む。修理が間に合わなければもう一度 RETRY(ECC) になる。CE (ec 3、tt 4、line の PA) を報告する。
+- 訂正できない誤り: line と tt を ECC action の register に入れ、次のサイクルに専用の tag の読み手 (`TC_E`) でその line を引き直して動く。clean (dirty でない) なら line を落とし (clr、clean な victim と同じ departure を ev1 に出す)、CE (ec 3、取り直しで回復したので訂正済み、手順 3 のパリティと同じ扱い) を報告する。再発行はミスして取り直す。dirty なら line に毒の印を付け (`dcache_tags` の way ごとのフロップ `pz`、設置と clr で消える)、UED (ec 3) を報告する。line が無ければ何もしない。ev1 を launch か drain の write-through が使うサイクルは待つ。action のある line への merge と STORE_EXCL はそのサイクル待たせる (clean の判定と dirty にする書き込みが重ならないように)。dirty かどうかを A 段の読みで決めず、action のサイクルに引き直すのは、A と V の間に merge が line を dirty にしうるからである。
+- 毒の line への hit は RETRY(`RetryReason::POISON`) になる (`pz` は A 段の tag の読みと一緒に読んで V で使うので、フロップから)。毒は line 単位 (§7.1 の決定どおり、line の他の dword を読んでも毒)。
+
+毒を受け取る側 (precise な例外、cause 19):
+
+- 通常の load: mem_pipe は POISON の応答を verdict の `hwerr` にし、lq はその entry の `xexc` に cause 19 の例外を入れる。再発行は lookup の代わりにそれを取る (§4.8.2 のバスエラーの access fault と同じ仕組み)。mtval は access fault と同じく VA (TvSel::VAL)。
+- ベクタの load (VU の pass): `VuMemKind::FAULT` で cause 19。
+- AMO と LR (atomic_unit の LOAD_EXCL): バスエラーと同じく書く前に op を終え、cause 19。
+- ページの walk (ptw の PTE の読み、A/D の読み): walk を ACCESS で終え、原因を cause 19 にする (`w_hwe_q`)。命令の取り込みの walk なら命令の hardware error になる。
+
+コアの外へ出るとき (writeback の capture):
+
+- 書き戻しの capture (victim、probe、cbo.clean と cbo.flush、DMA や他の hart への供給はどれも probe か victim の capture を通る) は、A + 1 の 8 dword を復号して直してから書き戻しの buffer に入れる。訂正できれば CE (ec 3、tt 6)。訂正できない dword があるか、line に毒の印があれば、封じ込められないので UEC (ec 26「deferred error pass-through not supported」、tt 7 implicit write、line の PA) を報告する。RNMI は手順 2、4 と同じく RERI の uecs = 2 で選ぶ (hart のバンクなので、その hart の RNMI)。データはそのまま (直せない dword は読んだ値のまま) 書き戻す。L2、mem_ctrl、DMA、AXI に毒のビットは足していない。
+- 毒の line が全部を書く drain (cbo.zero など) で write-through されて落ちるときは、毒のデータは外へ出ないので報告しない。
+
+部分書き込みの read-modify-write (merge buffer):
+
+- 計画は「64 ビットに満たない store は SB のドレインで読み、合わせ、検査ビットを作って書く」。drain だけでなく STORE_EXCL (SC、AMO の書き) と STORE_WT の hit (A/D の書き、I/O の store) も部分書き込みなので、3 つに共通の merge buffer を 1 つ置いた: 1 つの line (set と way) の 8 dword の写しと、dword ごとの訂正できない誤りの印。
+- 部分書き込みは、その way が buffer に無ければ待ち (drain と STORE_WT は保持、STORE_EXCL は RETRY(BANK_CONFLICT) で再試行)、buffer に line を読む要求を出す (STORE_EXCL、STORE_WT、drain の順)。読みは capture と同じく全ての bank をそのサイクル取り (port の読みは PREEMPTED)、A + 1 に復号して直した値を入れる。書き込みの側は A + 2 から buffer の値と合わせ、検査ビットを作って dword を書く。
+- buffer はその way への全ての書き込み (merge、dword を全部書く store、修理) を同じサイクルに取り込んで配列と同じ値を保つので、同じ line への続く store は読み直さない。way が落ちるか fill が書けば無効にする。読みの要求は 15 サイクル buffer を予約し、その間は他の line の読みで置き換えない (書き込みに使われたら予約を解く)。drain が続けて他の line を読んで STORE_EXCL を飢えさせないためである。
+- 読んだ line に訂正できる誤りがあれば buffer には直した値が入り、CE (ec 3、tt 5) を報告する。訂正できない誤りは load と同じく ECC action へ送る (tt 5)。action が使用中なら buffer を有効にしない (書き込みはまた読みを要求する)。clean な line は action が落とし、書き込みは RFO からやり直す。dirty な line は毒になり、訂正できない dword に一部だけ書くと、その dword は毒のまま (`ecc_pkg::POISON`: 検査ビットのうち Hamming の 2 つを反転した、必ず訂正できない誤りに読める形) で書く。dword を全部書けば普通の語になる (line の毒の印は残る)。
+- 代金 (`ECC_EN` が 1 のときだけ): 部分書き込みの line ごとに 1 回の全 bank の読み (port の読みを 1 サイクル止める) と 2 サイクルの遅れ。手順 3、4 の `test_ecc_w2` / `_w4` は ECC_EN 1 なので、27,885 → 27,887、26,913 → 26,899 サイクルになった。手順 3 では `ECC_EN` 1 でもサイクル数が変わらないと見込んだが、L1D の部分書き込みはこの読みの分だけ変わる。
+
+報告 (RERI): コアの出力 `o_ras_d` (registered、1 サイクルに 1 つ) を hart のバンクの記録 1 につないだ。重い順に、capture の UEC、毒の UED、capture の CE、clean な line を落とした CE、load の CE、buffer の読みの CE。毒を読んだ load (ec 2「corrupted data access」) は報告しない: V 段の読みは推測の load も含むので、間違った道の load が記録を作ってしまう (最初の試作で、記録を片付ける store より先に推測で走った load が記録を作るのを確かめた)。命令に結ぶ報告は例外 (cause 19) そのものとした。
+
+誤りの注入: `soc_pkg::EccInj` に `l1d` と `dbl` を足した。`boot_soc_harness` の `ECC_INJ_PA` への store の値の bit 62 が `l1d`、bit 61 が `dbl` (番地は bit 60:3)。L1D は PA の dword を構え、次にその dword を書く書き込み (fill の拍、drain の merge、STORE_EXCL、STORE_WT) がデータの bit 0 (`dbl` なら bit 0 と 1) を反転して書く。検査ビットは反転の前の値で作るので、1 ビットなら CE、2 ビットなら UE になる。注入が merge buffer の way に当たれば buffer を無効にする (写しが配列と違わないように)。
+
+テスト (`test/ras/eccl1d.c`、`reri.ld` と `reri_start.S` を共用、`ecc_harness`、`RNMI_EN` 1、報告は全て hart のバンクの記録 1):
+
+1. dirty な line の 1 ビット、load: 正しい値、CE (ec 3、tt 4、line の PA)。もう一度読んでも報告しない (修理が書けた)。
+2. dirty な line の 1 ビット、cbo.flush: 書き戻しで訂正、CE (tt 6)、DRAM から読み直した値が正しい。
+3. clean な line の 2 ビット (fill の拍に注入)、load: line を落として取り直し、正しい値、CE (tt 4)。
+4. dirty な line の 2 ビット、load: 毒、UED (ec 3、tt 4)。その load、同じ line の別の dword の load、AMO が cause 19 (mtval は番地)、追加の報告なし。
+5. 毒の line を cbo.clean: UEC (ec 26、tt 7、line の PA)、uecs = 2 で RNMI、handler が記録を片付ける。
+6. 1 ビットの dword に byte の store: buffer の読みが訂正 (CE、tt 5)、merge した値が正しい。
+7. 2 ビットの dword に byte の store: buffer の読みが見つけ、毒 (UED、tt 5)、その dword の load が cause 19。
+8. 誤りの無い buffer に byte、half、word の store を重ね、flush し、書き直す: 値が正しく、hart の記録 0 と 1、メモリ系の記録 0 に報告が無い。RNMI は 1 回。
+
+- `test_ecc_l1d_w2`、`test_ecc_l1d_w4` (既定の suite): 合格、7,311 / 6,481 サイクル。手順 4 の `test_ecc_tag_w2`、`_w4` は同じサイクル数 (3,555 / 3,179)。
+
+`ECC_EN` 1 の確かめ (commit しない木で `soc_pkg::ECC_EN` を 1 にした): `test_w2_rv64ua`、`test_w4_rv64ua`、`test_w2_rv64ui`、`test_w2_litmus_2hart`、CBO の可視性のテスト 10 本が全て合格 (fell_back 0)。CoreMark (W2) は 240,835 → 240,808 サイクル (10 回版 2,113,159 → 2,112,329、-O3 版 223,717 → 224,073): 部分書き込みの読みの代金は CoreMark では見えない程度。
+
+timing と Phase 18 への申し送り:
+
+- load の値の経路 (LD_LAT 3) には何も足していない: 復号は V 段で応答の選択と並行に行い、終点は `resp_q` の種類 (フロップ)。`o_vhit` は検査を待たない。代わりに mem_pipe の `o_cancel` (今までは registered) に、R の応答 (dcache の `resp_q`) と R の段のフロップから作る数ゲートが入る。合成で取り消しの経路 (busy table と IQ) が長ければ、R で ECC の応答を見る取り消しを 1 サイクル遅らせる (消費者を 1 つ深く取り消す) 必要がある。
+- V 段: 72 ビット × 2 の syndrome (7 段ほどの XOR) と訂正 (修理の register の前)、ECC action の register の前。どちらも終点はフロップ。
+- 書き込みの経路: fill の拍の符号化 (64 → 8 の XOR) がメモリの読みのデータ → SRAM の書きデータの間に入る。drain の merge は drain のデータと buffer の値の選択、符号化、bank の書き込みの選択が直列 (SRAM の書きデータと許可の setup)。STORE_EXCL も A 段で同じ。長ければ符号化を書き込みの手前の段に移す。
+- capture: A + 1 の復号と訂正が書き戻しの buffer (フロップ) の前に直列に入る。長ければ訂正を buffer の後ろ (書き出しの前) に移せる (書き出しは少なくとも 1 サイクル後)。
+- 面積: data の SRAM が 12.5 % 増える (64 → 72 ビット)。merge buffer 512 + 8 ビット、修理の register 約 80 ビット、ECC action の register、`pz` のフロップ (set × way、32 KiB 8 way で 512 ビット)、tag の読み手 1 つ (tag の SRAM の写しが 1 つ増える: `dcache_tags` は読み手ごとに写しを持つ)。tag の写しを足さずに済ませるなら、ECC action を drain の読み手 (`TC_W`) か victim の読み手に相乗りさせる形がある。
+
+既存のゲートの値 (`ECC_EN` 0、`1c2757b0`): 既定の試験は 904 通過、0 失敗 (新しい試験 `test_ecc_l1d_w2`、`_w4` を除く 902 件のうち 900 件は出力が手順 4 の `57c089eb` と 1 行も違わない。違う 2 件は `ECC_EN` 1 の `test_ecc_w2` / `_w4` で、上の部分書き込みの読みの分だけサイクル数が変わり、retire の hash は同じ。test_w2_、test_w4_、残りを分けて順に回した)。`veryl check` は警告ゼロ。lockstep 10,244,837 (hash 60e504ab77211f61)、`test_soc_hvlinux_aia` 14,821,653、N=2 13,793,079 (hash 780611303bce6149) で、すべて基準と同じ。いずれも fell_back 0。N=4 (`test_soc_smp_linux_boot_4hart`) と N=4 ioload (`test_soc_smp_linux_boot_4hart_ioload`) は手順 3〜5 をまとめて確かめるもので、この文書の commit の時点では走行中。
+
+仕様と計画の曖昧な点と選んだこと:
+
+- 計画は「訂正した語を書き戻してから再発行」。load は RETRY(ECC) で返し、修理は独立に書く。再発行が修理より先に来れば同じ語をもう一度直す (記録には mo が立つだけ)。
+- clean な line の訂正できない誤り (取り直しで回復) は CE とした (手順 3 のパリティで取り直す誤りと同じ)。毒にした誤りは UED、外へ出る毒は UEC。
+- 毒を読んだ命令の報告 (ec 2) はしない (上)。毒を読んだ load の mtval は VA (tval を 0 にする選択もある)。
+- 毒の line の書き戻しはデータを捨てずにそのまま書く (L2 と DRAM は毒を持てないので、どちらでも壊れたデータが残る。書けば protocol の流れを変えずに済む)。
+- RNMI は RERI の uecs の設定で選ぶ (手順 4 と同じ)。RERI の設定によらず RNMI を上げる形にはしていない。
+- PTW が毒を読んだときの例外も cause 19 にした。
+
+残したこと: N=4 と N=4 ioload の結果 (走行中)。`ECC_EN` 1 の長いゲート (手順 6)。merge buffer の読みのコストの性能の測定 (`ECC_EN` 1 の SPEC)、ECC action の tag の読み手を既存の読み手と共用するかどうか、取り消しの経路と符号化の段 (Phase 18 の合成を見て)。
+
 ## 8. M4 軽い拡張 (概要)
 
 【決定】(2026-12-08、ユーザ) M3 の後に、実装の軽い拡張をまとめて入れ、既定で on にする。
