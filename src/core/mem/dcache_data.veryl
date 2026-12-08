@@ -16,8 +16,12 @@
 ///   cycle (a bank holds 8 / DC_NB <= DC_WAYS positions of a line)
 /// - the rotation keeps the arrays deep and narrow, where a row of all the
 ///   ways of a set (up to 1024 bits by 64) would not suit an SRAM macro
+/// - with ECC_EN a row is 72 bits, the dword and its SECDED check byte
+///   (ecc_pkg); every write is then of whole dwords with their check bytes,
+///   and a repair write (i_fx) takes a bank after the fill beat
 pub module dcache_data::<CFG: core_cfg> #(
-    param INDEX_W: u32 = 6,
+    param INDEX_W: u32 = 6   ,
+    param ECC_EN : bit = 1'b0,
 ) (
     clk: input clock,
     rst: input reset,
@@ -51,9 +55,13 @@ pub module dcache_data::<CFG: core_cfg> #(
     i_v_way : input  logic<$clog2(CFG::DC_WAYS)>   [CFG::MEM_W],
     /// See i_v_dw.
     o_v_data: output logic<128> [CFG::MEM_W],
+    /// ECC_EN: the check bytes of o_v_data
+    o_v_chk : output logic<16>  [CFG::MEM_W],
     /// In A + 1 of a capture, the eight dwords of the
     /// captured way
     o_cap_data: output logic<64> [8],
+    /// ECC_EN: the check bytes of o_cap_data
+    o_cap_chk : output logic<8>  [8],
 
     /// The writes of this cycle (fill beat,
     /// write-through merge, exclusive merge, drain merge), at most
@@ -68,6 +76,8 @@ pub module dcache_data::<CFG: core_cfg> #(
     i_beat_way : input logic<$clog2(CFG::DC_WAYS)>       ,
     /// See i_beat_v.
     i_beat_data: input logic<64>      ,
+    /// ECC_EN: the check bytes of the writes
+    i_beat_chk : input logic<8>        = '0,
 
     /// See i_beat_v.
     i_wt_v    : input logic          ,
@@ -81,6 +91,8 @@ pub module dcache_data::<CFG: core_cfg> #(
     i_wt_mask : input logic<16>      ,
     /// See i_beat_v.
     i_wt_wdata: input logic<128>     ,
+    /// See i_beat_chk.
+    i_wt_chk  : input logic<16>       = '0,
 
     /// See i_beat_v.
     i_sx_v    : input logic          ,
@@ -94,6 +106,8 @@ pub module dcache_data::<CFG: core_cfg> #(
     i_sx_mask : input logic<16>      ,
     /// See i_beat_v.
     i_sx_wdata: input logic<128>     ,
+    /// See i_beat_chk.
+    i_sx_chk  : input logic<16>       = '0,
 
     /// See i_beat_v.
     i_dr_v   : input logic             ,
@@ -105,6 +119,22 @@ pub module dcache_data::<CFG: core_cfg> #(
     i_dr_data: input logic<64>      [8],
     /// See i_beat_v.
     i_dr_strb: input logic<8>       [8],
+    /// See i_beat_chk.
+    i_dr_chk : input logic<8>       [8],
+
+    /// ECC_EN: a corrected dword written back; the
+    /// other writes keep off its bank
+    i_fx_v   : input logic                         = 1'b0,
+    /// See i_fx_v.
+    i_fx_set : input logic<INDEX_W>                = '0  ,
+    /// See i_fx_v.
+    i_fx_dw  : input logic<3>                      = '0  ,
+    /// See i_fx_v.
+    i_fx_way : input logic<$clog2(CFG::DC_WAYS)>   = '0  ,
+    /// See i_fx_v.
+    i_fx_data: input logic<64>                     = '0  ,
+    /// See i_fx_v.
+    i_fx_chk : input logic<8>                      = '0  ,
 
     /// Two writes on one bank this cycle (checker input)
     o_wconf: output logic,
@@ -124,6 +154,7 @@ pub module dcache_data::<CFG: core_cfg> #(
     const NW  : u32 = CFG::DC_WAYS;
     const WW  : u32 = $clog2(NW);
     const NS  : u32 = NB * NW;
+    const DW  : u32 = if ECC_EN ? 72 : 64;
 
     function bank_of (
         o: input logic<3>,
@@ -186,7 +217,7 @@ pub module dcache_data::<CFG: core_cfg> #(
         return r;
     }
 
-    var s_rd : logic<64> [NS];
+    var s_rd : logic<DW> [NS];
     var b_wc : logic<NB>;
     var b_sh : logic<NB>;
     var b_got: logic<MW> [NB];
@@ -224,13 +255,15 @@ pub module dcache_data::<CFG: core_cfg> #(
         let wt_on: logic = i_wt_v && x_on(b, i_wt_dw, i_wt_mask[15:8] != 8'd0);
         let sx_on: logic = i_sx_v && x_on(b, i_sx_dw, i_sx_mask[15:8] != 8'd0);
         let dr_on: logic = i_dr_v && dr_any(b);
-        assign b_wc[b] = (bt_on as 3) + (wt_on as 3) + (sx_on as 3) + (dr_on as 3) >: 3'd1;
+        let fx_on: logic = ECC_EN && i_fx_v && bank_of(i_fx_dw) == b;
+        assign b_wc[b] = (bt_on as 3) + (wt_on as 3) + (sx_on as 3) + (dr_on as 3) + (fx_on as 3) >: 3'd1;
 
         let x_wt : logic           = wt_on;
         let x_set: logic<INDEX_W> = if x_wt ? i_wt_set : i_sx_set;
         let x_way: logic<WW>      = if x_wt ? i_wt_way : i_sx_way;
         let x_m  : logic<16>      = if x_wt ? i_wt_mask : i_sx_mask;
         let x_d  : logic<128>     = if x_wt ? i_wt_wdata : i_sx_wdata;
+        let x_c  : logic<16>      = if x_wt ? i_wt_chk : i_sx_chk;
         let x_dw : logic<3>       = if x_wt ? i_wt_dw : i_sx_dw;
         let x_lo : logic          = bank_of(x_dw) == b;
         let x_o  : logic<3>       = if x_lo ? x_dw : x_dw + 3'd1;
@@ -239,6 +272,7 @@ pub module dcache_data::<CFG: core_cfg> #(
             var we: logic    ;
             var wi: logic<RW>;
             var wd: logic<64>;
+            var wc: logic<8> ;
             var wm: logic<8> ;
             var ri: logic<RW>;
             always_comb {
@@ -249,33 +283,57 @@ pub module dcache_data::<CFG: core_cfg> #(
                     we = sub_of(pos_of(i_beat_dw), i_beat_way) == j;
                     wi = row_of(i_beat_set, pos_of(i_beat_dw));
                     wd = i_beat_data;
+                    wc = i_beat_chk;
+                    wm = 8'hff;
+                } else if fx_on {
+                    we = sub_of(pos_of(i_fx_dw), i_fx_way) == j;
+                    wi = row_of(i_fx_set, pos_of(i_fx_dw));
+                    wd = i_fx_data;
+                    wc = i_fx_chk;
                     wm = 8'hff;
                 } else if wt_on || sx_on {
                     we = sub_of(pos_of(x_o), x_way) == j;
                     wi = row_of(x_set, pos_of(x_o));
                     wd = if x_lo ? x_d[63:0] : x_d[127:64];
+                    wc = if x_lo ? x_c[7:0] : x_c[15:8];
                     wm = if x_lo ? x_m[7:0] : x_m[15:8];
                 } else {
                     we = dr_on && dk <: DPB;
                     wi = row_of(i_dr_set, dk);
                     wd = i_dr_data[dof % 8];
+                    wc = i_dr_chk[dof % 8];
                     wm = if dk <: DPB ? i_dr_strb[dof % 8] : 8'd0;
                 }
                 ri = if i_cap_v ? row_of(i_cap_set, (j as WW) - i_cap_way) : row_of(idx, k);
             }
 
-            inst u_bank: dcache_bank #(
-                SETS : ROWS,
-                ROW_W: 64  ,
-            ) (
-                clk                     ,
-                i_ridx : ri             ,
-                o_rdata: s_rd[b * NW + j],
-                i_we   : we             ,
-                i_widx : wi             ,
-                i_wdata: wd             ,
-                i_wbe  : wm             ,
-            );
+            if ECC_EN :g_ecc {
+                inst u_bank: dcache_bank #(
+                    SETS : ROWS,
+                    ROW_W: 72  ,
+                ) (
+                    clk                       ,
+                    i_ridx : ri               ,
+                    o_rdata: s_rd[b * NW + j] ,
+                    i_we   : we               ,
+                    i_widx : wi               ,
+                    i_wdata: {wc, wd}         ,
+                    i_wbe  : {wm != 8'd0, wm} ,
+                );
+            } else {
+                inst u_bank: dcache_bank #(
+                    SETS : ROWS,
+                    ROW_W: 64  ,
+                ) (
+                    clk                     ,
+                    i_ridx : ri             ,
+                    o_rdata: s_rd[b * NW + j],
+                    i_we   : we             ,
+                    i_widx : wi             ,
+                    i_wdata: wd             ,
+                    i_wbe  : wm             ,
+                );
+            }
         }
     }
 
@@ -285,12 +343,16 @@ pub module dcache_data::<CFG: core_cfg> #(
             for b in 0..NB {
                 ok[b] = !b_ned[b][p] || b_got[b][p];
             }
+            let hi: logic<DW> = tree_onehot_mux::<NS, DW>(sel_oh(i_v_dw[p] + 3'd1, i_v_way[p]), s_rd);
+            let lo: logic<DW> = tree_onehot_mux::<NS, DW>(sel_oh(i_v_dw[p], i_v_way[p]), s_rd);
             o_rd_ok[p]  = ok == '1;
-            o_v_data[p] = {tree_onehot_mux::<NS, 64>(sel_oh(i_v_dw[p] + 3'd1, i_v_way[p]), s_rd),
-                           tree_onehot_mux::<NS, 64>(sel_oh(i_v_dw[p], i_v_way[p]), s_rd)};
+            o_v_data[p] = {hi[63:0], lo[63:0]};
+            o_v_chk[p]  = if ECC_EN ? {hi[DW - 1:DW - 8], lo[DW - 1:DW - 8]} : 16'd0;
         }
         for o in 0..8 {
-            o_cap_data[o] = tree_onehot_mux::<NS, 64>(sel_oh(o as 3, cw_q), s_rd);
+            let c: logic<DW> = tree_onehot_mux::<NS, DW>(sel_oh(o as 3, cw_q), s_rd);
+            o_cap_data[o] = c[63:0];
+            o_cap_chk[o]  = if ECC_EN ? c[DW - 1:DW - 8] : 8'd0;
         }
     }
     assign o_wconf = b_wc != '0;

@@ -69,7 +69,8 @@
 ///   write channel read each other's terms; splitting them further would
 ///   only export those terms as ports
 pub module dcache::<CFG: core_cfg> #(
-    param INDEX_W: u32 = 6,
+    param INDEX_W: u32 = 6   ,
+    param ECC_EN : bit = 1'b0,
 ) (
     clk: input clock,
     rst: input reset,
@@ -202,8 +203,8 @@ pub module dcache::<CFG: core_cfg> #(
     i_memw_grant: input  logic        ,
 
     /// Registered state only: no live MSHR entry, no held
-    /// uncached read or write-through, no writeback buffered
-    /// and no pinned line
+    /// uncached read or write-through, no writeback buffered,
+    /// no pinned line and (ECC_EN) no pending repair or ECC action
     o_idle: output logic,
     /// Sticky checker flags (HELIODOR_CHK only, else 0), see
     /// chk_dcache
@@ -211,6 +212,18 @@ pub module dcache::<CFG: core_cfg> #(
 
     /// Combinational event wires
     o_perf: output core_types::<CFG>::DcachePerf,
+
+    /// ECC_EN: arms an injected error (a test hook): the next write of
+    /// the dword at PA i_inj_pa stores bit 0 (with i_inj_dbl also bit 1)
+    /// flipped
+    i_inj    : input  logic           = 1'b0,
+    /// See i_inj.
+    i_inj_pa : input  logic<64>       = 0   ,
+    /// See i_inj.
+    i_inj_dbl: input  logic           = 1'b0,
+    /// ECC_EN: registered, an error of the data array for the L1D
+    /// record of the hart's RERI bank
+    o_ras    : output soc_pkg::RasErr       ,
 ) {
     import core_types::<CFG>::*;
 
@@ -252,6 +265,22 @@ pub module dcache::<CFG: core_cfg> #(
     ) -> logic<TAG_W> {
         return l[pma_pkg::LINE_W - 1:INDEX_W];
     }
+    // The bits of the bytes set in m.
+    function byte_bits (
+        m: input logic<8>,
+    ) -> logic<64> {
+        var r: logic<64>;
+        for b in 0..8 {
+            r[b * 8+:8] = if m[b] ? 8'hff : 8'h00;
+        }
+        return r;
+    }
+    // A write of some but not all bytes of a dword.
+    function part (
+        m: input logic<8>,
+    ) -> logic {
+        return m != 8'd0 && m != 8'hff;
+    }
     function way_enc (
         h: input logic<WAYS>,
     ) -> logic<WW> {
@@ -261,8 +290,11 @@ pub module dcache::<CFG: core_cfg> #(
     // ---- line state ----
 
     // Readers of the line state: the ports, then inv, inv2, the probe, the
-    // victim and the write side (the slot's WT, else the drain).
-    const TC_N    : u32                            = MW + 5;
+    // victim and the write side (the slot's WT, else the drain), and with
+    // ECC_EN the line of the pending ECC action.
+    const TC_N    : u32                            = if ECC_EN ? MW + 6 : MW + 5;
+    const TC_E    : u32                            = MW + 5;
+    const CLR_N   : u32                            = if ECC_EN ? 6 : 5;
     const TC_I1   : u32                            = MW;
     const TC_I2   : u32                            = MW + 1;
     const TC_P    : u32                            = MW + 2;
@@ -276,6 +308,48 @@ pub module dcache::<CFG: core_cfg> #(
     var   tc_pf   : logic        <WAYS>     [TC_N]      ;
     var   tc_plru : logic        <WAYS - 1> [TC_N]      ;
     var   tc_tag  : logic        <TAG_W>    [TC_N, WAYS];
+    var   tc_pz   : logic        <WAYS>     [TC_N]      ;
+
+    // ECC_EN terms read by the rest of the module (constants without it).
+    var e_mbld   : logic                ; // a merge-buffer line read takes the banks
+    var e_mbset  : logic        <INDEX_W>;
+    var e_mbway  : logic        <WW>     ;
+    var e_sxw    : logic                ; // a partial write waits for the merge buffer
+    var e_wtw    : logic                ;
+    var e_drw    : logic                ;
+    var e_fxb    : logic        <NB>     ; // the bank of this cycle's repair write
+    var e_blk    : logic                ; // no merge into e_blk_line this cycle
+    var e_blk_ln : pma_pkg::Line        ;
+    var e_ev1    : logic                ; // a clean line with an uncorrectable error leaves
+    var e_ev1_ln : pma_pkg::Line        ;
+    var e_ea_ln  : pma_pkg::Line        ;
+    var e_vec    : logic        <MW>     ; // RETRY(ECC)
+    var e_vpz    : logic        <MW>     ; // RETRY(POISON)
+    var e_bt_d   : logic        <64>     ;
+    var e_bt_c   : logic        <8>      ;
+    var e_wt_m   : logic        <16>     ;
+    var e_wt_d   : logic        <128>    ;
+    var e_wt_c   : logic        <16>     ;
+    var e_sx_m   : logic        <16>     ;
+    var e_sx_d   : logic        <128>    ;
+    var e_sx_c   : logic        <16>     ;
+    var e_dr_s   : logic        <8>  [8] ;
+    var e_dr_d   : logic        <64> [8] ;
+    var e_dr_c   : logic        <8>  [8] ;
+    var e_fx_v   : logic                ;
+    var e_fx_set : logic        <INDEX_W>;
+    var e_fx_dw  : logic        <3>      ;
+    var e_fx_way : logic        <WW>     ;
+    var e_fx_d   : logic        <64>     ;
+    var e_fx_c   : logic        <8>      ;
+    var e_pz_v   : logic                ;
+    var e_pz_set : logic        <INDEX_W>;
+    var e_pz_way : logic        <WW>     ;
+    var e_clr_v  : logic                ;
+    var e_clr_set: logic        <INDEX_W>;
+    var e_clr_way: logic        <WW>     ;
+    var e_wb_d   : logic        <64> [8] ;
+    var e_busy   : logic                ; // a repair, ECC action or line read pending
 
     var inst_v : logic;
     var inst_ok: logic;
@@ -567,6 +641,9 @@ pub module dcache::<CFG: core_cfg> #(
         tc_ln[TC_P]  = pr_line;
         tc_ln[TC_V]  = mshr_lc_line;
         tc_ln[TC_W]  = w_line;
+        for r in TC_E..TC_N {
+            tc_ln[r] = e_ea_ln;
+        }
     }
     let w_hv   : logic        <WAYS>      = tc_hv[TC_W];
     let w_hit  : logic                    = w_hv != '0;
@@ -587,7 +664,7 @@ pub module dcache::<CFG: core_cfg> #(
             wt_bk[b] = bank_of(wt_dw) == b || (wt_two && bank_of(wt_dw + 1) == b);
         }
     }
-    let wt_want: logic = sl_wt && !wb_v_q && !lk_hit[MW] && (wt_bk & fbank) == '0;
+    let wt_want: logic = sl_wt && !wb_v_q && !lk_hit[MW] && (wt_bk & (fbank | e_fxb)) == '0 && !e_wtw;
 
     // The exclusive write of the HEAD port in A. Only non-pipe clients send
     // STORE_EXCL, so it does not wait for the pipe's translated request.
@@ -622,7 +699,7 @@ pub module dcache::<CFG: core_cfg> #(
         }
     }
     let d_own   : logic = w_hit && w_excl;
-    let d_pcl   : logic = p_clash && pr_line == d_line;
+    let d_pcl   : logic = (p_clash && pr_line == d_line) || (e_blk && e_blk_ln == d_line);
     let dwt_want: logic = dv && !wb_v_q && d_full && !d_own && !d_pcl && !lk_hit[MW] && !launch;
     let wb_fire : logic = wb_req && i_memw_grant;
     let wt_fire : logic = !wb_req && wt_want && i_memw_grant;
@@ -637,8 +714,8 @@ pub module dcache::<CFG: core_cfg> #(
     let sx_line  : pma_pkg::Line     = a_line[HEAD_PORT];
     let sx_own   : logic             = a_hit[HEAD_PORT] && a_excl[HEAD_PORT];
     let sx_race  : logic             = (p_clash && pr_line == sx_line) || (i_inv_v && inv_line == sx_line)
-        || (i_inv2_v && inv2_line == sx_line);
-    let sx_struct: logic             = (sx_bk & (fbank | wtf_bk)) != '0 || (launch && ls == set_of(sx_line));
+        || (i_inv2_v && inv2_line == sx_line) || (e_blk && e_blk_ln == sx_line);
+    let sx_struct: logic             = (sx_bk & (fbank | wtf_bk | e_fxb)) != '0 || (launch && ls == set_of(sx_line)) || e_sxw;
     let sx_pass  : logic             = sx_v && sx_own && !sx_race && !sx_struct;
     let sx_fail  : logic             = sx_v && (!sx_own || sx_race);
     var sxp_bk   : logic        <NB>;
@@ -647,8 +724,8 @@ pub module dcache::<CFG: core_cfg> #(
             sxp_bk[b] = sx_pass && sx_bk[b];
         }
     }
-    let d_conf : logic = (d_bk & (fbank | wtf_bk | sxp_bk)) != '0;
-    let d_merge: logic = dv && d_own && !d_pcl && !d_conf && !(launch && ls == set_of(d_line));
+    let d_conf : logic = (d_bk & (fbank | wtf_bk | sxp_bk | e_fxb)) != '0;
+    let d_merge: logic = dv && d_own && !d_pcl && !d_conf && !(launch && ls == set_of(d_line)) && !e_drw;
     // A committed store cannot fault: a partial drain of a line whose read
     // for ownership ended with a bus error is taken without a write (the
     // error is in mem_ctrl's sticky flags), else it would read forever.
@@ -660,8 +737,8 @@ pub module dcache::<CFG: core_cfg> #(
 
     // ---- departures ----
 
-    assign ev1_v    = (launch && v_valid && !v_inplace) || (dwt_fire && w_hit);
-    assign ev1_line = if launch ? vic_line : d_line;
+    assign ev1_v    = (launch && v_valid && !v_inplace) || (dwt_fire && w_hit) || e_ev1;
+    assign ev1_line = if launch ? vic_line : if e_ev1 ? e_ev1_ln : d_line;
     assign ev2_v    = p_drop || p_fill;
     assign ev2_line = pr_line;
     assign o_ev1_v    = ev1_v;
@@ -681,6 +758,8 @@ pub module dcache::<CFG: core_cfg> #(
     var v_dw   : logic<3>       [MW];
     var v_way  : logic<WW>      [MW];
     var cap_dat: logic<64>      [8] ;
+    var cap_chk: logic<8>       [8] ;
+    var v_chk  : logic<16>      [MW];
     var d_wconf: logic              ;
     var d_share: logic              ;
     always_comb {
@@ -691,6 +770,7 @@ pub module dcache::<CFG: core_cfg> #(
 
     inst u_data: dcache_data::<CFG> #(
         INDEX_W: INDEX_W,
+        ECC_EN : ECC_EN ,
     ) (
         clk                                               ,
         rst                                               ,
@@ -701,35 +781,47 @@ pub module dcache::<CFG: core_cfg> #(
         i_rd_rob   : a_rob                                ,
         i_rd_np    : a_np[HEAD_PORT]                      ,
         o_rd_ok    : a_bok                                ,
-        i_cap_v    : cap_go                               ,
-        i_cap_set  : cap_set                              ,
-        i_cap_way  : cap_way                              ,
+        i_cap_v    : cap_go || e_mbld                     ,
+        i_cap_set  : if cap_go ? cap_set : e_mbset        ,
+        i_cap_way  : if cap_go ? cap_way : e_mbway        ,
         i_v_dw     : v_dw                                 ,
         i_v_way    : v_way                                ,
         o_v_data   : v_dat                                ,
+        o_v_chk    : v_chk                                ,
         o_cap_data : cap_dat                              ,
+        o_cap_chk  : cap_chk                              ,
         i_beat_v   : beat                                 ,
         i_beat_set : fill_set                             ,
         i_beat_dw  : fill_dw                              ,
         i_beat_way : fill_way                             ,
-        i_beat_data: fill_data                            ,
+        i_beat_data: e_bt_d                               ,
+        i_beat_chk : e_bt_c                               ,
         i_wt_v     : wt_fire && w_hit,
         i_wt_set   : set_of(sl_q.pa[pma_pkg::PALEN - 1:6]),
         i_wt_dw    : wt_dw                                ,
         i_wt_way   : w_way                                ,
-        i_wt_mask  : sl_q.mask                            ,
-        i_wt_wdata : sl_q.wdata                           ,
+        i_wt_mask  : e_wt_m                               ,
+        i_wt_wdata : e_wt_d                               ,
+        i_wt_chk   : e_wt_c                               ,
         i_sx_v     : sx_pass                              ,
         i_sx_set   : set_of(sx_line),
         i_sx_dw    : a_dw[HEAD_PORT]                      ,
         i_sx_way   : a_way[HEAD_PORT]                     ,
-        i_sx_mask  : a_q[HEAD_PORT].mask                  ,
-        i_sx_wdata : a_q[HEAD_PORT].wdata                 ,
+        i_sx_mask  : e_sx_m                               ,
+        i_sx_wdata : e_sx_d                               ,
+        i_sx_chk   : e_sx_c                               ,
         i_dr_v     : d_merge                              ,
         i_dr_set   : set_of(d_line),
         i_dr_way   : w_way                                ,
-        i_dr_data  : i_drain_data                         ,
-        i_dr_strb  : i_drain_strb                         ,
+        i_dr_data  : e_dr_d                               ,
+        i_dr_strb  : e_dr_s                               ,
+        i_dr_chk   : e_dr_c                               ,
+        i_fx_v     : e_fx_v                               ,
+        i_fx_set   : e_fx_set                             ,
+        i_fx_dw    : e_fx_dw                              ,
+        i_fx_way   : e_fx_way                             ,
+        i_fx_data  : e_fx_d                               ,
+        i_fx_chk   : e_fx_c                               ,
         o_wconf    : d_wconf                              ,
         o_share    : d_share                              ,
     );
@@ -900,6 +992,22 @@ pub module dcache::<CFG: core_cfg> #(
         }
     }
 
+    // An ECC error or a poisoned line turns a hit into a retry; o_vhit does
+    // not wait for the check (mem_pipe cancels its wake in R).
+    var v_out: MemResp [MW];
+    always_comb {
+        for p in 0..MW {
+            v_out[p] = v_resp[p];
+            if e_vpz[p] {
+                v_out[p].kind   = RespKind::RETRY;
+                v_out[p].reason = RetryReason::POISON;
+            } else if e_vec[p] {
+                v_out[p].kind   = RespKind::RETRY;
+                v_out[p].reason = RetryReason::ECC;
+            }
+        }
+    }
+
     // PLRU: every HIT points its set away from the hit way.
     var pl_v  : logic          [MW];
     var pl_set: logic<INDEX_W> [MW];
@@ -1010,9 +1118,9 @@ pub module dcache::<CFG: core_cfg> #(
     // Ways dropped this cycle: the victim, invalidates, the probe, the own
     // copy of a written-through drain; ways made dirty: the exclusive write
     // and the drain merge.
-    var clr_v  : logic          [5];
-    var clr_set: logic<INDEX_W> [5];
-    var clr_way: logic<WW>      [5];
+    var clr_v  : logic          [CLR_N];
+    var clr_set: logic<INDEX_W> [CLR_N];
+    var clr_way: logic<WW>      [CLR_N];
     var mrk_v  : logic          [2];
     var mrk_set: logic<INDEX_W> [2];
     var mrk_way: logic<WW>      [2];
@@ -1032,6 +1140,11 @@ pub module dcache::<CFG: core_cfg> #(
         clr_v[4]   = dwt_fire && w_hit;
         clr_set[4] = set_of(d_line);
         clr_way[4] = w_way;
+        for k in 5..CLR_N {
+            clr_v[k]   = e_clr_v;
+            clr_set[k] = e_clr_set;
+            clr_way[k] = e_clr_way;
+        }
         mrk_v[0]   = sx_pass;
         mrk_set[0] = set_of(sx_line);
         mrk_way[0] = a_way[HEAD_PORT];
@@ -1043,10 +1156,11 @@ pub module dcache::<CFG: core_cfg> #(
     inst u_tags: dcache_tags #(
         INDEX_W: INDEX_W,
         RD_N   : TC_N   ,
-        CLR_N  : 5      ,
+        CLR_N  : CLR_N  ,
         MRK_N  : 2      ,
         PL_N   : MW     ,
         WAYS   : WAYS   ,
+        ECC_EN : ECC_EN ,
     ) (
         clk                         ,
         rst                         ,
@@ -1056,6 +1170,7 @@ pub module dcache::<CFG: core_cfg> #(
         o_rd_excl : tc_excl         ,
         o_rd_dirty: tc_dirty        ,
         o_rd_pf   : tc_pf           ,
+        o_rd_pz   : tc_pz           ,
         o_rd_plru : tc_plru         ,
         o_rd_tag  : tc_tag          ,
         i_ins_v   : inst_v          ,
@@ -1076,6 +1191,9 @@ pub module dcache::<CFG: core_cfg> #(
         i_pl_v    : pl_v            ,
         i_pl_set  : pl_set          ,
         i_pl_way  : pl_way          ,
+        i_pz_v    : e_pz_v          ,
+        i_pz_set  : e_pz_set        ,
+        i_pz_way  : e_pz_way        ,
     );
 
     // ---- MSHR ----
@@ -1253,7 +1371,7 @@ pub module dcache::<CFG: core_cfg> #(
                 wb_rdy_q = 1'b0;
             }
             if cap_q {
-                wb_data_q = cap_dat;
+                wb_data_q = e_wb_d;
                 wb_rdy_q = 1'b1;
             }
 
@@ -1285,7 +1403,7 @@ pub module dcache::<CFG: core_cfg> #(
 
             // A -> V and V -> response.
             for p in 0..MW {
-                resp_q[p]  = v_resp[p];
+                resp_q[p]  = v_out[p];
                 s1_v[p]    = a_v[p];
                 s1_np[p]   = a_np[p];
                 s1_q[p]    = a_q[p];
@@ -1293,7 +1411,7 @@ pub module dcache::<CFG: core_cfg> #(
                 s1_way[p]  = a_way[p];
                 s1_excl[p] = a_excl[p];
                 s1_bok[p]  = a_bok[p];
-                s1_pre[p]  = cap_go;
+                s1_pre[p]  = cap_go || e_mbld;
                 s1_race[p] = coh_hit(a_line[p], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line);
                 s1_ad[p]   = p == HEAD_PORT && (sx_v || h_nf);
                 s1_pf[p]   = a_pf[p];
@@ -1311,6 +1429,518 @@ pub module dcache::<CFG: core_cfg> #(
     assign o_resp = resp_q;
     for p in 0..MW :g_vhit {
         assign o_vhit[p] = s1_v[p] && v_resp[p].kind == RespKind::HIT;
+    }
+
+    // ---- ECC_EN: SECDED of the data array, the merge buffer, poison ----
+    //
+    // A port read is checked in V beside the response mux; a hit with an
+    // error is answered RETRY(ECC) instead of HIT. A correctable error is
+    // written back by a repair write (after the fill beat on its bank); an
+    // uncorrectable one is acted on in the next cycle (the ECC action, its
+    // own lookup of the line): a clean line is dropped (a departure, the
+    // re-issue refetches it), a dirty one is poisoned. A hit on a poisoned
+    // line is answered RETRY(POISON): its client takes a hardware error.
+    // A writeback capture is corrected on its way to the buffer; poisoned
+    // or uncorrectable data that leaves this way is reported a UEC.
+    //
+    // Every write of the array is of whole dwords with their check bytes.
+    // A partial write merges into the merge buffer: a copy of one line
+    // (set and way), read like a capture, checked and corrected, and kept
+    // equal to the array by every later write of that way. A partial write
+    // whose way is not in the buffer waits (the drain and the write-through
+    // hold, STORE_EXCL is answered RETRY) and has the line read; a read
+    // reserves the buffer for a few cycles. A byte merged into a dword with
+    // an uncorrectable error leaves it poisoned (ecc_pkg::POISON).
+    if ECC_EN :g_ecc {
+        const RSV: logic<4> = 4'd15;
+
+        var mb_v_q   : logic                 ;
+        var mb_set_q : logic        <INDEX_W> ;
+        var mb_way_q : logic        <WW>      ;
+        var mb_d_q   : logic        <64>  [8] ;
+        var mb_ue_q  : logic        <8>       ;
+        var mbl_q    : logic                 ; // the line read of the buffer is in A + 1
+        var mbl_dd_q : logic                 ; // ... and its way changed in A
+        var mbl_set_q: logic        <INDEX_W> ;
+        var mbl_way_q: logic        <WW>      ;
+        var mbl_ln_q : pma_pkg::Line         ;
+        var rsv_q    : logic        <4>       ;
+        var fx_v_q   : logic                 ;
+        var fx_set_q : logic        <INDEX_W> ;
+        var fx_dw_q  : logic        <3>       ;
+        var fx_way_q : logic        <WW>      ;
+        var fx_d_q   : logic        <64>      ;
+        var ea_v_q   : logic                 ;
+        var ea_ln_q  : pma_pkg::Line         ;
+        var ea_tt_q  : logic        <3>       ;
+        var inj_q    : logic                 ;
+        var inj_dbl_q: logic                 ;
+        var inj_a_q  : logic        <pma_pkg::PALEN - 3>;
+        var s1_pz_q  : logic        <MW>      ;
+        var cpz_q    : logic                 ;
+        var ras_q    : soc_pkg::RasErr       ;
+
+        let iflip: logic<64> = if inj_dbl_q ? 64'd3 : 64'd1;
+
+        // ---- writes: merged dwords, check bytes, injection ----
+
+        var wt_bad: logic<2>;
+        var wt_inj: logic<2>;
+        var sx_bad: logic<2>;
+        var sx_inj: logic<2>;
+        var dr_bad: logic<8>;
+        var dr_inj: logic<8>;
+        var wt_md : logic<64> [2];
+        var sx_md : logic<64> [2];
+        var dr_md : logic<64> [8];
+        always_comb {
+            for h in 0..2 {
+                var o : logic<3> ;
+                var m : logic<8> ;
+                var bm: logic<64>;
+                o         = wt_dw + (h as 3);
+                m         = sl_q.mask[h * 8+:8];
+                bm        = byte_bits(m);
+                wt_md[h]  = (sl_q.wdata[h * 64+:64] & bm) | (mb_d_q[o] & ~bm);
+                wt_bad[h] = part(m) && mb_ue_q[o];
+                wt_inj[h] = inj_q && m != 8'd0 && {sl_line, o} == inj_a_q;
+                e_wt_m[h * 8+:8]  = if m != 8'd0 ? 8'hff : 8'd0;
+                e_wt_d[h * 64+:64] = wt_md[h] ^ (if wt_inj[h] ? iflip : 64'd0);
+                e_wt_c[h * 8+:8]  = ecc_pkg::enc(wt_md[h]) ^ (if wt_bad[h] ? ecc_pkg::POISON : 8'd0);
+
+                o         = a_dw[HEAD_PORT] + (h as 3);
+                m         = a_q[HEAD_PORT].mask[h * 8+:8];
+                bm        = byte_bits(m);
+                sx_md[h]  = (a_q[HEAD_PORT].wdata[h * 64+:64] & bm) | (mb_d_q[o] & ~bm);
+                sx_bad[h] = part(m) && mb_ue_q[o];
+                sx_inj[h] = inj_q && m != 8'd0 && {sx_line, o} == inj_a_q;
+                e_sx_m[h * 8+:8]  = if m != 8'd0 ? 8'hff : 8'd0;
+                e_sx_d[h * 64+:64] = sx_md[h] ^ (if sx_inj[h] ? iflip : 64'd0);
+                e_sx_c[h * 8+:8]  = ecc_pkg::enc(sx_md[h]) ^ (if sx_bad[h] ? ecc_pkg::POISON : 8'd0);
+            }
+            for o in 0..8 {
+                var m : logic<8> ;
+                var bm: logic<64>;
+                m         = i_drain_strb[o];
+                bm        = byte_bits(m);
+                dr_md[o]  = (i_drain_data[o] & bm) | (mb_d_q[o] & ~bm);
+                dr_bad[o] = part(m) && mb_ue_q[o];
+                dr_inj[o] = inj_q && m != 8'd0 && {d_line, o as 3} == inj_a_q;
+                e_dr_s[o] = if m != 8'd0 ? 8'hff : 8'd0;
+                e_dr_d[o] = dr_md[o] ^ (if dr_inj[o] ? iflip : 64'd0);
+                e_dr_c[o] = ecc_pkg::enc(dr_md[o]) ^ (if dr_bad[o] ? ecc_pkg::POISON : 8'd0);
+            }
+        }
+        let bt_inj: logic = inj_q && {fill_line, fill_dw} == inj_a_q;
+        assign e_bt_d = fill_data ^ (if bt_inj ? iflip : 64'd0);
+        assign e_bt_c = ecc_pkg::enc(fill_data);
+
+        let wt_wr: logic = wt_fire && w_hit;
+        let wt_pt: logic = part(sl_q.mask[7:0]) || part(sl_q.mask[15:8]);
+        let sx_pt: logic = part(a_q[HEAD_PORT].mask[7:0]) || part(a_q[HEAD_PORT].mask[15:8]);
+        var dr_pt: logic;
+        always_comb {
+            dr_pt = 1'b0;
+            for o in 0..8 {
+                dr_pt |= part(i_drain_strb[o]);
+            }
+        }
+        let inj_go: logic = (beat && bt_inj) || (wt_wr && wt_inj != '0) || (sx_pass && sx_inj != '0) || (d_merge && dr_inj != '0);
+
+        // ---- the merge buffer: requests ----
+
+        let sx_set: logic<INDEX_W> = set_of(sx_line);
+        let wt_set: logic<INDEX_W> = set_of(sl_line);
+        let dr_set: logic<INDEX_W> = set_of(d_line);
+        let sx_mbh: logic          = mb_v_q && mb_set_q == sx_set && mb_way_q == a_way[HEAD_PORT];
+        let wt_mbh: logic          = mb_v_q && mb_set_q == wt_set && mb_way_q == w_way;
+        let dr_mbh: logic          = mb_v_q && mb_set_q == dr_set && mb_way_q == w_way;
+        assign e_sxw = sx_v && sx_pt && !sx_mbh;
+        assign e_wtw = sl_wt && w_hit && wt_pt && !wt_mbh;
+        assign e_drw = dr_pt && !dr_mbh;
+        let rq_sx: logic = e_sxw && sx_own && !sx_race;
+        let rq_wt: logic = e_wtw;
+        let rq_dr: logic = dv && d_own && !d_pcl && e_drw;
+        assign e_mbld  = (rq_sx || rq_wt || rq_dr) && !cap_go && !mbl_q && !(mb_v_q && rsv_q != 4'd0);
+        assign e_mbset = if rq_sx ? sx_set : if rq_wt ? wt_set : dr_set;
+        assign e_mbway = if rq_sx ? a_way[HEAD_PORT] : w_way;
+        let mbl_ln: pma_pkg::Line = if rq_sx ? sx_line : if rq_wt ? sl_line : d_line;
+
+        // ---- way events: the drops and fills (kill), the writes ----
+
+        const KN: u32 = CLR_N + 1;
+        var kl_v  : logic          [KN];
+        var kl_set: logic<INDEX_W> [KN];
+        var kl_way: logic<WW>      [KN];
+        always_comb {
+            for k in 0..CLR_N {
+                kl_v[k]   = clr_v[k];
+                kl_set[k] = clr_set[k];
+                kl_way[k] = clr_way[k];
+            }
+            kl_v[CLR_N]   = beat;
+            kl_set[CLR_N] = fill_set;
+            kl_way[CLR_N] = fill_way;
+        }
+
+        // The buffer's way this cycle (its line read, else its copy): the
+        // dwords written to it, and whether the way is dropped or filled.
+        let tg_set: logic<INDEX_W> = if mbl_q ? mbl_set_q : mb_set_q;
+        let tg_way: logic<WW>      = if mbl_q ? mbl_way_q : mb_way_q;
+        var tg_kill: logic        ;
+        var tg_use : logic        ;
+        var tg_wh  : logic<8>     ;
+        var tg_wd  : logic<64> [8];
+        var tg_wb  : logic<8>     ;
+        var ld_kill: logic        ; // the way of this cycle's line read
+        var fx_kill: logic        ; // the way of the pending repair
+        var fx_ld  : logic        ;
+        always_comb {
+            tg_kill = inj_go;
+            ld_kill = 1'b0;
+            fx_kill = 1'b0;
+            for k in 0..KN {
+                tg_kill |= kl_v[k] && kl_set[k] == tg_set && kl_way[k] == tg_way;
+                ld_kill |= kl_v[k] && kl_set[k] == e_mbset && kl_way[k] == e_mbway;
+                fx_kill |= kl_v[k] && kl_set[k] == fx_set_q && kl_way[k] == fx_way_q;
+            }
+            fx_kill |= (wt_wr && wt_set == fx_set_q && w_way == fx_way_q) || (sx_pass && sx_set == fx_set_q
+                && a_way[HEAD_PORT] == fx_way_q) || (d_merge && dr_set == fx_set_q && w_way == fx_way_q);
+            tg_wh  = '0;
+            tg_wb  = '0;
+            tg_use = 1'b0;
+            for o in 0..8 {
+                tg_wd[o] = '0;
+            }
+            if d_merge && dr_set == tg_set && w_way == tg_way {
+                tg_use = dr_pt;
+                for o in 0..8 {
+                    if i_drain_strb[o] != 8'd0 {
+                        tg_wh[o] = 1'b1;
+                        tg_wd[o] = dr_md[o];
+                        tg_wb[o] = dr_bad[o];
+                    }
+                }
+            }
+            for h in 0..2 {
+                var o: logic<3>;
+                o = wt_dw + (h as 3);
+                if wt_wr && wt_set == tg_set && w_way == tg_way && sl_q.mask[h * 8+:8] != 8'd0 {
+                    tg_use   |= wt_pt;
+                    tg_wh[o] = 1'b1;
+                    tg_wd[o] = wt_md[h];
+                    tg_wb[o] = wt_bad[h];
+                }
+                o = a_dw[HEAD_PORT] + (h as 3);
+                if sx_pass && sx_set == tg_set && a_way[HEAD_PORT] == tg_way && a_q[HEAD_PORT].mask[h * 8+:8] != 8'd0 {
+                    tg_use   |= sx_pt;
+                    tg_wh[o] = 1'b1;
+                    tg_wd[o] = sx_md[h];
+                    tg_wb[o] = sx_bad[h];
+                }
+            }
+            if e_fx_v && fx_set_q == tg_set && fx_way_q == tg_way {
+                tg_wh[fx_dw_q] = 1'b1;
+                tg_wd[fx_dw_q] = fx_d_q;
+                tg_wb[fx_dw_q] = 1'b0;
+            }
+        }
+
+        // ---- the check of the capture and of the buffer's line read ----
+
+        var cd   : ecc_pkg::Dec [8];
+        var c_ue : logic<8>        ;
+        var c_err: logic<8>        ;
+        always_comb {
+            for o in 0..8 {
+                cd[o]    = ecc_pkg::dec(cap_dat[o], cap_chk[o]);
+                c_ue[o]  = cd[o].ue;
+                c_err[o] = cd[o].err;
+                e_wb_d[o] = cd[o].data;
+            }
+        }
+        let cap_ue : logic = cap_q && (c_ue != '0 || cpz_q);
+        let cap_ce : logic = cap_q && c_err != '0;
+        let mbl_ue : logic = mbl_q && c_ue != '0;
+        let mbl_ce : logic = mbl_q && c_err != '0 && c_ue == '0;
+
+        // ---- the port reads in V ----
+
+        var v_ue  : logic<MW>          ;
+        var v_fdw : logic<3>     [MW]  ;
+        var v_fd  : logic<64>    [MW]  ;
+        always_comb {
+            for p in 0..MW {
+                var dl : ecc_pkg::Dec;
+                var dh : ecc_pkg::Dec;
+                var two: logic       ;
+                var hv : logic       ;
+                dl       = ecc_pkg::dec(v_dat[p][63:0], v_chk[p][7:0]);
+                dh       = ecc_pkg::dec(v_dat[p][127:64], v_chk[p][15:8]);
+                two      = s1_q[p].mask[15:8] != 8'd0;
+                hv       = v_hitok[p] && s1_bok[p] && !s1_pre[p];
+                e_vpz[p] = hv && s1_pz_q[p];
+                e_vec[p] = hv && !s1_pz_q[p] && (dl.err || (two && dh.err));
+                v_ue[p]  = e_vec[p] && (dl.ue || (two && dh.ue));
+                v_fdw[p] = if dl.err ? v_dw[p] : v_dw[p] + 3'd1;
+                v_fd[p]  = if dl.err ? dl.data : dh.data;
+            }
+        }
+        // The first port with a correctable error gets the repair, the first
+        // with an uncorrectable one the ECC action; a way written or dropped
+        // in V would make either stale.
+        var vf_v  : logic          ;
+        var vf_set: logic<INDEX_W> ;
+        var vf_way: logic<WW>      ;
+        var vf_dw : logic<3>       ;
+        var vf_d  : logic<64>      ;
+        var vf_ln : pma_pkg::Line  ;
+        var va_v  : logic          ;
+        var va_ln : pma_pkg::Line  ;
+        always_comb {
+            vf_v   = 1'b0;
+            vf_set = '0;
+            vf_way = '0;
+            vf_dw  = '0;
+            vf_d   = '0;
+            vf_ln  = '0;
+            va_v   = 1'b0;
+            va_ln  = '0;
+            for p in 0..MW {
+                if e_vec[p] && !v_ue[p] && !vf_v {
+                    vf_v   = 1'b1;
+                    vf_set = set_of(v_line[p]);
+                    vf_way = s1_way[p];
+                    vf_dw  = v_fdw[p];
+                    vf_d   = v_fd[p];
+                    vf_ln  = v_line[p];
+                }
+                if v_ue[p] && !va_v {
+                    va_v  = 1'b1;
+                    va_ln = v_line[p];
+                }
+            }
+        }
+        var vf_kill: logic;
+        always_comb {
+            vf_kill = (wt_wr && wt_set == vf_set && w_way == vf_way) || (sx_pass && sx_set == vf_set && a_way[HEAD_PORT] == vf_way)
+                || (d_merge && dr_set == vf_set && w_way == vf_way);
+            for k in 0..KN {
+                vf_kill |= kl_v[k] && kl_set[k] == vf_set && kl_way[k] == vf_way;
+            }
+        }
+        assign fx_ld = vf_v && !vf_kill && !fx_v_q;
+
+        // ---- the repair write ----
+
+        let fx_go: logic = fx_v_q && !fbank[bank_of(fx_dw_q)];
+        assign e_fx_v   = fx_go;
+        assign e_fx_set = fx_set_q;
+        assign e_fx_dw  = fx_dw_q;
+        assign e_fx_way = fx_way_q;
+        assign e_fx_d   = fx_d_q;
+        assign e_fx_c   = ecc_pkg::enc(fx_d_q);
+        always_comb {
+            for b in 0..NB {
+                e_fxb[b] = fx_go && bank_of(fx_dw_q) == b;
+            }
+        }
+
+        // ---- the ECC action ----
+
+        let ea_hv  : logic<WAYS> = tc_hv[TC_E];
+        let ea_hit : logic       = ea_hv != '0;
+        let ea_way : logic<WW>   = way_enc(ea_hv);
+        let ea_dty : logic       = (ea_hv & tc_dirty[TC_E]) != '0;
+        let ea_pzd : logic       = (ea_hv & tc_pz[TC_E]) != '0;
+        let ea_evok: logic       = !launch && !(dwt_fire && w_hit);
+        let ea_drop: logic       = ea_v_q && ea_hit && !ea_dty && ea_evok;
+        let ea_pz  : logic       = ea_v_q && ea_hit && ea_dty;
+        let ea_end : logic       = ea_v_q && (!ea_hit || ea_dty || ea_evok);
+        assign e_ea_ln   = ea_ln_q;
+        assign e_blk     = ea_v_q;
+        assign e_blk_ln  = ea_ln_q;
+        assign e_ev1     = ea_drop;
+        assign e_ev1_ln  = ea_ln_q;
+        assign e_clr_v   = ea_drop;
+        assign e_clr_set = set_of(ea_ln_q);
+        assign e_clr_way = ea_way;
+        assign e_pz_v    = ea_pz;
+        assign e_pz_set  = set_of(ea_ln_q);
+        assign e_pz_way  = ea_way;
+
+        // ---- reports: one per cycle, the most severe ----
+
+        var ras_n: soc_pkg::RasErr;
+        always_comb {
+            ras_n    = 0 as soc_pkg::RasErr;
+            ras_n.av = 1'b1;
+            if cap_ue {
+                // Poisoned or uncorrectable data leaves the core.
+                ras_n.valid = 1'b1;
+                ras_n.sev   = soc_pkg::RAS_UEC;
+                ras_n.ec    = 8'd26;
+                ras_n.tt    = 3'd7;
+                ras_n.addr  = {wb_line_q, 6'd0} as 64;
+            } else if ea_pz && !ea_pzd {
+                ras_n.valid = 1'b1;
+                ras_n.sev   = soc_pkg::RAS_UED;
+                ras_n.ec    = 8'd3;
+                ras_n.tt    = ea_tt_q;
+                ras_n.addr  = {ea_ln_q, 6'd0} as 64;
+            } else if cap_ce {
+                ras_n.valid = 1'b1;
+                ras_n.ec    = 8'd3;
+                ras_n.tt    = 3'd6;
+                ras_n.addr  = {wb_line_q, 6'd0} as 64;
+            } else if ea_drop {
+                ras_n.valid = 1'b1;
+                ras_n.ec    = 8'd3;
+                ras_n.tt    = ea_tt_q;
+                ras_n.addr  = {ea_ln_q, 6'd0} as 64;
+            } else if vf_v {
+                ras_n.valid = 1'b1;
+                ras_n.ec    = 8'd3;
+                ras_n.tt    = 3'd4;
+                ras_n.addr  = {vf_ln, 6'd0} as 64;
+            } else if mbl_ce {
+                ras_n.valid = 1'b1;
+                ras_n.ec    = 8'd3;
+                ras_n.tt    = 3'd5;
+                ras_n.addr  = {mbl_ln_q, 6'd0} as 64;
+            }
+        }
+        assign o_ras  = ras_q;
+        assign e_busy = fx_v_q || ea_v_q || mbl_q;
+
+        // ---- state ----
+
+        always_ff {
+            if_reset {
+                mb_v_q    = 1'b0;
+                mbl_q     = 1'b0;
+                rsv_q     = 4'd0;
+                fx_v_q    = 1'b0;
+                ea_v_q    = 1'b0;
+                inj_q     = 1'b0;
+                ras_q     = 0 as soc_pkg::RasErr;
+            } else {
+                ras_q = ras_n;
+
+                if i_inj {
+                    inj_q     = 1'b1;
+                    inj_dbl_q = i_inj_dbl;
+                    inj_a_q   = i_inj_pa[pma_pkg::PALEN - 1:3];
+                } else if inj_go {
+                    inj_q = 1'b0;
+                }
+
+                // The buffer: its line read lands in A + 1 (a mbl_q cycle),
+                // checked and corrected; every write of its way is merged.
+                for o in 0..8 {
+                    if tg_wh[o] {
+                        mb_d_q[o]  = tg_wd[o];
+                        mb_ue_q[o] = tg_wb[o];
+                    } else if mbl_q {
+                        mb_d_q[o]  = cd[o].data;
+                        mb_ue_q[o] = c_ue[o];
+                    }
+                }
+                if mbl_q {
+                    mb_set_q = mbl_set_q;
+                    mb_way_q = mbl_way_q;
+                    // An uncorrectable dword waits for the ECC action.
+                    mb_v_q = !mbl_dd_q && !tg_kill && !(mbl_ue && ea_v_q);
+                } else if tg_kill {
+                    mb_v_q = 1'b0;
+                }
+                mbl_q = e_mbld;
+                if e_mbld {
+                    mbl_dd_q  = ld_kill;
+                    mbl_set_q = e_mbset;
+                    mbl_way_q = e_mbway;
+                    mbl_ln_q  = mbl_ln;
+                    rsv_q     = RSV;
+                } else if tg_use {
+                    rsv_q = 4'd0;
+                } else if rsv_q != 4'd0 {
+                    rsv_q = rsv_q - 4'd1;
+                }
+
+                if fx_go || fx_kill {
+                    fx_v_q = 1'b0;
+                }
+                if fx_ld {
+                    fx_v_q   = 1'b1;
+                    fx_set_q = vf_set;
+                    fx_way_q = vf_way;
+                    fx_dw_q  = vf_dw;
+                    fx_d_q   = vf_d;
+                }
+
+                if ea_end {
+                    ea_v_q = 1'b0;
+                }
+                if !ea_v_q && mbl_ue {
+                    ea_v_q  = 1'b1;
+                    ea_ln_q = mbl_ln_q;
+                    ea_tt_q = 3'd5;
+                } else if !ea_v_q && va_v {
+                    ea_v_q  = 1'b1;
+                    ea_ln_q = va_ln;
+                    ea_tt_q = 3'd4;
+                }
+            }
+        }
+        always_ff {
+            for p in 0..MW {
+                s1_pz_q[p] = (tc_hv[p] & tc_pz[p]) != '0;
+            }
+            if cap_go {
+                cpz_q = if l_cap ? tc_pz[TC_V][vic] : tc_pz[TC_P][p_way];
+            }
+        }
+    } else {
+        assign e_mbld    = 1'b0;
+        assign e_mbset   = '0;
+        assign e_mbway   = '0;
+        assign e_sxw     = 1'b0;
+        assign e_wtw     = 1'b0;
+        assign e_drw     = 1'b0;
+        assign e_fxb     = '0;
+        assign e_blk     = 1'b0;
+        assign e_blk_ln  = '0;
+        assign e_ev1     = 1'b0;
+        assign e_ev1_ln  = '0;
+        assign e_ea_ln   = '0;
+        assign e_vec     = '0;
+        assign e_vpz     = '0;
+        assign e_bt_d    = fill_data;
+        assign e_bt_c    = '0;
+        assign e_wt_m    = sl_q.mask;
+        assign e_wt_d    = sl_q.wdata;
+        assign e_wt_c    = '0;
+        assign e_sx_m    = a_q[HEAD_PORT].mask;
+        assign e_sx_d    = a_q[HEAD_PORT].wdata;
+        assign e_sx_c    = '0;
+        assign e_dr_s    = i_drain_strb;
+        assign e_dr_d    = i_drain_data;
+        assign e_dr_c    = '{default: '0};
+        assign e_fx_v    = 1'b0;
+        assign e_fx_set  = '0;
+        assign e_fx_dw   = '0;
+        assign e_fx_way  = '0;
+        assign e_fx_d    = '0;
+        assign e_fx_c    = '0;
+        assign e_pz_v    = 1'b0;
+        assign e_pz_set  = '0;
+        assign e_pz_way  = '0;
+        assign e_clr_v   = 1'b0;
+        assign e_clr_set = '0;
+        assign e_clr_way = '0;
+        assign e_wb_d    = cap_dat;
+        assign o_ras     = 0 as soc_pkg::RasErr;
+        assign e_busy    = 1'b0;
     }
 
     // ---- observation ----
@@ -1424,5 +2054,5 @@ pub module dcache::<CFG: core_cfg> #(
     #[ifndef(HELIODOR_CHK)]
     assign o_chk = 0;
 
-    assign o_idle = !mshr_live1 && !sl_v && !own_unc_q && !wb_v_q && !pin_live;
+    assign o_idle = !mshr_live1 && !sl_v && !own_unc_q && !wb_v_q && !pin_live && !e_busy;
 }

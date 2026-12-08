@@ -20,7 +20,8 @@
 /// - every op sends exactly one completing packet, its rd packet;
 ///   amocas.q's rd+1 packet before it is a pair packet
 /// - a read whose fill ends with FILL_ERR completes the op with an access
-///   fault (cause 5 LR, 7 otherwise) before any write
+///   fault (cause 5 LR, 7 otherwise) before any write, and a read of a
+///   poisoned line with a hardware error (cause 19)
 ///
 /// # Rationale
 ///
@@ -249,6 +250,7 @@ pub module atomic_unit::<CFG: core_cfg> (
     var lf_q     : logic                         ; // the WB shell's leaf result is due
     var pass_q   : logic                         ; // a write passed
     var err_q    : logic                         ; // the read's fill ended with a bus error
+    var hwe_q    : logic                         ; // ... or found the line poisoned
     var rsv_v_q  : logic                         ;
     var rsv_pa_q : pma_pkg::Pa                   ;
     var lfsr_q   : logic      <16>               ;
@@ -334,6 +336,7 @@ pub module atomic_unit::<CFG: core_cfg> (
     let ev_err : logic = i_evt.valid && i_evt.kind == EvKind::FILL_ERR;
     let err_pk : logic = ev_err && !pany_q && i_evt.fill_id == fid_q;
     let err_rs : logic = ev_err && r_miss && i_evt.fill_id == i_resp.fill_id;
+    let r_pz   : logic = rsp && !wr_q && r_kind == RespKind::RETRY && i_resp.reason == RetryReason::POISON;
 
     let hid    : logic<16> = i_hart_id[15:0] ^ i_hart_id[31:16] ^ i_hart_id[47:32] ^ i_hart_id[63:48];
     let bo_rnd : logic<16> = lfsr_q ^ hid;
@@ -374,6 +377,7 @@ pub module atomic_unit::<CFG: core_cfg> (
             lf_q      = 1'b0;
             pass_q    = 1'b0;
             err_q     = 1'b0;
+            hwe_q     = 1'b0;
         } else {
             if r_pass {
                 pass_q = 1'b1;
@@ -400,6 +404,7 @@ pub module atomic_unit::<CFG: core_cfg> (
                 started_q = 1'b0;
                 lf_q      = 1'b0;
                 err_q     = 1'b0;
+                hwe_q     = 1'b0;
             } else {
                 case ph_q {
                     Ph::IDLE: if accept {
@@ -412,6 +417,7 @@ pub module atomic_unit::<CFG: core_cfg> (
                         cas_k_q  = 2'd0;
                         pass_q   = 1'b0;
                         err_q    = 1'b0;
+                        hwe_q    = 1'b0;
                         ph_q     = if i_op.xmiss ? Ph::XLATE : if i_op.amo.op == AmoOp::CAS ? Ph::CAS : Ph::WAIT;
                     }
                     Ph::XLATE: if pa_in {
@@ -479,8 +485,9 @@ pub module atomic_unit::<CFG: core_cfg> (
                         } else if restart {
                             wr_q = 1'b0;
                             ph_q = Ph::BACK;
-                        } else if err_rs {
+                        } else if err_rs || r_pz {
                             err_q = 1'b1;
+                            hwe_q = r_pz;
                             ph_q  = Ph::DONE;
                         } else if r_retry || ((r_miss || r_busy) && wake_rs) {
                             ph_q = Ph::REQ;
@@ -576,7 +583,7 @@ pub module atomic_unit::<CFG: core_cfg> (
         o_wb.pair = ph_q == Ph::HI_WB;
         if err_q {
             o_wb.exc.valid = 1'b1;
-            o_wb.exc.cause = if is_lr ? 6'd5 : 6'd7;
+            o_wb.exc.cause = if hwe_q ? 6'd19 : if is_lr ? 6'd5 : 6'd7;
             o_wb.exc.tsel  = exc_pkg::TvSel::VAL;
             o_wb.exc.gva   = op_q.gva;
             o_wb.tval      = op_q.va;
