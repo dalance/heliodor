@@ -629,7 +629,7 @@ Linux (`test_soc_71io_linux_boot`、W2 N=1): 22,068,705 cycles (前は 22,067,32
 #### 検証
 
 - 誤りの注入: 実際の配列のビットを反転させる仕組みが要る。M-mode の custom CSR (0x7C0 台) で「次に書く語の指定したビットを反転する」を配列ごとに指定し、C のテスト (test/ras) が各配列の訂正、再読み込み、毒、RNMI を確かめる。RERI の `eid` は記録の経路の試験に使う。
-- 長いゲート: 手順 3〜5 はメモリ系を変えるので、手順ごとに N=4 boot を回す。`ECC_EN` を on にした構成でも全ゲートを回し、サイクル数が変わらないことを確かめる。
+- 長いゲート: 手順 3〜5 はメモリ系の作り変えが続くので、N=4 boot は手順 5 の後に 1 回だけ回す (2026-12-08、ユーザ)。手順ごとのゲートは既定の試験、lockstep、hvlinux_aia、N=2 で、別々の worktree で並行に回す。N=1 (`test_soc_linux_boot`) は lockstep と同じ 5.15 N=1 の image なので節目だけに回す。`ECC_EN` を on にした構成でも全ゲートを回し、サイクル数が変わらないことを確かめる。
 
 #### 手順 1 の設計と結果 (2026-12-08)
 
@@ -679,6 +679,71 @@ directed テスト (`test/ras/rnmi.S`、`tb/test_ras.veryl`、boot_soc_harness�
 既存のゲートの値 (`RNMI_EN` 0): default の `veryl test` は 894 / 0 (新しい 2 本を除く 892 本は変更前の `bb7a11d3` と出力の全行が一致、`fell_back` 0)。`veryl check` は警告ゼロ。長いゲートも一致した: lockstep 10,244,837 (hash 60e504ab77211f61)、N=1 10,244,783、hvlinux_aia 14,821,653。
 
 残したこと: `-DRNMI` のファームウェアで Linux を boot すること、`gdb_soc_harness` と `spec_soc_harness` の `RNMI_EN` (手順 6)、仕様の本文どおりの unexpected trap (上) を構成で選べるようにするかどうか。
+
+#### 手順 2 の設計と結果 (2026-12-08)
+
+参照は RERI 1.0.0 (`riscv-non-isa/riscv-ras-eri` の `reri_err_reporting.adoc`、`b1573c8c`、2026-11-01)。仕様の本文を取得して確かめた。
+
+構成とメモリマップ:
+
+- `soc_pkg::RERI_EN` (0) を `heliodor_soc_smp` の `RERI_EN` の既定にした。`boot_soc_harness` も同じ既定で SoC へ渡す。0 なら復号の窓も割込みのソースも RNMI への OR も無く、今の回路と同じになる。
+- 窓は `soc_pkg::RERI_BASE` = `0x0304_0000` から 64 KiB (16 ページ)。バンク 1 つに 4 KiB のページを 1 つ当てる (仕様の注が勧める形で、加算器なしで復号できる)。ページ 0 がメモリ系のバンク、ページ 1 + h が hart h のバンク。実装していないページと予約の番地は 0 を読み、書き込みを無視する。IOMMU (`0x0301_0000`) の後ろで、QEMU virt でも使われていない範囲 (PCIe PIO と IOMMU の後、`0x0400_0000` の手前) にある。UART の復号 (`paddr[31:28] == 1`) とも重ならない。
+- PMA の表は `tb_platform_pkg::MAP_RAS` (`MAP_AIA` に RERI の窓と `MAP_EXT` の外部 MMIO の窓を足したもの)。既存の表には載せないので、既存のテストからは穴のまま。
+- 記録の数は定数 `RERI_HART_RECS` = 2 (0 が L1I と STLB、1 が L1D) と `RERI_MEM_RECS` = 3 (0 が L2、1 が DRAM のポート、2 が外部 MMIO のポートと I/O 経路)。後の手順の誤りの発生源ごとに記録を分け、別の部品の誤りが互いを上書きしないようにした。
+
+`reri_bank` (`src/peripheral/reri_bank.veryl`):
+
+- 見出し: `vendor_n_imp_id` は 0 (非商用)。`bank_info` は version 1、layout 0、`n_err_recs` が記録の数、`inst_id` がページの番号 (メモリ系 0、hart h が 1 + h)。`valid_summary` は sv = 1 と各記録の v。
+- 記録は仕様の 6 つのレジスタを全て持つ。64 ビットのレジスタでバイトの strobe が効き、4 バイトのアクセスはその半分だけを読み書きする (仕様どおり、8 バイトのアクセスを 2 つの 4 バイトに分けても意味が変わらない)。
+- `control_i`: else (リセット 1)、cece、ces、ueds、uecs (リセット 0) と eid を持つ。sinv と srdp は書いたときだけ働き、0 を読む。srdp を先に適用するので、両方を立てると rdip を立てて v を落とす。
+- `status_i`: v と rdip 以外の定義済みのフィールドは全て書ける (注入の記録を組むため)。書き込みは v が 0 のときだけ受け付ける。`addr_info_i`、`info_i`、`suppl_info_i`、`timestamp_i` も同じく v が 0 のときだけ書ける。同じサイクルに hardware の報告が記録されれば、ソフトウェアの書き込みは捨てる (仕様の「hardware が先に書いたら受け付けない」)。
+- 記録の規則は仕様の擬似コードそのまま: v が 1 なら、重い誤りが上書きして mo を落とし、同じ重さなら mo を立てて pri が高いときだけ上書きする。どちらでも rdip を落とし、クラスのビットは sticky。v が 0 なら新しく記録して rdip を立てる。上書きでは pri、c、tt、ait、iv、siv (0)、tsv (1)、scrub (0)、ec と `addr_info_i`、`info_i`、`timestamp_i` (mtime) を書く。
+- CE の数え: cece が 1 なら CE ごとに cec を足し、溢れたら ceco を立てる。v が 0 でも数える。UED と UEC は cec と ceco を変えない。cece が 1 の CE はそれ自体では知らせず、ceco が 0 から 1 になるときに ces の信号を出す。else が 0 の記録は記録も数えも知らせもしない。
+- 注入: eid に 0 でない値を書くと 1 サイクルに 1 ずつ減り、0 になったときに記録が無効なら v と rdip を立て、`status_i` に置いたクラスの信号を出す。既に有効なら何もしない (仕様の「v の 0 から 1 への遷移が信号を作る」)。数えている途中に eid を書き直すとその値から数え直し、0 を書くと止まる。
+- 信号: 信号の要求は記録ごとに選択の値 (1 低、2 高、3 platform) ごとに 1 ビットに保持し、ソフトウェアが記録を片付ける (sinv で v を落とす、または `status_i` の書き込みが受け付けられる) まで保つ。バンクの出力はその OR のレベル。
+
+信号の割り当て (仕様の符号化 0〜3 に対応させる):
+
+| 選択の値 | 意味 (仕様) | heliodor |
+|---|---|---|
+| 0 | 知らせない | — |
+| 1 | 低優先度の RAS 信号 | APLIC (PLIC) のソース 17 (`RERI_LO_SRC`)、全バンクの OR |
+| 2 | 高優先度の RAS 信号 | `RNMI_EN` なら RNMI: hart h のバンクは hart h、メモリ系のバンクは hart 0。`RNMI_EN` が 0 ならソース 18 (`RERI_HI_SRC`) |
+| 3 | platform 固有の RAS 信号 | ソース 18 (RNMI の有無によらない配線の割込み) |
+
+RNMI は `i_rnmi` (SoC の入力) と OR して各コアの RNMI の入力に入る。レベルなので、RNMI の handler は MNRET の前に記録を片付ける (sinv) 必要がある。ソース 17 と 18 は他の装置 (UART 10、DMA 12〜13、IOMMU 14〜16) と重ならない。
+
+接続した誤りの発生源 (メモリ系のバンク):
+
+- 記録 1 (DRAM のポート): mem_ctrl に `o_ras_*` を足した (sticky の `o_axi_err` はそのまま)。R は 1 つの読み (ライン、または単発) の最初のエラーのビートだけを報告する (8 ビートのラインが全てエラーでも mo を立てない)。番地はそのビートの PA (ラインの読みはラインの先頭から順に来るので、最初のビートならラインの先頭)。B は write buffer の先頭の entry の最初の dword の PA。protocol の誤り (`o_axi_err[2]`) は番地なし。
+- 記録 2 (外部 MMIO のポート): `mmio_axi` に `o_ras*` を足した (`o_err` はそのまま)。番地は転送の PA。
+- 分類: 読みのエラーは、その読みを要求したアクセスを precise な access fault にするか (§4.8.2)、誰も待たない prefetch なので、UED (deferred) とした。書きのエラーは命令に結べず、データが失われるので UEC。ec は 22 (Protocol Error - illegal input/output)、protocol の誤りは 23 (illegal/unexpected state、UEC)。tt は読み 4、書き 5 (明示的な読み書き)、ait 1 (SPA)、`info_i` の [1:0] は AXI の応答 (2 SLVERR、3 DECERR)。同じサイクルに同じ記録へ 2 つ来たら重いもの (protocol、B、R の順) だけを記録する (仕様が許す)。
+- ラインフィルの読みのエラー (§4.8.2) は mem_ctrl の R のエラーそのものなので、記録 1 に入る。コア側に別の hook は足していない。どのアクセス (load、PTW、AMO、fetch、prefetch、drain の RFO) かは mem_ctrl から見えないので、記録には区別が無い。drain の RFO のエラーは store を捨てるので、本来は UEC が正しいが、今は UED として記録される (後の手順で drain の側から報告する余地がある)。
+- 後の手順の入口: 各バンクの各記録に `soc_pkg::RasErr` (valid、sev = CE/UED/UEC、pri、c、ec、tt、av と addr、iv と info) の報告の入力がある。hart のバンクの 2 つとメモリ系の記録 0 (L2) は今は 0 につないでいる。
+
+テスト:
+
+- `tb/test_reri_bank.veryl` (`test_reri_bank`、既定の suite): バンク単体に報告を直接入れ、上書きの規則 (同じクラスで pri が高いと上書きして mo、低いと mo だけ、重いクラスが上書きして mo を落とし下のクラスを sticky に残す)、cec の数えと溢れ (ceco と ces の信号、cece の CE は知らせない)、v が 1 の間の `status_i` の書き込みの拒否、rdip の無い sinv が効かないこと、srdp と sinv、`status_i` の書き込み、2 つの記録の独立と `valid_summary`、uecs = 2 の信号と記録を片付けたときの解放、timestamp を確かめる。
+- `test/ras/reri.c` (`reri_start.S`、`reri.ld`、`Makefile`、`reri.hex`) と `tb/test_ras.veryl` の `reri_harness` (boot_soc_harness、AIA、`MAP_RAS`、DRAM のスレーブは 2 MiB で `0x8020_0000` から上は DECERR、外部 MMIO のスレーブのモデル、`AXI_ERR_EXP`、`MMIO_ERR_EXP` 2'b11)。プログラムは Smrnmi の有無を mnstatus の読みで調べる。手順は reri.c の冒頭のとおり: 見出しとリセット値と 4 バイトの読み、WARL、eid による CE の注入とソース 17、UED の注入と RNMI (無ければソース 18)、メモリ系のバンクへの UEC の注入 (uecs = 3 でソース 18、uecs = 2 で hart 0 の RNMI)、eid の数え下げと取り消し、有効な記録への注入と else = 0 の注入が知らせないこと、外部 MMIO のポートの本物のエラー (読みの SLVERR が load access fault と UED、2 つ目で mo、書きの SLVERR が UEC で上書き、その後の UED は上書きしない、rdip の無い sinv、書きのエラーで RNMI、読みのエラーでソース 17)、DRAM のポートの本物のエラー (スレーブの無い DRAM へのキャッシュ可能な load と、Svpbmt NC の alias を MPRV で通した store の DECERR、UEC をソース 17 で)。
+- `test_reri_w2`、`test_reri_w4` (`RNMI_EN` 1)、`test_reri_nornmi_w2` (`RNMI_EN` 0): 既定の suite。合格、40,016 / 38,913 / 39,769 サイクル。`test_reri_bank` も合格。
+
+cosim:
+
+- spike は RERI を持たない。既存の装置の扱い (DMA と IOMMU は cosim のテストが無く、IMSIC は窓を device の領域にして、hart の MSI の store だけを spike へ渡す) に合わせ、cosim の地図 `ras` (`arch` に RERI の窓を device の領域として足したもの) を足した。device の読みは DUT の値を spike に返すので、レジスタの値は比べない (比べるのは命令の結果の流れ)。RNMI は手順 1 の shim がそのまま spike に入れる。
+- APLIC の MSI は spike から見えず (`test_aplic` も cosim が無い)、バスエラーは spike のメモリでは起きないので、cosim には `-DCOSIM` で APLIC とバスエラーの手順を除いた `reri_cosim.hex` を使う。`test_cosim_spike_reri_w2`、`_w4` (`#[ignore]`): 合格。4,282 記録、割込み 2 (どちらも RNMI)、device の値 36、tohost の store で比較を終える。
+
+仕様の曖昧な点と選んだこと:
+
+- 注入の信号と cece: 注入は「`status_i` に置いたクラスの信号」を出すと書かれ、cece の規則 (CE の記録は信号を出さない) との関係は書かれていない。注入は数える誤りではないので cece によらず信号を出すことにした。
+- else が 0 のときの注入: 本文は else が 0 なら新しい誤りを記録も信号もしないとする。注入は誤りの検出ではないので v は立てるが、信号は else が 1 のときだけ出す。
+- 同じクラスで pri が低い誤り (上書きしない) も「記録を書いた」(mo と rdip を変える) ので、そのクラスの信号を出す。
+- `status_i` 以外の記録のレジスタの書き込みの条件は書かれていない。注入のためだけに書ける必要があるので、`status_i` と同じく v が 0 のときだけ受け付ける。
+- rdip を直接書けるかは書かれていない。srdp があるので書けない (WARL) とした。
+- 信号の形 (レベルかパルスか、いつ落ちるか) は仕様の外。RNMI はレベルの入力なので、記録を片付けるまで保つレベルにした。
+- 本文の `n_err_recs` の説明の「最後の記録は offset (64 + 63 * n_err_recs)」は (64 + 64 * (n_err_recs − 1)) の誤記と読んだ (レイアウトの表と一致する方)。
+- リセット値は仕様では未規定。else は 1 (リセット直後のバスエラーも記録に残る)、信号の選択は 0 (注が勧める)、他は 0。リセットは `sys_rst` (ndmreset でも消える)。
+
+既存のゲートの値 (`RERI_EN` 0): 既定の試験は 898 通過、0 失敗 (新しい試験 4 つを除く 894 件は出力が基準と 1 行も違わない。メモリを積み上げるので test_w2_、test_w4_、残りを分けて順に回した)。lockstep 10,244,837 (hash 60e504ab77211f61)、N=1 `test_soc_linux_boot` 10,244,783、`test_soc_hvlinux_aia` 14,821,653、N=2 13,793,079 (hash 780611303bce6149) で、すべて基準と同じ。いずれも fell_back 0。N=4 (`test_soc_smp_linux_boot_4hart`) は未実行で、手順 2 の残り。
 
 ## 8. M4 軽い拡張 (概要)
 
