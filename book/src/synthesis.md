@@ -98,6 +98,42 @@ rather than small:
   macros freely.
 - The clock period is 30 ns (`constraint.sdc`).
 
+### Post-route ECO
+
+The flow repairs hold after clock tree synthesis and global routing, on
+parasitics estimated from the placement and the global routes. On the
+parasitics extracted from the detailed routing, 732 endpoints of the 2-wide core
+still miss hold by up to 1.7 ns, all but ten of them at the data inputs of the
+SRAM macros. `eco.sh` repairs them on the routed design and routes only what
+the repair changes:
+
+```bash
+NUM_CORES=4 synth/orfs/eco.sh core_w2   # after run.sh core_w2 finish
+```
+
+`eco.tcl`, which it runs, extracts the parasitics of the routed design and
+repairs hold on them with a margin of 0.1 ns. The routed cells stay fixed while
+the detailed placer places the new buffers in the gaps between them. The global
+router runs in incremental mode around the repair and routes only the nets the
+repair changed, and the detailed router routes only the nets without wires and
+keeps the rest. Three details keep the routing incremental:
+
+- `pin_access` runs after the incremental global routing ends. Inside it, the
+  new access points mark every net as changed, and the global router drops the
+  detailed routing of all of them.
+- The detailed router runs with `-no_pin_access`, so the access points are
+  computed once. The router keeps them and updates them for the cells the
+  antenna repair adds and moves.
+- The tie nets to macro pins are routed again from their guides. With their old
+  wires kept, the detailed router finds no access point for some of these pins
+  and stops.
+
+Antenna repair then alternates with detailed routing until no violation
+remains, and `eco.sh` runs the fill, report and GDS stages again on the result.
+The routed design before the first ECO is kept as `5_2_route_pre_eco.odb`.
+For the 2-wide core the ECO inserts 1,729 hold buffers and 80 diodes and ends
+with no hold, antenna or detailed routing violations.
+
 ### Results
 
 For the 2-wide core:
@@ -114,9 +150,9 @@ For the 2-wide core:
 | Detailed routing violations | 0 |
 
 The run takes about 38 hours on four threads: about 15 hours in the timing
-repair after global routing and 8 in detailed routing.
-Timing does not close at 30 ns, and a few antenna, hold, slew and capacitance
-violations remain. These figures change as the design changes; use them as an order
+repair after global routing and 8 in detailed routing. The ECO adds about 5
+hours, and the final report after it 3. Timing does not close at 30 ns, and
+slew and capacitance violations remain. These figures change as the design changes; use them as an order
 of magnitude.
 
 ![Layout of the 2-wide core](img/layout.png)
