@@ -908,7 +908,7 @@ timing と Phase 18 への申し送り:
 - capture: A + 1 の復号と訂正が書き戻しの buffer (フロップ) の前に直列に入る。長ければ訂正を buffer の後ろ (書き出しの前) に移せる (書き出しは少なくとも 1 サイクル後)。
 - 面積: data の SRAM が 12.5 % 増える (64 → 72 ビット)。merge buffer 512 + 8 ビット、修理の register 約 80 ビット、ECC action の register、`pz` のフロップ (set × way、32 KiB 8 way で 512 ビット)、tag の読み手 1 つ (tag の SRAM の写しが 1 つ増える: `dcache_tags` は読み手ごとに写しを持つ)。tag の写しを足さずに済ませるなら、ECC action を drain の読み手 (`TC_W`) か victim の読み手に相乗りさせる形がある。
 
-既存のゲートの値 (`ECC_EN` 0、`1c2757b0`): 既定の試験は 904 通過、0 失敗 (新しい試験 `test_ecc_l1d_w2`、`_w4` を除く 902 件のうち 900 件は出力が手順 4 の `57c089eb` と 1 行も違わない。違う 2 件は `ECC_EN` 1 の `test_ecc_w2` / `_w4` で、上の部分書き込みの読みの分だけサイクル数が変わり、retire の hash は同じ。test_w2_、test_w4_、残りを分けて順に回した)。`veryl check` は警告ゼロ。lockstep 10,244,837 (hash 60e504ab77211f61)、`test_soc_hvlinux_aia` 14,821,653、N=2 13,793,079 (hash 780611303bce6149) で、すべて基準と同じ。いずれも fell_back 0。N=4 (`test_soc_smp_linux_boot_4hart`) と N=4 ioload (`test_soc_smp_linux_boot_4hart_ioload`) は手順 3〜5 をまとめて確かめるもので、この文書の commit の時点では走行中。
+既存のゲートの値 (`ECC_EN` 0、`1c2757b0`): 既定の試験は 904 通過、0 失敗 (新しい試験 `test_ecc_l1d_w2`、`_w4` を除く 902 件のうち 900 件は出力が手順 4 の `57c089eb` と 1 行も違わない。違う 2 件は `ECC_EN` 1 の `test_ecc_w2` / `_w4` で、上の部分書き込みの読みの分だけサイクル数が変わり、retire の hash は同じ。test_w2_、test_w4_、残りを分けて順に回した)。`veryl check` は警告ゼロ。lockstep 10,244,837 (hash 60e504ab77211f61)、`test_soc_hvlinux_aia` 14,821,653、N=2 13,793,079 (hash 780611303bce6149) で、すべて基準と同じ。いずれも fell_back 0。N=4 (`test_soc_smp_linux_boot_4hart`) と N=4 ioload (`test_soc_smp_linux_boot_4hart_ioload`) は手順 3〜5 をまとめて確かめるもので、`1c2757b0` で 18,883,732 と 20,691,749。どちらも基準と同じ (fell_back 0)。
 
 仕様と計画の曖昧な点と選んだこと:
 
@@ -919,7 +919,7 @@ timing と Phase 18 への申し送り:
 - RNMI は RERI の uecs の設定で選ぶ (手順 4 と同じ)。RERI の設定によらず RNMI を上げる形にはしていない。
 - PTW が毒を読んだときの例外も cause 19 にした。
 
-残したこと: N=4 と N=4 ioload の結果 (走行中)。`ECC_EN` 1 の長いゲート (手順 6)。merge buffer の読みのコストの性能の測定 (`ECC_EN` 1 の SPEC)、ECC action の tag の読み手を既存の読み手と共用するかどうか、取り消しの経路と符号化の段 (Phase 18 の合成を見て)。
+残したこと: `ECC_EN` 1 の長いゲート (手順 6)。merge buffer の読みのコストの性能の測定 (`ECC_EN` 1 の SPEC)、ECC action の tag の読み手を既存の読み手と共用するかどうか、取り消しの経路と符号化の段 (Phase 18 の合成を見て)。
 
 ## 8. M4 軽い拡張 (概要)
 
