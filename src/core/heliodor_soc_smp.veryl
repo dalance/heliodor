@@ -121,6 +121,8 @@ pub module heliodor_soc_smp #(
     param RNMI_EXC_VEC: u64 = RESET_PC + soc_pkg::RNMI_EXC_OFF,
     // RERI error banks.
     param RERI_EN: bit = soc_pkg::RERI_EN,
+    // Parity on the L1I data, the STLBs and the L2 data.
+    param ECC_EN: bit = soc_pkg::ECC_EN,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
@@ -260,6 +262,8 @@ pub module heliodor_soc_smp #(
     i_rnmi: input logic<N_HARTS> = 0,
     // Per hart: the critical-error state of Smdbltrp (the hart has stopped).
     o_crit_err: output logic<N_HARTS>,
+    // ECC_EN: error injection (a test hook), to every hart and the L2.
+    i_ecc_inj: input soc_pkg::EccInj = 0,
     // Device-side CLINT/PLIC/UART accesses of this cycle: [0] read, [1] write.
     o_io_obs: output soc_pkg::IoObs [2],
     // Debug Module domain reset (power-on only) and its APB4 DMI port.
@@ -694,6 +698,11 @@ pub module heliodor_soc_smp #(
     var mm_ras      : logic<2>   ;
     var mm_ras_addr : pma_pkg::Pa;
     var mm_ras_resp : logic<2>   ;
+    var mc_ras_l2   : logic        ;
+    var mc_ras_l2ln : pma_pkg::Line;
+    var l2_x_perr   : logic        ;
+    var l2_inst_fix : logic        ;
+    var core_ras    : soc_pkg::RasErr [N_HARTS];
     // P9.2 Phase B: write-grant OWNERSHIP VETO. A non-WB write whose target
     // line is OWNED by a hart other than the writer must wait: the owner's
     // dirty copy is the only truth and its later writeback would bury this
@@ -862,6 +871,7 @@ pub module heliodor_soc_smp #(
         D_SPH   : D_SPH   ,
         WB_N    : AXI_WB_N,
         IO_SLOTS: IO_SLOTS,
+        ECC_EN  : ECC_EN  ,
     ) (
         clk                                                 ,
         rst           : sys_rst                             ,
@@ -960,6 +970,10 @@ pub module heliodor_soc_smp #(
         o_ras_baddr   : mc_ras_baddr                        ,
         o_ras_bresp   : mc_ras_bresp                        ,
         o_ras_p       : mc_ras_p                            ,
+        i_x_perr      : l2_x_perr                           ,
+        o_l2_inst_fix : l2_inst_fix                         ,
+        o_ras_l2      : mc_ras_l2                           ,
+        o_ras_l2_line : mc_ras_l2ln                         ,
         o_wb_full     : ctrl_wb_full                        ,
         i_drain       : sys_drain                           ,
         o_axi_idle    : mc_idle                             ,
@@ -1012,6 +1026,7 @@ pub module heliodor_soc_smp #(
         SPH    : D_SPH + 1,
         N_SLOTS: MC_N   ,
         IDX_W  : L2_IDX_W,
+        ECC_EN : ECC_EN  ,
     ) (
         clk                          ,
         rst          : sys_rst       ,
@@ -1047,6 +1062,10 @@ pub module heliodor_soc_smp #(
         i_w_cadd_own : l2_wcadd_own  ,
         i_wdata      : bus_dram_wdata,
         i_wstrb      : bus_dram_wstrb,
+        o_x_perr     : l2_x_perr     ,
+        i_inst_fix   : l2_inst_fix   ,
+        i_inj        : i_ecc_inj.l2  ,
+        i_inj_pa     : i_ecc_inj.addr,
     );
     // Constant AXI attributes: INCR bursts of 8-byte beats, Normal
     // Non-cacheable Bufferable, no exclusive access.
@@ -1904,7 +1923,8 @@ pub module heliodor_soc_smp #(
     // RERI error banks. AXI errors are interconnect protocol errors (ec 22;
     // 23 for a protocol fault of the slave): a read error is deferred to the
     // access it faults (UED), a write error reaches no one (UEC). One report
-    // per record and cycle, the most severe.
+    // per record and cycle, the most severe. An L2 parity error is a
+    // corrected cache block data error (ec 3) of a read.
     if RERI_EN :g_reri {
         var mem_err : soc_pkg::RasErr [soc_pkg::RERI_MEM_RECS];
         var mem_sig : logic<3>                               ;
@@ -1930,6 +1950,14 @@ pub module heliodor_soc_smp #(
                 mem_err[1].addr  = (if mc_ras_b ? mc_ras_baddr : mc_ras_raddr) as 64;
                 mem_err[1].iv    = 1'b1;
                 mem_err[1].info  = {62'd0, (if mc_ras_b ? mc_ras_bresp : mc_ras_rresp)};
+            }
+            if mc_ras_l2 {
+                mem_err[0].valid = 1'b1;
+                mem_err[0].sev   = soc_pkg::RAS_CE;
+                mem_err[0].ec    = 8'd3;
+                mem_err[0].tt    = 3'd4;
+                mem_err[0].av    = 1'b1;
+                mem_err[0].addr  = {mc_ras_l2ln, 6'd0} as 64;
             }
             if mm_ras != 2'b00 {
                 mem_err[2].valid = 1'b1;
@@ -1960,7 +1988,10 @@ pub module heliodor_soc_smp #(
         );
         for h in 0..N_HARTS :g_hart {
             var errs: soc_pkg::RasErr [soc_pkg::RERI_HART_RECS];
-            assign errs = '{default: 0 as soc_pkg::RasErr};
+            always_comb {
+                errs    = '{default: 0 as soc_pkg::RasErr};
+                errs[0] = core_ras[h];
+            }
             inst u_reri: reri_bank #(
                 RECS   : soc_pkg::RERI_HART_RECS,
                 INST_ID: h + 1                  ,
@@ -2279,6 +2310,7 @@ pub module heliodor_soc_smp #(
                 IMSIC_IDS     : IMSIC_IDS     ,
                 GEILEN        : GL            ,
                 RNMI_EN       : RNMI_EN       ,
+                ECC_EN        : ECC_EN        ,
             ) (
                 clk                                            ,
                 rst                  : core_rst[h]             ,
@@ -2333,6 +2365,8 @@ pub module heliodor_soc_smp #(
                 i_rnmi_irq_pc        : RNMI_IRQ_VEC            ,
                 i_rnmi_exc_pc        : RNMI_EXC_VEC            ,
                 o_crit_err           : o_crit_err[h]           ,
+                i_ecc_inj            : i_ecc_inj               ,
+                o_ras                : core_ras[h]             ,
                 o_retire             : ret                     ,
                 o_irq_evt            : o_irq_evt[h]            ,
                 o_retire_dm          : o_retire_dm[h]          ,
@@ -2371,6 +2405,7 @@ pub module heliodor_soc_smp #(
                 IMSIC_IDS     : IMSIC_IDS     ,
                 GEILEN        : GL            ,
                 RNMI_EN       : RNMI_EN       ,
+                ECC_EN        : ECC_EN        ,
             ) (
                 clk                                            ,
                 rst                  : core_rst[h]             ,
@@ -2425,6 +2460,8 @@ pub module heliodor_soc_smp #(
                 i_rnmi_irq_pc        : RNMI_IRQ_VEC            ,
                 i_rnmi_exc_pc        : RNMI_EXC_VEC            ,
                 o_crit_err           : o_crit_err[h]           ,
+                i_ecc_inj            : i_ecc_inj               ,
+                o_ras                : core_ras[h]             ,
                 o_retire             : ret                     ,
                 o_irq_evt            : o_irq_evt[h]            ,
                 o_retire_dm          : o_retire_dm[h]          ,

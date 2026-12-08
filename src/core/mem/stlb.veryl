@@ -21,9 +21,13 @@
 /// - an invalidation other than an SFENCE.VMA with an address clears every
 ///   entry: guest fences and ASID-only fences are rare, and the cache holds
 ///   no guest translations to keep
+/// - parity (ECC_EN), one even bit per row: a valid way of the looked-up
+///   set with a wrong bit does not hit and is invalidated in the answer
+///   cycle (o_perr), so the walk reads memory and refills it
 pub module stlb #(
-    param SETS: u32 = 128,
-    param WAYS: u32 = 4  ,
+    param SETS  : u32 = 128 ,
+    param WAYS  : u32 = 4   ,
+    param ECC_EN: bit = 1'b0,
 ) (
     clk: input clock,
     rst: input reset,
@@ -52,11 +56,20 @@ pub module stlb #(
 
     /// Applied on this edge
     i_inv: input xlate_pkg::TlbInv,
+
+    /// ECC_EN, with o_hit: a parity error in the set
+    o_perr  : output logic    ,
+    /// Arms an injected parity error: the next write of the
+    /// entry of VPN i_inj_vpn
+    i_inj    : input  logic     = 1'b0,
+    /// See i_inj.
+    i_inj_vpn: input  logic<29> = 0   ,
 ) {
     const IW : u32 = tag_pkg::idx_w(SETS);
     const WW : u32 = tag_pkg::idx_w(WAYS);
     const TW : u32 = 29 - IW;
-    const ROW: u32 = TW + 16 + 64;
+    const DR : u32 = TW + 16 + 64; // tag, ASID and PTE
+    const ROW: u32 = if ECC_EN ? DR + 1 : DR;
 
     var v_q : logic<WAYS> [SETS];
     var rr_q: logic<WW>   [SETS];
@@ -67,6 +80,7 @@ pub module stlb #(
     var k_vpn_q : logic<29>  ;
     var k_asid_q: logic<16>  ;
     var k_mask_q: logic<WAYS>; // ways written in the read cycle
+    let k_set   : logic<IW>   = k_vpn_q[IW - 1:0];
 
     // The victim: the first invalid way, else the set's round-robin way.
     var w_way: logic<WAYS>;
@@ -76,7 +90,9 @@ pub module stlb #(
     }
     let wr: logic = i_wr && !i_inv.valid;
 
-    var rows: logic<ROW> [WAYS];
+    var rows : logic<ROW>  [WAYS];
+    var w_row: logic<ROW>        ;
+    var pbad : logic<WAYS>       ;
     for w in 0..WAYS :gen_way {
         inst u_row: sram_1r1w #(
             DEPTH: SETS,
@@ -88,17 +104,52 @@ pub module stlb #(
             o_rdata: rows[w]                                         ,
             i_we   : wr && w_way[w]                                  ,
             i_waddr: w_set                                           ,
-            i_wdata: {i_wr_vpn[28:IW], i_wr_asid, i_wr_pte} as ROW,
+            i_wdata: w_row                                           ,
         );
     }
+    let w_dr: logic<DR> = {i_wr_vpn[28:IW], i_wr_asid, i_wr_pte};
+    if ECC_EN :g_par {
+        var inj_q  : logic    ;
+        var inj_vpn: logic<29>;
+        let inj_hit: logic     = inj_q && wr && i_wr_vpn == inj_vpn;
+        always_ff {
+            if_reset {
+                inj_q   = 1'b0;
+                inj_vpn = '0;
+            } else if i_inj {
+                inj_q   = 1'b1;
+                inj_vpn = i_inj_vpn;
+            } else if inj_hit {
+                inj_q = 1'b0;
+            }
+        }
+        assign w_row = {(^w_dr) ^ inj_hit, w_dr};
+        var rd_q: logic;
+        always_ff {
+            if_reset {
+                rd_q = 1'b0;
+            } else {
+                rd_q = i_rd;
+            }
+        }
+        always_comb {
+            for w in 0..WAYS {
+                pbad[w] = rd_q && v_q[k_set][w] && !k_mask_q[w] && ^rows[w];
+            }
+        }
+    } else {
+        assign w_row = w_dr;
+        assign pbad  = '0;
+    }
+    assign o_perr = pbad != '0;
 
     var hit_w: logic<WAYS>;
     always_comb {
         for w in 0..WAYS {
-            let tag : logic<TW> = rows[w][ROW - 1:16 + 64];
+            let tag : logic<TW> = rows[w][DR - 1:16 + 64];
             let asid: logic<16> = rows[w][16 + 63:64];
             let glb : logic     = rows[w][5];
-            hit_w[w] = v_q[k_vpn_q[IW - 1:0]][w] && !k_mask_q[w] && tag == k_vpn_q[28:IW] && (glb || asid == k_asid_q);
+            hit_w[w] = v_q[k_vpn_q[IW - 1:0]][w] && !k_mask_q[w] && !pbad[w] && tag == k_vpn_q[28:IW] && (glb || asid == k_asid_q);
         }
     }
     assign o_hit = hit_w != '0;
@@ -132,9 +183,16 @@ pub module stlb #(
             } else {
                 v_q = '{default: '0};
             }
-        } else if wr {
-            v_q[w_set]  = v_q[w_set] | w_way;
-            rr_q[w_set] = rr_q[w_set] + 1;
+        } else {
+            // A parity error clears its ways; a write of the same set
+            // carries the clear.
+            if wr {
+                v_q[w_set]  = (if ECC_EN && w_set == k_set ? v_q[w_set] & ~pbad : v_q[w_set]) | w_way;
+                rr_q[w_set] = rr_q[w_set] + 1;
+            }
+            if pbad != '0 && !(wr && w_set == k_set) {
+                v_q[k_set] = v_q[k_set] & ~pbad;
+            }
         }
     }
 }

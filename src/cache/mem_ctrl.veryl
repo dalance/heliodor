@@ -73,6 +73,13 @@
 /// drain in order, and the requester has at most one CMO_HOME (its single
 /// D slot), so no retry is involved.
 ///
+/// L2 parity (ECC_EN): a lookup hit whose line has a parity error
+/// (i_x_perr) applies the hit's directory action and grant as usual, but
+/// its slot reads the line from DRAM (ST_AR) like a miss, and installs it
+/// with o_l2_inst_fix, which rewrites the L2 data and leaves the directory
+/// alone; the requester is invalidated on a write conflict as on a miss.
+/// An I-read does the same, though it installs nothing otherwise.
+///
 /// Protocol invariant relied upon: an accept grant ALWAYS starts the L1 fill
 /// (the requester suppresses its request when it could not start the fill).
 ///
@@ -159,6 +166,7 @@ pub module mem_ctrl #(
     const N_SLOTS  : u32 = IO_S + IO_SLOTS,
     const ID_W     : u32 = $clog2(N_SLOTS), // ARID = slot
     const SLOT_W   : u32 = $clog2(N_SLOTS),
+    param ECC_EN   : bit = 1'b0,
 ) (
     clk: input clock,
     rst: input reset,
@@ -317,6 +325,11 @@ pub module mem_ctrl #(
     o_ras_baddr: output pma_pkg::Pa,
     o_ras_bresp: output logic<2>   ,
     o_ras_p    : output logic      ,
+    // ECC_EN: the L2 parity error of a lookup hit, and its line.
+    i_x_perr     : input  logic          = 1'b0,
+    o_l2_inst_fix: output logic          ,
+    o_ras_l2     : output logic          ,
+    o_ras_l2_line: output pma_pkg::Line  ,
     // The write buffer has no free entry: the SoC grants no write.
     o_wb_full: output logic,
     // i_drain: no new AR is presented (the SoC also grants no write), so the
@@ -383,10 +396,12 @@ pub module mem_ctrl #(
     var inst_go_all: logic               [N_SLOTS]    ; // P9.2: INSTALL→STREAM go (assigned below)
     var lk_go_all  : logic               [N_SLOTS]    ; // P9.2: LOOKUP-hit grant go (assigned below)
     var lk_excl_w  : logic                            ; // P9.2: grant state for the lookup go
+    var lk_perr    : logic                            ; // ... whose L2 line has a parity error
     var inst_excl_w: logic               [N_SLOTS]    ; // P9.2: grant state at install go
     var buf_all    : logic        <64>   [N_SLOTS * 8];
     var rerr_all   : logic               [N_SLOTS]    ; // the first errored R beat of the slot's read
     var rerr_pa    : pma_pkg::Pa         [N_SLOTS]    ; // ... and its PA
+    var fix_all    : logic               [N_SLOTS]    ; // the slot rereads a line the L2 holds with a parity error
     // The legacy (MMIO) read channel stays ONE request per hart: a hart's
     // slots share it and the lowest-indexed asking slot takes the grant.
     var slot_bus_req: logic [N_SLOTS];
@@ -656,6 +671,7 @@ pub module mem_ctrl #(
         var pend_q : logic        <WB_N>    ; // write-buffer entries of the line a CMO_HOME waits for
         var buf_q  : logic        <64>   [8];
         var av_q   : logic        <8>       ; // the R beats in buf_q
+        var fix_q  : logic                  ; // the L2 hit had a parity error: read DRAM, rewrite the L2
         var wr_in  : logic                  ; // the request is a write
         var w_mine : logic                  ; // the granted write is this slot's
         if h == SBA_S :g_sbaw {
@@ -678,10 +694,11 @@ pub module mem_ctrl #(
         assign unc_all[h]   = unc_q;
         assign cmo_all[h]   = cmo_q;
         assign rom_all[h]   = rom_q;
+        assign fix_all[h]   = fix_q;
         // The uncached requester may leave (kill) or move to another line.
         let unc_live: logic = i_hreq[h] && i_hunc[h] && (i_haddr[h][pma_pkg::PALEN - 1:6] == line_q);
         assign ulive_all[h]  = unc_live;
-        assign inspec_all[h] = st_q == ST_GATHER && r_mine[h] && gcnt_q == 3'd7 && !unc_q && !iread_q;
+        assign inspec_all[h] = st_q == ST_GATHER && r_mine[h] && gcnt_q == 3'd7 && !unc_q && (!iread_q || fix_q);
         let ar_mine : logic = ar_busy_q && (ar_slot_q == (h as ID_W));
         assign rd_fly[h] = ar_mine || (st_q == ST_GATHER);
         assign r_ok[h]   = r_mine[h] && (st_q == ST_GATHER) && (i_rlast == (unc_q || (gcnt_q == 3'd7)));
@@ -727,6 +744,7 @@ pub module mem_ctrl #(
                 wr_q    = 1'b0;
                 cmo_q   = 1'b0;
                 uerr_q  = 1'b0;
+                fix_q   = 1'b0;
                 pend_q  = '0;
                 for l in 0..8 {
                     buf_q[l] = 64'd0;
@@ -749,6 +767,7 @@ pub module mem_ctrl #(
                             rom_q   = i_hunc[h] && i_hrom[h];
                             excl_q  = 1'b0;
                             uerr_q  = 1'b0;
+                            fix_q   = 1'b0;
                             wr_q    = wr_in;
                             cmo_q   = h <: D_SPH * N_HARTS && i_hunc[h] && i_hcmo[h];
                             st_q    = ST_LOOKUP;
@@ -779,6 +798,10 @@ pub module mem_ctrl #(
                             excl_q = rfo_q || (N_HARTS == 1);
                             scnt_q = 3'd0;
                             st_q   = ST_STREAM;
+                        } else if lk_go_all[h] && lk_perr {
+                            excl_q = lk_excl_w;
+                            fix_q  = 1'b1;
+                            st_q   = ST_AR;
                         } else if lk_go_all[h] {
                             for l in 0..8 {
                                 buf_q[l] = i_l2_cdata[l];
@@ -831,7 +854,7 @@ pub module mem_ctrl #(
                                 }
                                 if gcnt_q == 3'd7 {
                                     // An I-read does not install into the L2.
-                                    if iread_q {
+                                    if iread_q && !fix_q {
                                         scnt_q = 3'd0;
                                         st_q   = ST_STREAM;
                                     } else {
@@ -854,7 +877,9 @@ pub module mem_ctrl #(
                             scnt_q = scnt_q + 3'd1;
                         }
                         if inst_go_all[h] {
-                            excl_q = inst_excl_w[h];
+                            if !fix_q {
+                                excl_q = inst_excl_w[h];
+                            }
                             if !fwd_el {
                                 scnt_q = 3'd0;
                             }
@@ -990,6 +1015,7 @@ pub module mem_ctrl #(
     // An RFO invalidates the other sharers, a CMO_HOME every sharer.
     let lk_imask   : logic<N_HARTS> = if lk_cmo ? lk_shr : lk_others;
     let lk_hit_ok  : logic          = lk_v && !lk_cf && i_x_hit && !lk_owned;
+    assign lk_perr = ECC_EN && i_x_perr;
     let lk_need_inv: logic          = lk_hit_ok && (lk_rfo || lk_cmo) && (lk_imask != '0);
     // Grant policy: at N>1 a lookup-hit READ gets S even as the sole sharer
     // — an E grant here makes two read-spinning harts invalidate each other
@@ -1259,16 +1285,23 @@ pub module mem_ctrl #(
     // ------------------------------------------------------------------
     var inst_sel_v: logic;
     var inst_do   : logic; // the slot installs (vs abort)
+    var inst_fix  : logic; // ... rewrites the data of a line the L2 holds
+    var inst_fixi : logic; // ... for an I-read
     always_comb {
         inst_sel_v = 1'b0;
         inst_do    = 1'b0;
+        inst_fix   = 1'b0;
+        inst_fixi  = 1'b0;
         for h in 0..N_SLOTS {
             if inx_all[h] {
                 inst_sel_v = 1'b1;
                 inst_do    = iok_all[h];
+                inst_fix   = ECC_EN && fix_all[h];
+                inst_fixi  = ECC_EN && fix_all[h] && iread_all[h];
             }
         }
     }
+    assign o_l2_inst_fix = inst_fix;
 
     // The HART view of the installing slot (the abort invalidate's target,
     // and the in-place-overwrite sharer test). Identity at SPH=1.
@@ -1310,8 +1343,10 @@ pub module mem_ctrl #(
     // pointer line, owned-M, killed by the back-inv sent while the install
     // sat blocked WAITING for that very recall → stale reload → N=2 boot
     // Oops). After the recall the re-evaluated victim is unowned.
-    let inst_need_backinv: logic          = inst_do && i_iv_valid && !i_iv_owned && (i_iv_sharers != '0);
-    let inst_need_inv    : logic          = inst_sel_v && (inst_need_backinv || !inst_do);
+    // A fix finds its line in the L2 (the line is busy), so it has no victim;
+    // an I-read's requester holds no copy to invalidate.
+    let inst_need_backinv: logic          = inst_do && !inst_fix && i_iv_valid && !i_iv_owned && (i_iv_sharers != '0);
+    let inst_need_inv    : logic          = inst_sel_v && (inst_need_backinv || (!inst_do && !inst_fixi));
     let ev_i_addr        : logic<64>      = if inst_do ? i_iv_addr : {x_line_q, 6'd0};
     let ev_i_mask        : logic<N_HARTS> = if inst_do ? i_iv_sharers : inst_sel_hart_oh;
 
@@ -1322,7 +1357,7 @@ pub module mem_ctrl #(
 
     // Go/hold for the installing slot. Phase B: an OWNED victim must be
     // recalled before the eviction (engine request below).
-    let inst_blocked: logic = inst_do && (i_iv_blocked || i_iv_owned);
+    let inst_blocked: logic = inst_do && !inst_fix && (i_iv_blocked || i_iv_owned);
     for h in 0..N_SLOTS :gen_inst_go {
         assign inst_go_all[h] = inx_all[h] && !inst_blocked;
     }
@@ -1342,7 +1377,7 @@ pub module mem_ctrl #(
             }
         }
     }
-    let iv_recall_req: logic = inst_sel_v && inst_do && i_iv_valid && i_iv_owned;
+    let iv_recall_req: logic = inst_sel_v && inst_do && !inst_fix && i_iv_valid && i_iv_owned;
 
     // ------------------------------------------------------------------
     // P9.2 Phase B: recall engine. One outstanding recall, requested by the
@@ -1453,6 +1488,15 @@ pub module mem_ctrl #(
     assign o_ras_baddr = {wb_line[wb_hd], wb_lo[wb_hd], 3'd0};
     assign o_ras_bresp = i_bresp;
     assign o_ras_p     = p_err;
+    always_comb {
+        o_ras_l2 = 1'b0;
+        for h in 0..N_SLOTS {
+            if lk_go_all[h] && lk_perr {
+                o_ras_l2 = 1'b1;
+            }
+        }
+    }
+    assign o_ras_l2_line = x_line_q;
     always_ff (clk, rst) {
         if_reset {
             o_axi_err = 3'b000;

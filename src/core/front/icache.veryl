@@ -27,8 +27,13 @@
 ///   lives one cycle, and the ifu drops a response that arrives in its
 ///   flush cycle (i_flush is that flush), so no tag outlives a kill here
 /// - INDEX_W = 7 is 128 sets of 4 ways of 64-byte lines, a 32 KiB L1I
+/// - parity (ECC_EN) is checked on the dwords of the response: a HIT with a
+///   wrong bit is answered MISS, invalidates the line and requests its fill
+///   (unless a fill or fill request is already outstanding, whose event
+///   then wakes the requester), so the error is corrected like a miss
 pub module icache::<CFG: core_cfg> #(
-    param INDEX_W: u32 = 7,
+    param INDEX_W: u32 = 7   ,
+    param ECC_EN : bit = 1'b0,
 ) (
     clk           : input  clock                         ,
     rst           : input  reset                         ,
@@ -72,6 +77,15 @@ pub module icache::<CFG: core_cfg> #(
     o_ev_miss     : output logic                         ,
     /// And could not start a fill
     o_ev_fill_busy: output logic                         ,
+    /// ECC_EN: a response found a parity error in the line
+    /// o_perr_line (the cycle of the response)
+    o_perr        : output logic                         ,
+    /// See o_perr.
+    o_perr_line   : output pma_pkg::Line                 ,
+    /// Arms an injected parity error (soc_pkg::EccInj)
+    i_inj         : input  logic                          = 1'b0,
+    /// See i_inj.
+    i_inj_pa      : input  pma_pkg::Pa                    = 0   ,
 ) {
     import core_types::<CFG>::*;
 
@@ -92,6 +106,8 @@ pub module icache::<CFG: core_cfg> #(
     var a_line   : pma_pkg::Line     ;
     var a_last   : logic             ;
     var a_abort  : logic             ;
+    var a_pbad   : logic        <4>  ;
+    var perr     : logic             ;
 
     var freq_v_q: logic        ; // fill request waiting for accept
     var freq_l_q: pma_pkg::Line;
@@ -100,6 +116,7 @@ pub module icache::<CFG: core_cfg> #(
 
     inst u_array: icache_array #(
         INDEX_W  ,
+        ECC_EN   ,
     ) (
         clk                       ,
         rst                       ,
@@ -118,6 +135,10 @@ pub module icache::<CFG: core_cfg> #(
         o_fill_line   : a_line    ,
         o_fill_last   : a_last    ,
         o_fill_aborted: a_abort   ,
+        o_pbad        : a_pbad    ,
+        i_drop        : perr      ,
+        i_inj                     ,
+        i_inj_pa                  ,
     );
 
     // The FETCH_BYTES chunk of the 256-bit block selected by pa[4:0], in the
@@ -152,6 +173,32 @@ pub module icache::<CFG: core_cfg> #(
 
     let miss      : logic = (cach && !a_hit) || (uncach && !ubuf_hit);
     let fill_free : logic = !freq_v_q && !a_filling;
+
+    var resp_q: IcResp ;
+    var ev_q  : IcEvent;
+
+    // The response's dwords: the FETCH_BYTES chunk csel_q of the block.
+    var perr_line: pma_pkg::Line;
+    if ECC_EN :g_par {
+        var pa_q: pma_pkg::Pa;
+        always_ff {
+            pa_q = i_req.pa;
+        }
+        var cbad: logic;
+        always_comb {
+            cbad = 1'b0;
+            for c in 0..NCH {
+                if csel_q[c] && a_pbad[c * NDW+:NDW] != 0 {
+                    cbad = 1'b1;
+                }
+            }
+        }
+        assign perr      = resp_q.valid && resp_q.kind == IcKind::HIT && probe_q && !uncach_q && cbad;
+        assign perr_line = pa_q[pma_pkg::PALEN - 1:6];
+    } else {
+        assign perr      = 1'b0;
+        assign perr_line = '0;
+    }
     let start_fill: logic = cach && !a_hit && fill_free;
     let start_unc : logic = uncach && !ubuf_hit && !unc_v_q;
     let unc_last  : logic = unc_v_q && i_unc_beat && unc_cnt_q == (NDW - 1) as DW_W;
@@ -165,8 +212,6 @@ pub module icache::<CFG: core_cfg> #(
         }
     }
 
-    var resp_q: IcResp ;
-    var ev_q  : IcEvent;
     always_ff {
         if_reset {
             resp_q    = 0 as IcResp;
@@ -210,6 +255,11 @@ pub module icache::<CFG: core_cfg> #(
                 freq_v_q = 1'b0;
             } else if i_flush {
                 freq_v_q = 1'b0;
+            } else if perr {
+                if fill_free {
+                    freq_v_q = 1'b1;
+                    freq_l_q = perr_line;
+                }
             } else if start_fill {
                 freq_v_q = 1'b1;
                 freq_l_q = i_req.pa[pma_pkg::PALEN - 1:6];
@@ -259,6 +309,9 @@ pub module icache::<CFG: core_cfg> #(
     always_comb {
         o_resp      = resp_q;
         o_resp.data = if !probe_q ? 0 : if uncach_q ? ubuf_flat : c_data;
+        if perr {
+            o_resp.kind = IcKind::MISS;
+        }
     }
     assign o_ev           = ev_q;
     assign o_fill_req     = freq_v_q;
@@ -267,4 +320,6 @@ pub module icache::<CFG: core_cfg> #(
     assign o_unc_addr     = unc_pa_q + {unc_cnt_q, 3'd0};
     assign o_ev_miss      = cach && !a_hit;
     assign o_ev_fill_busy = cach && !a_hit && !fill_free;
+    assign o_perr         = perr;
+    assign o_perr_line    = perr_line;
 }

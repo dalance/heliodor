@@ -44,6 +44,17 @@
 /// Install victim: line x itself (in place), else an invalid way, else a
 /// valid way whose line has no active mem_ctrl transaction (`i_busy_*`), PLRU's
 /// choice when it qualifies. o_iv_blocked: no such way.
+///
+/// Parity (ECC_EN): a data row carries an even parity bit per dword.
+/// o_x_perr flags a bad bit in the hit line of x; the line is clean, so
+/// mem_ctrl reads it from DRAM again and rewrites it with an install that
+/// has i_inst_fix, which writes the data row of the hit way and leaves the
+/// tag word alone. A partial write updates the bits of the dwords it
+/// touches from the old row, so it keeps an error it did not overwrite;
+/// the old row is the read of x with the previous cycle's data write
+/// merged in, as the read does not see that write. i_inj arms an injected
+/// error: the next data write of line i_inj_pa stores dword i_inj_pa[5:3]
+/// with the wrong bit.
 pub module l2cache #(
     param N_HARTS: u32 = 1            ,
     // mem_ctrl's transaction slots: the victim exclusion is per slot, the
@@ -51,6 +62,7 @@ pub module l2cache #(
     param SPH    : u32 = 1            ,
     param N_SLOTS: u32 = N_HARTS * SPH,
     param IDX_W  : u32 = 11           , // 512 KB
+    param ECC_EN : bit = 1'b0         ,
 ) (
     clk: input clock,
     rst: input reset,
@@ -91,10 +103,16 @@ pub module l2cache #(
     i_w_cadd_own : input logic        ,
     i_wdata      : input logic<64> [8],
     i_wstrb      : input logic<8>  [8],
+
+    o_x_perr  : output logic      ,
+    i_inst_fix: input  logic       = 1'b0,
+    i_inj     : input  logic       = 1'b0,
+    i_inj_pa  : input  logic<64>   = 0   ,
 ) {
     const SETS  : u32 = 1 << IDX_W;
     const TAG_W : u32 = $bits(pma_pkg::Pa) - IDX_W - 6;
     const WORD_W: u32 = TAG_W + N_HARTS + 1;
+    const ROW_W : u32 = if ECC_EN ? 520 : 512; // the data and the parity byte
 
     let t_idx: logic<IDX_W> = i_t_addr[IDX_W + 5:6];
 
@@ -202,6 +220,7 @@ pub module l2cache #(
     // action applies to the entry without the probed owner.
     let e_shr     : logic<N_HARTS> = if i_eclr_v ? hshr & ~eclr_oh : hshr;
     let e_own     : logic          = !i_eclr_v && hown;
+    let fix: logic = ECC_EN && i_inst_fix;
     always_comb {
         nw_v   = 1'b0;
         nw_way = hway;
@@ -209,7 +228,7 @@ pub module l2cache #(
         nw_own = e_own;
         nw_shr = e_shr;
         if i_inst_v {
-            nw_v   = 1'b1;
+            nw_v   = !fix;
             nw_way = install_way;
             nw_shr = if hit ? hshr | inst_oh : inst_oh;
             nw_own = !hit || ((hshr & ~inst_oh) == '0);
@@ -235,8 +254,8 @@ pub module l2cache #(
 
     // Data rows: all four ways read at the presented index, the hit way
     // selected in the execute cycle.
-    var rd_line: logic<512> [4];
-    let c_line : logic<512>     = rd_line[hway];
+    var rd_line: logic<ROW_W> [4];
+    let c_line : logic<512>       = rd_line[hway][511:0];
     for l in 0..8 :gen_cdata {
         assign o_cdata[l] = c_line[l * 64+:64];
     }
@@ -253,20 +272,90 @@ pub module l2cache #(
         i_wstrb[3], i_wstrb[2], i_wstrb[1], i_wstrb[0]
     };
     let dw_way: logic<2> = if i_inst_v ? install_way : hway;
-    let dw_v  : logic    = i_inst_v || (i_wen && hit);
+    let dw_v  : logic    = (i_inst_v && (!fix || hit)) || (i_wen && hit);
+    var dw_row: logic<ROW_W>    ;
+    var dw_be : logic<ROW_W / 8>;
     for k in 0..4 :gen_data {
         inst u_data: l2_data_bank #(
-            SETS : SETS,
-            ROW_W: 512 ,
+            SETS : SETS ,
+            ROW_W: ROW_W,
         ) (
-            clk                                      ,
-            i_ridx : t_idx                           ,
-            o_rdata: rd_line[k]                      ,
-            i_we   : dw_v && dw_way == k             ,
-            i_widx : x_idx                           ,
-            i_wdata: if i_inst_v ? inst_line : w_line,
-            i_wbe  : if i_inst_v ? '1 : w_be         ,
+            clk                         ,
+            i_ridx : t_idx              ,
+            o_rdata: rd_line[k]         ,
+            i_we   : dw_v && dw_way == k,
+            i_widx : x_idx              ,
+            i_wdata: dw_row             ,
+            i_wbe  : dw_be              ,
         );
+    }
+    if ECC_EN :g_par {
+        var pv_q  : logic         ; // the previous cycle's data write
+        var pway_q: logic<2>      ;
+        var pidx_q: logic<IDX_W>  ;
+        var prow_q: logic<ROW_W>  ;
+        var pbe_q : logic<65>     ;
+        var inj_q : logic         ;
+        var inj_pa: logic<64>     ;
+        var old   : logic<ROW_W>  ; // row dw_way of x as it is now
+        var par   : logic<8>      ;
+        var bad   : logic<8>      ;
+        let inj_hit: logic = inj_q && dw_v && {x_tag, x_idx} == inj_pa[TAG_W + IDX_W + 5:6];
+        always_comb {
+            old = rd_line[dw_way];
+            if pv_q && pidx_q == x_idx && pway_q == dw_way {
+                for b in 0..65 {
+                    if pbe_q[b] {
+                        old[b * 8+:8] = prow_q[b * 8+:8];
+                    }
+                }
+            }
+            for d in 0..8 {
+                var m: logic<64>;
+                for b in 0..8 {
+                    m[b * 8+:8] = {w_be[d * 8 + b] repeat 8};
+                }
+                par[d] = if i_inst_v ?
+                    ^inst_line[d * 64+:64]
+                : (if i_wstrb[d] == 8'hff ? 1'b0 : old[512 + d] ^ (^(old[d * 64+:64] & m)))
+                    ^ (^(w_line[d * 64+:64] & m));
+                if inj_hit && inj_pa[5:3] == d as 3 {
+                    par[d] = !par[d];
+                }
+                bad[d] = ^{c_line[d * 64+:64], rd_line[hway][512 + d]};
+            }
+        }
+        assign dw_row   = {par, if i_inst_v ? inst_line : w_line};
+        assign dw_be    = if i_inst_v ? '1 : {1'b1, w_be};
+        assign o_x_perr = hit && bad != 8'd0;
+        always_ff (clk, rst) {
+            if_reset {
+                pv_q = 1'b0;
+            } else {
+                pv_q = dw_v;
+            }
+        }
+        always_ff (clk) {
+            pway_q = dw_way;
+            pidx_q = x_idx;
+            prow_q = dw_row;
+            pbe_q  = dw_be;
+        }
+        always_ff (clk, rst) {
+            if_reset {
+                inj_q  = 1'b0;
+                inj_pa = '0;
+            } else if i_inj {
+                inj_q  = 1'b1;
+                inj_pa = i_inj_pa;
+            } else if inj_hit {
+                inj_q = 1'b0;
+            }
+        }
+    } else {
+        assign dw_row   = if i_inst_v ? inst_line : w_line;
+        assign dw_be    = if i_inst_v ? '1 : w_be;
+        assign o_x_perr = 1'b0;
     }
 
     // PLRU: touched by lookup hits, installs and write hits.

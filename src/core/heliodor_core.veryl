@@ -72,6 +72,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
     param GEILEN   : u32 = 0   ,
     /// Smrnmi and Smdbltrp: the RNMI input i_rnmi and its vectors
     param RNMI_EN  : bit = 1'b0,
+    /// Parity on the L1I data and the STLBs, reported on o_ras
+    param ECC_EN   : bit = 1'b0,
 ) (
     clk     : input clock,
     rst     : input reset,
@@ -158,6 +160,11 @@ pub module heliodor_core::<CFG: core_cfg> #(
     /// The critical-error state of Smdbltrp (an unexpected trap with
     /// mnstatus.NMIE clear): the hart holds that trap and stops retiring
     o_crit_err   : output logic          ,
+    /// ECC_EN: error injection (a test hook)
+    i_ecc_inj    : input  soc_pkg::EccInj = 0,
+    /// ECC_EN: a corrected parity error of the L1I or an STLB, for
+    /// record 0 of the hart's RERI bank (one per cycle, the L1I first)
+    o_ras        : output soc_pkg::RasErr    ,
 
     /// Registered retire records and interrupt
     /// event, the core's only observation contract; csr_new
@@ -443,7 +450,11 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var cl_acc   : logic           [2];
     var cl_beat  : logic           [2];
     var sl_rdata : logic      <64>    ;
-    inst u_ic: icache::<CFG> (
+    var ic_perr : logic        ;
+    var ic_pline: pma_pkg::Line;
+    inst u_ic: icache::<CFG> #(
+        ECC_EN  ,
+    ) (
         clk                                     ,
         rst                                     ,
         i_req_valid   : icq_v                   ,
@@ -464,6 +475,10 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_rerr        : i_imemr_err             ,
         o_ev_miss     : perf.front.ic_miss      ,
         o_ev_fill_busy: perf.front.ic_fill_busy  ,
+        o_perr        : ic_perr                 ,
+        o_perr_line   : ic_pline                ,
+        i_inj         : i_ecc_inj.l1i           ,
+        i_inj_pa      : i_ecc_inj.addr[pma_pkg::PALEN - 1:0],
     );
 
     var isl_idle : logic;
@@ -1304,7 +1319,9 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_gnt  : dxr_gnt ,
     );
 
-    var dfill: xlate_pkg::TlbFill;
+    var dstlb_perr: logic;
+    var istlb_perr: logic;
+    var dfill     : xlate_pkg::TlbFill;
     inst u_dtlb: tlb #(
         ENTRIES     : CFG::DTLB_N,
         LOOKUP_PORTS: MW         ,
@@ -1322,6 +1339,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     inst u_dptw: ptw::<CFG> #(
         QN     : CFG::PTW_D_QN,
         STLB_N : CFG::STLB_D_N,
+        ECC_EN : ECC_EN       ,
         MEM_LAT: NP_RESP_LAT  ,
         PMA_N  : PMA_N        ,
         PMA_TBL: PMA_REGIONS  ,
@@ -1354,6 +1372,9 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_idle          : dptw_idle       ,
         o_chk           : o_chk.ptw_d     ,
         o_perf          : perf.ptw_d      ,
+        o_stlb_perr     : dstlb_perr      ,
+        i_inj           : i_ecc_inj.stlb  ,
+        i_inj_va        : i_ecc_inj.addr  ,
     );
 
     var ifill: xlate_pkg::TlbFill;
@@ -1376,6 +1397,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     inst u_iptw: ptw::<CFG> #(
         QN     : CFG::PTW_I_QN,
         STLB_N : CFG::STLB_I_N,
+        ECC_EN : ECC_EN       ,
         MEM_LAT: NP_RESP_LAT  ,
         PMA_N  : PMA_N        ,
         PMA_TBL: PMA_REGIONS  ,
@@ -1408,7 +1430,29 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_idle          : iptw_idle       ,
         o_chk           : o_chk.ptw_i     ,
         o_perf          : perf.ptw_i      ,
+        o_stlb_perr     : istlb_perr      ,
+        i_inj           : i_ecc_inj.stlb  ,
+        i_inj_va        : i_ecc_inj.addr  ,
     );
+
+    // Parity errors are corrected: a cache block data error (ec 3) of a
+    // fetch with its line, or a TLB data error (ec 9) of a walk, both
+    // implicit reads (tt 6).
+    always_comb {
+        o_ras = 0 as soc_pkg::RasErr;
+        if ic_perr {
+            o_ras.valid = 1'b1;
+            o_ras.ec    = 8'd3;
+            o_ras.tt    = 3'd6;
+            o_ras.av    = 1'b1;
+            o_ras.addr  = {ic_pline, 6'd0} as 64;
+        } else if dstlb_perr || istlb_perr {
+            o_ras.valid = 1'b1;
+            o_ras.ec    = 8'd9;
+            o_ras.tt    = 3'd6;
+        }
+        o_ras.sev = soc_pkg::RAS_CE;
+    }
 
     // ==== HEAD clients: atomic_unit and io_unit ====
 

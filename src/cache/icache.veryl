@@ -20,8 +20,15 @@
 /// consumed so that the slot owner stays in lockstep with the stream) and
 /// stops the streaming of the fill. The victim way is excluded from lookup
 /// from start to the end of the fill (hit-under-fill on every other way).
+///
+/// Parity (ECC_EN): each dword is stored with its even parity bit, and
+/// o_pbad flags, with o_blk, the dwords of the block whose bit disagrees.
+/// i_drop in that cycle invalidates the line the lookup hit, or aborts the
+/// fill it streamed from. i_inj arms a one-shot error: the next fill beat
+/// of the dword at i_inj_pa stores the wrong parity bit.
 pub module icache_array #(
-    param INDEX_W: u32 = 7,
+    param INDEX_W: u32 = 7   ,
+    param ECC_EN : bit = 1'b0,
 ) (
     clk           : input  clock             ,
     rst           : input  reset             ,
@@ -40,9 +47,14 @@ pub module icache_array #(
     o_fill_line   : output pma_pkg::Line     ,
     o_fill_last   : output logic             , // the 8th beat is this cycle
     o_fill_aborted: output logic             , // with o_fill_last: the line was not installed
+    o_pbad        : output logic        <4>  ,
+    i_drop        : input  logic              = 1'b0,
+    i_inj         : input  logic              = 1'b0,
+    i_inj_pa      : input  pma_pkg::Pa        = 0   ,
 ) {
     const SETS : u32 = 1 << INDEX_W;
     const TAG_W: u32 = pma_pkg::LINE_W - INDEX_W;
+    const DW   : u32 = if ECC_EN ? 65 : 64; // a stored dword
 
     let tag  : logic<TAG_W>   = i_rd_pa[pma_pkg::PALEN - 1:INDEX_W + 6];
     let index: logic<INDEX_W> = i_rd_pa[INDEX_W + 5:6];
@@ -102,25 +114,78 @@ pub module icache_array #(
     let last : logic              = filling && i_fill_beat && fill_count == 3'd7;
     let f_blk: logic<INDEX_W + 1> = {fill_index, fill_count[2]};
 
-    var rd_blk  : logic<256> [4];
-    var rd_way_q: logic<2>      ;
+    var rd_row  : logic<4 * DW> [4];
+    var rd_way_q: logic<2>         ;
+    var f_dw    : logic<DW>        ;
     for w in 0..4 :g_data {
         inst u_data: icache_data_bank #(
             ROWS: SETS * 2,
+            DW  : DW      ,
         ) (
             clk                                             ,
             i_ridx : blk_i                                  ,
-            o_rdata: rd_blk[w]                              ,
+            o_rdata: rd_row[w]                              ,
             i_we   : filling && i_fill_beat && fill_way == w,
             i_widx : f_blk                                  ,
-            i_wdata: {i_fill_data repeat 4},
+            i_wdata: {f_dw repeat 4},
             i_wwe  : 4'd1 << fill_count[1:0],
         );
     }
     always_ff {
         rd_way_q = rd_way;
     }
-    assign o_blk = rd_blk[rd_way_q];
+    let rd_sel: logic<4 * DW> = rd_row[rd_way_q];
+    always_comb {
+        for d in 0..4 {
+            o_blk[d * 64+:64] = rd_sel[d * DW+:64];
+        }
+    }
+
+    // Parity: the fill beat's bit, flipped once by an armed injection.
+    var drop_cur: logic         ; // i_drop names the line being filled
+    var drop_ab : logic         ; // ... which the dropped lookup streamed from
+    var drop_v  : logic         ; // i_drop invalidates way rd_way_q of set drop_idx
+    var drop_idx: logic<INDEX_W>;
+    if ECC_EN :g_par {
+        var inj_q   : logic        ;
+        var inj_pa_q: pma_pkg::Pa  ;
+        var idx_q   : logic<INDEX_W>;
+        var strm_q  : logic        ;
+        let inj_hit : logic = inj_q && filling && i_fill_beat && {fill_tag, fill_index} == inj_pa_q[pma_pkg::PALEN - 1:6]
+            && fill_count == inj_pa_q[5:3];
+        assign f_dw = {(^i_fill_data) ^ inj_hit, i_fill_data};
+        always_comb {
+            for d in 0..4 {
+                o_pbad[d] = ^rd_sel[d * DW+:DW];
+            }
+        }
+        always_ff {
+            if_reset {
+                inj_q    = 1'b0;
+                inj_pa_q = '0;
+            } else if i_inj {
+                inj_q    = 1'b1;
+                inj_pa_q = i_inj_pa;
+            } else if inj_hit {
+                inj_q = 1'b0;
+            }
+        }
+        always_ff {
+            idx_q  = index;
+            strm_q = !hit_c;
+        }
+        assign drop_cur = i_drop && filling && fill_way == rd_way_q && fill_index == idx_q;
+        assign drop_ab  = drop_cur && strm_q;
+        assign drop_v   = i_drop && !drop_cur;
+        assign drop_idx = idx_q;
+    } else {
+        assign f_dw     = i_fill_data;
+        assign o_pbad   = 4'd0;
+        assign drop_cur = 1'b0;
+        assign drop_ab  = 1'b0;
+        assign drop_v   = 1'b0;
+        assign drop_idx = '0;
+    }
 
     always_ff {
         if_reset {
@@ -149,13 +214,27 @@ pub module icache_array #(
                     fill_aborted = 1'b1;
                 }
             }
+            if drop_v {
+                if rd_way_q == 2'd0 {
+                    valid_0[drop_idx] = 1'b0;
+                }
+                if rd_way_q == 2'd1 {
+                    valid_1[drop_idx] = 1'b0;
+                }
+                if rd_way_q == 2'd2 {
+                    valid_2[drop_idx] = 1'b0;
+                }
+                if rd_way_q == 2'd3 {
+                    valid_3[drop_idx] = 1'b0;
+                }
+            }
             if filling {
-                if i_fill_beat && i_fill_err {
+                if (i_fill_beat && i_fill_err) || drop_ab {
                     fill_aborted = 1'b1;
                 }
                 if i_fill_beat {
                     if fill_count == 3'd7 {
-                        let fin: logic = !fill_aborted && !i_inval_all && !i_fill_err;
+                        let fin: logic = !fill_aborted && !i_inval_all && !i_fill_err && !drop_ab;
                         if fill_way == 2'd0 {
                             valid_0[fill_index] = fin;
                         }
@@ -218,11 +297,12 @@ pub module icache_array #(
     assign o_filling      = filling;
     assign o_fill_line    = {fill_tag, fill_index};
     assign o_fill_last    = last;
-    assign o_fill_aborted = fill_aborted || i_inval_all || (i_fill_beat && i_fill_err);
+    assign o_fill_aborted = fill_aborted || i_inval_all || (i_fill_beat && i_fill_err) || drop_ab;
 }
 
 // icache_data_bank: one way of the L1I data array, a 1R1W array of ROWS rows
-// of 256 bits with a registered read and a dword-enable write.
+// of four DW-bit dwords (64 bits, or 65 with a parity bit) with a registered
+// read and a dword-enable write.
 //
 // Ports (timing contract):
 //   i_ridx  : the row read this cycle
@@ -235,21 +315,22 @@ pub module icache_array #(
 //     the tag says so
 module icache_data_bank #(
     param ROWS: u32 = 256,
+    param DW  : u32 = 64 ,
 ) (
     clk: input clock,
 
     i_ridx : input  logic<$clog2(ROWS)>,
-    o_rdata: output logic<256>         ,
+    o_rdata: output logic<4 * DW>      ,
 
     i_we   : input logic              ,
     i_widx : input logic<$clog2(ROWS)>,
-    i_wdata: input logic<256>         ,
+    i_wdata: input logic<4 * DW>      ,
     i_wwe  : input logic<4>           ,
 ) {
     inst u_ram: sram_1r1w_wm #(
-        DEPTH: ROWS,
-        WIDTH: 256 ,
-        UNIT : 64  ,
+        DEPTH: ROWS  ,
+        WIDTH: 4 * DW,
+        UNIT : DW    ,
     ) (
         clk             ,
         i_re   : 1'b1   ,
