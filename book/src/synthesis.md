@@ -124,9 +124,11 @@ keeps the rest. Three details keep the routing incremental:
 - The detailed router runs with `-no_pin_access`, so the access points are
   computed once. The router keeps them and updates them for the cells the
   antenna repair adds and moves.
-- The tie nets to macro pins are routed again from their guides. With their old
-  wires kept, the detailed router finds no access point for some of these pins
-  and stops.
+- Some nets to macro pins are routed again from their guides. The first
+  detailed routing pass splits the die into workers of 7 gcells. When a macro
+  edge lies on a worker boundary and an old wire ends or drops a via on it
+  inside a pin, the worker across the boundary takes the pin, finds no access
+  point for it and stops.
 
 Antenna repair then alternates with detailed routing until no violation
 remains, and `eco.sh` runs the fill, report and GDS stages again on the result.
