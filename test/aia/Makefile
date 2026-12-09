@@ -6,7 +6,7 @@ OBJCOPY = riscv64-unknown-elf-objcopy
 CFLAGS  = -march=rv64ima_zicsr -mabi=lp64 -nostdlib -nostartfiles -ffreestanding
 ELF2HEX = python3 ../c/bin2hex.py
 
-all: imsic.hex aplic.hex guest.hex
+all: imsic.hex aplic.hex guest.hex obs.hex
 
 imsic.elf: imsic.S ../coh/ad.ld
 	$(CC) $(CFLAGS) -T ../coh/ad.ld -o $@ imsic.S
@@ -28,6 +28,13 @@ guest.elf: guest.S ../coh/ad.ld
 guest.hex: guest.elf
 	$(OBJCOPY) -O binary $< guest.bin
 	$(ELF2HEX) guest.bin $@
+
+obs.elf: obs.S ../coh/ad.ld
+	$(CC) $(CFLAGS) -T ../coh/ad.ld -o $@ obs.S
+
+obs.hex: obs.elf
+	$(OBJCOPY) -O binary $< obs.bin
+	$(ELF2HEX) obs.bin $@
 
 clean:
 	rm -f *.elf *.bin *.hex
