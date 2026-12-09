@@ -992,7 +992,7 @@ timing と Phase 18 への申し送り:
 - 構成定数は足さない。§1 の決定 (構成定数で入れ、開発中の既定は今の挙動) は M1〜M3 の機構のためで、M4 は §8 の決定どおり最初から既定で on にする。B や Zicond と同じく ISA の一部として常に入れる。既存のソフトウェアはどれも使わないので、ゲートのサイクル数は変わらない見込み (各手順で確かめる)。
 - エントロピー源は SoC に 1 本の入力 (`i_es_valid`、`i_es_data` 16 ビット、`o_es_ready`) とし、SoC の中で空いている hart の buffer へ round-robin で配る。各 hart は 16 ビットの buffer を 1 つ持つ。入力をつながなければ `seed` は常に WAIT を返す。BIST と DEAD は返さない (源の健全性検査は SoC 側の責任とし、状態の入力は足さない)。
 - `seed` の読みは `csrrw` の issue のとき (CSR の op は nonspec なので ROB の先頭) に buffer を見て、有効なら {ES16, 値}、空なら {WAIT, 0}。commit の書き込みで buffer を空にする (WAIT を読んだ後に buffer が埋まっていても空にする。同じ値を 2 度返さないことを優先し、1 語を捨てうる)。
-- Linux の DTB とファームウェアは変えない (ISA 文字列に新しい拡張を足さず、`mseccfg.SSEED` も立てない)。Linux 7.1 は DT に Zkr があると KASLR の種に `seed` を読むので、使い方の確かめは OpenSBI が `mseccfg` を設定する M5 に回す。
+- Linux の DTB とファームウェアは M4 では変えない (ISA 文字列に新しい拡張を足さず、`mseccfg.SSEED` も立てない)。Linux 7.1 は DT に Zkr があると KASLR の種に `seed` を読む。【決定】(2026-12-09、ユーザ) Zkr を DTB に出さないのは M5 までのつなぎで、最終の形ではない。M5 で OpenSBI 経由の 7.1 AIA の boot の DTB に Zkr を足し (OpenSBI が `mseccfg.SSEED` を立てる)、その boot の harness に決まった列を出すエントロピー源 (LFSR など) を置いてサイクル数を再現できるようにする。5.15 の段 (lockstep など) は golden に結びつくので Zkr を出さない。
 
 #### 手順
 
@@ -1010,12 +1010,45 @@ timing と Phase 18 への申し送り:
 - 手順 4: directed の `m4_seed.S`: M、S、U、VS、VU と SSEED/USEED の組の trap、OPST、続けて読んだ値が違うこと、源の無い harness で WAIT になること。
 - どの手順も、新しい directed test と riscv-tests は spike との cosim (`run_gc.py`) でも回す。ゲートは §7.1 と同じ手順ごとの組 (既定の試験を test_w2_、test_w4_、残りに分けて、lockstep、hvlinux_aia、N=2)。手順 5 の後に節目のゲートを全部回す。
 
+#### 手順 1 の設計と結果 (2026-12-09)
+
+- `alu_pkg::AluOp` を 7 ビットにし、`exec_port` の切り出しを uop 全体に直した。ZEXT_H を PACKW に畳み (zext.h は rs2 = x0 の packw)、PACK、PACKH、BREV8、XPERM4、XPERM8 と Zknh の 8 つを足した。どれも `fu_alu` の 1 サイクルの組合せで、分岐もデータに依る待ちも無い (Zkt)。sha256 の 4 つは 32 ビットの結果を符号拡張する。xperm8 は index の上位 5 ビットが 0 でなければ 0、xperm4 は 16 個の nibble の表引きなので範囲外が無い。
+- decoder: OP-IMM funct3 001 の funct7 0001000 で rs2[4:3] = 0 が Zknh (rs2[2:0] で 8 つ、他の rs2 は illegal)、funct3 101 の imm `0110100_00111` が brev8。OP の funct7 0000100 (funct3 100 pack、111 packh) と 0010100 (funct3 010 xperm4、100 xperm8) を足した。OP-32 の funct7 0000100 funct3 100 を packw にした (rs2 = x0 は従来の zext.h と同じ値)。
+- テスト: riscv-tests の `rv64uzbkb` (brev8、pack、packh、packw)、`rv64uzbkx` (xperm4、xperm8) を `test/riscv-arch-test/Makefile` に足して hex を作った。設計では `m2_scalar.list` に足すとしたが、M4 の試験は新しい `test/gates/m4.list` にまとめた (W2/W4 の wrapper は `tb/test_{w2,w4}_{rv64uzbkb,rv64uzbkx,m4probe}.veryl`、全て lockstep=0)。directed の `m4_zkn.S` (Zknh の 8 つ、brev8、xperm4/8 の範囲外、pack 系の符号拡張、zext.h が packw と同じ値、rs2 = 8 の Zknh の符号が illegal) の期待値は Python の参照実装で作った。`heliodor.yaml` に Zbkb、Zbkx、Zknh を宣言し、cosim の spike の ISA 文字列にも入る。`run_gc.py` の既定の list に m4 を足した。
+- 結果: 新しい試験は W2/W4 で合格、spike との cosim (m4.list) は 7/7。lockstep 10,244,837 (hash 60e504ab77211f61)、hvlinux_aia 14,821,653、N=2 13,793,079 (hash 780611303bce6149) はどれも変わらない (`fell_back` 0)。既定の suite は 918 / 0 (W2 412、W4 406、残り 100) で、新しい 14 本を除く 904 本は変更前の `a52f0301` と出力の全行が一致した (`fell_back` 0)。
+
+#### 手順 2 の設計と結果 (2026-12-09)
+
+- `csr.veryl` に 32 ビットの `cnt_inh` (リセット 0) を足した。`mcountinhibit` の書き込みは bit 1 (TM) を落とす。`mcycle`、`minstret`、`mhpmcounterN` の増分を `cnt_inh` の bit 0、2、N で止める (CSR の書き込みは止めない)。Sscofpmf の overflow は増分のときだけ立つので、止めている間は起きない。
+- `scountinhibit` (menvcfg.CDE と `mcounteren` の判定は既存の Smcdeleg の decode のまま) は `cnt_inh & mcounteren` を読み、書き込みは `mcounteren` の立っている bit だけを変える。
+- `heliodor.yaml` の `COUNTINHIBIT_EN` を TM 以外 true にした。cosim の `inhibit_skip` は yaml と spike の差から作るので 0 になり、`mcountinhibit` も比べるようになった。
+- テスト: `m4_cntinh.S` (全部止めて mcycle、minstret、hpm3 (event 5、メモリポートの受け付け) が動かない、止めたままの minstret の書き込みは入る、落とすと動く、IR だけ止める、`scountinhibit` の読みと書き)。`m4_scntinh.S` は委譲していない bit を `scountinhibit` の書き込みが変えないこと (仕様どおり) を確かめる。spike は落とすので run_gc の SPIKE_GAPS に入れた。既存の `mi_csrind.S` は `scountinhibit` に ~0 を書いて 0 を読むことを期待していたので、仕様の値 0xfffffffd に直し、後で `mcountinhibit` を 0 に戻す。設計で挙げた VS からの virtual instruction は既存の Smcdeleg の decode のままで、新しい試験は足していない。
+- 結果: cosim は m4.list 8/8 (m4_scntinh を除く)、miprobe 11/11。3 つの boot のサイクル数と hash は手順 1 と同じ (`fell_back` 0)。既定の suite は手順 4 の後にまとめて回した (手順 4 を見よ)。
+
+#### 手順 3 の設計と結果 (2026-12-09)
+
+- `pmp_pkg` に `PmpSec {mml, mmwp}` を足し、`fault(r, acc, priv, sec)` にした。MML が 0 なら従来の判定のまま。MML が 1 なら、LRWX = 1111 は全モードの読みだけを許す。RW = 01 の共有の組 (L と X で 4 通り) は Smepmp の表のとおり、他は「L が立つ entry は M だけ、L の無い entry は S/U だけ」に RWX を当てる。一致する entry が無いときは、M だけが許され、MMWP なら M も拒否し、MML なら M の実行も拒否する。spike の `access_ok` と同じ規則。`pmp_range_check` (旧コアの tb 用) は 0 を渡す。
+- `csr.veryl` は `o_pmp_sec` を出し、`heliodor_core` が `ifu`、`mem_pipe` (4 か所)、`ptw` (5 か所) の `i_pmp_sec` へ配る。`mseccfg` の書き込みは `legal_mseccfg` に集めた。PMM は従来どおり。MML と MMWP は 1 だけ書け、RLB はどれかの pmpcfg に L があり RLB が 0 なら 0 のまま。L のある entry の判定は 16 ビットのベクタの OR で取り、順に舐めるアキュムレータにはしない。RLB が 1 の間は L のある pmpcfg と pmpaddr も書ける。MML が 1 で RLB が 0 なら、L があり X が立つか RW = 01 の (RWX = 111 を除く) pmpcfg のバイトを書かない (`pmpcfg_denied`)。MML のときは `legal_pmpcfg` が RW = 01 を残す。
+- テスト: `m4_smepmp.S` は RLB → MML の表 (LRWX の 16 通り × M と S × R/W/X、期待値は Python の参照から) → 一致しない番地 (MML、M の R/W は許され X と S は拒否) → RLB を落とした後の RLB と pmpcfg の書き込みの規則 → MMWP の順に 1 本に並べた。`mi_csr_warl.S` の `mseccfg` に ~0 を書く確かめは MML と MMWP を除いた値を期待し、spike と一致したので SPIKE_GAPS から外した。`heliodor.yaml` に Smepmp を宣言した (spike は PMP があれば常に MML などを持つが、ISA 文字列もそろえる)。既存の PMP の試験 (`mv_hlvx_pmp`、`mv_pmp_off`、`mv_pmp_span`、`mv_pmpcfg_rw`、b21、b35、`rv64mi/pmpaddr`、`v_vpmp`、`dm_pmp_lock`) は W2/W4 で合格した。HLVX と PTW の PTE の読みを MML の下で見る専用の試験は作っていない (判定は 1 つの `fault` を通る)。
+- 結果: cosim は m4.list (W2/W4) と miprobe が全て合格。3 つの boot のサイクル数と hash は手順 1 と同じ (`fell_back` 0)。既定の suite は手順 4 の後にまとめて回した。
+
+#### 手順 4 の設計と結果 (2026-12-09)
+
+- decode (`rename/decode.veryl`): `seed` を `csr_exists` に足した。`csrrw` 以外で書かない形 (rs1 = x0、uimm = 0) は illegal。V = 0 の S は `mseccfg.SSEED`、U は USEED が無ければ illegal。V = 1 は SSEED があれば virtual instruction、無ければ illegal (書かない形は V に依らず illegal)。`DecCsr.seed` に {SSEED, USEED} を足した。
+- csr: `mseccfg` の bit 8、9 を書けるようにした (`MSECCFG_WMASK`)。16 ビットの buffer (`es_v`、`es_buf`) は、空のときに `i_es_valid` の語を取る (`o_es_ready` = 空)。`seed` の読みは buffer が有効なら {ES16, 語}、空なら WAIT (0x4000_0000)。commit の `seed` の書き込みで buffer を空にする。BIST と DEAD は返さない。
+- SoC: 入力 `i_es_valid`、`i_es_data`、出力 `o_es_ready` を足した (つながなければ valid が 0 で、`seed` は常に WAIT)。配り手は round-robin の指し先 1 つで、指した hart が取るか満ちていれば次の hart へ進む。コアの端子は `heliodor_core_w2/w4` を通す。
+- harness: `tb/es_lfsr.veryl` (16 ビットの Galois LFSR、x^16 + x^14 + x^13 + x^11 + 1、リセット値 0xACE1、取られるたびに進む) を `arch_soc_harness` と `boot_soc_harness` に置いた。`gdb_soc_harness` と `spec_soc_harness` は源なし。boot の harness に源があっても、5.15 の段のソフトウェアは `seed` を読まず (`mseccfg.SSEED` も立てない)、LFSR は 1 語目を buffer に入れた後は止まるので、サイクル数は変わらない。
+- cosim: 0x015 の読みは DUT の値を spike に入れる (`CsrKind::DutValued`)。trap の判定は spike が自分で行うので、legality は比べられる。`heliodor.yaml` に Zkr を宣言した。
+- テスト: `m4_seed.S` は M の `csrrw` が 64 回以内に ES16 を返し、どの読みも WAIT か ES16 で他の bit が 0、続く 2 語が違うこと。M の `csrr` が illegal。SSEED/USEED が 0 の S、VS、U が illegal。両方を立てると `mseccfg` に読め、S と U は ecall まで進み、VS は virtual instruction、S の `csrr` は illegal。`mi_csr_warl.S` の `mseccfg` の期待値に SSEED と USEED を足した (0x300000304)。源の無い harness で WAIT になることは directed では見ていない (`gdb_soc_harness` の上に試験が無い)。
+- 結果: `m4probe` (5 本) と `mi_csr_warl` は W2/W4 で合格。cosim は m4.list が W2/W4 とも 10/10 (m4_scntinh を除く)、miprobe 12/12。lockstep 10,244,837 (hash 60e504ab77211f61)、hvlinux_aia 14,821,653、N=2 13,793,079 (hash 780611303bce6149) は変わらない (`fell_back` 0)。既定の suite (手順 2〜4 をまとめて) は 926 / 0 (`fell_back` 0)。変更前の `a52f0301` と共通の 904 本のうち、出力が違うのは期待値を直した `mi_csr_warl` と `mi_csrind` (W2/W4) の 4 本だけで、どれも合格。`veryl check` は警告ゼロ。
+
 ## 9. M5 標準ブート (概要)
 
 【決定】(2026-12-08、ユーザ) M4 の直後、周波数を上げるフェーズの前に行う。理由: M4 の Smepmp と `mcountinhibit` は OpenSBI が使う機能で、使う側で確かめると検証が閉じる。M4 の後は ISA が増えないのでやり直しが無い。周波数のフェーズでパイプラインを組み替える前に、自作のファームウェアが通らない経路 (PMP の設定、HSM の停止と再開、SBI PMU、ドメイン) をゲートに持っておける。
 
 - ゲートにするもの: OpenSBI の generic platform (`fw_dynamic` か `fw_jump`) から Linux 7.1 (AIA の構成) を N=1 と N=2 で起動する。DTB は今の 7.1 AIA のものをもとにする。
 - 一度だけ確かめるもの: U-Boot か EDK2 を挟んだ起動 (初期化の cycle 数が多い見込みなので常設のゲートにはしない。測ってから決める)。
+- Zkr (2026-12-09、ユーザ、§8.1): OpenSBI 経由の 7.1 AIA の boot の DTB に Zkr を足し、OpenSBI が `mseccfg.SSEED` を立てて Linux が KASLR の種に `seed` を読む。その boot の harness には決まった列のエントロピー源を置き、サイクル数を再現できるようにする。5.15 の段は Zkr を出さない。
 - 確かめること: Smepmp の検出と使い方、SBI PMU を使った `perf stat`、HSM の hart の停止と再開、RNMI と RERI の扱い (OpenSBI に RAS のドライバが無ければそのことを記録する。M3 の自作ファームウェアの処理を移すかもここで決める)。
 - ゲートの入れ替え (2026-12-08、ユーザ): 5.15 の段 (lockstep、N=1、N=2、N=4、hvlinux) は入れ替えない。lockstep の golden はファームウェアを含む image に結びつき、cycle 数は長い履歴を持つ比較の基準だから。既定の SoC 構成に対応する 7.1 AIA の boot (`test_soc_71a_*` の N=1、N=2) は OpenSBI 版に置き換え、ゲートの本数は増やさない。71io と hvlinux_aia を OpenSBI 版にするかは M5 の中で決める。OpenSBI で増える cycle 数を先に測り、大きければ N=1 だけを OpenSBI 版にするなどで調整する。
 - 5.15 の段の置き換え (2026-12-08、ユーザ、上の「入れ替えない」を改める): spike との cosim を 7.1 AIA (OpenSBI) の起動の全体に広げ (デバイスの読み値の合わせ込みと長い起動の速度が課題)、それを Linux の起動の照合にできたら、主の段 (N=1、N=2、N=4、hvlinux) を 7.1 AIA と OpenSBI に移し、5.15 の段、golden lockstep の 5.15 の image、5.15 のための PLIC と `RNMI_EN` 0 の固定を外す。理由: 5.15 は既定の SoC 構成を通らず、ファームウェアの hex は今の `.S` から作れない (古い toolchain の image にバイナリパッチを当てたもの) ので M5 の変更を入れられない。5.15 を残す理由は Linux の起動を命令単位で照合する唯一のゲートであることなので、代わりの照合ができるまでは残す。Phase 18 で cycle 数の基準はどのみち変わるので、その前に移せば基準の取り直しが 1 回で済む。
