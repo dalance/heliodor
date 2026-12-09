@@ -220,8 +220,10 @@ pub module csr #(
     o_mstatus_vs  : output logic<2>,
     o_menvcfg_pbmte: output logic  , // P10 Svpbmt: menvcfg.PBMTE (bit 62)
     o_menvcfg_adue : output logic  , // P10 Svadu: menvcfg.ADUE (bit 61, HW A/D update)
-    // PMP (Smpmp): the 16 entries as the PMP matchers read them.
+    // PMP (Smpmp): the 16 entries as the PMP matchers read them, and
+    // mseccfg.MML and MMWP (Smepmp).
     o_pmp          : output pmp_pkg::PmpEnt [16],
+    o_pmp_sec      : output pmp_pkg::PmpSec     ,
     // Phase 11-H: virtualization state for two-stage MMU translation. o_virt is
     // the current V bit; o_mstatus_mpv (mstatus[39]) lets the core form the
     // MPRV-effective V for data accesses. hgatp/vsatp drive the G/VS stages, and
@@ -833,12 +835,40 @@ pub module csr #(
         return if v[1] ? old : v;
     }
 
-    // A pmpcfg byte write: the reserved bits 6:5 read zero, and the reserved
-    // R = 0, W = 1 combination keeps R = 0 and drops W.
+    // A pmpcfg byte write: the reserved bits 6:5 read zero, and without
+    // mseccfg.MML the reserved R = 0, W = 1 combination keeps R = 0 and drops
+    // W (with MML it is a shared region).
     function legal_pmpcfg (
-        v: input logic<8>,
+        v  : input logic<8>,
+        mml: input logic   ,
     ) -> logic<8> {
-        return v & PMPCFG_BYTE_MASK & {6'h3f, v[0], 1'b1};
+        return v & PMPCFG_BYTE_MASK & {6'h3f, v[0] || mml, 1'b1};
+    }
+
+    // mseccfg write: PMM (legal_envcfg); MML and MMWP stay set until reset;
+    // RLB cannot be set while it is clear and an entry is locked.
+    function legal_mseccfg (
+        old   : input logic<64>,
+        v     : input logic<64>,
+        locked: input logic    ,
+    ) -> logic<64> {
+        var r: logic<64>;
+        r    = legal_envcfg(old, v, MSECCFG_WMASK);
+        r[0] = old[0] || v[0];
+        r[1] = old[1] || v[1];
+        r[2] = if locked && !old[2] ? 1'b0 : v[2];
+        return r;
+    }
+
+    // Smepmp: with MML and without RLB, a write that adds a locked rule able
+    // to execute (M-only) or a locked shared region is ignored, except
+    // LRWX = 1111.
+    function pmpcfg_denied (
+        v  : input logic<8>,
+        mml: input logic   ,
+        rlb: input logic   ,
+    ) -> logic {
+        return mml && !rlb && v[7] && v[2:0] != 3'b111 && (v[2] || (v[1] && !v[0]));
     }
 
     // vsatp (g = 0) and hgatp (g = 1) writes: MODE Bare or Sv39 (Sv39x4).
@@ -1282,18 +1312,21 @@ pub module csr #(
     // PMP per-entry config bytes (entry e -> pmpcfg[e/8] byte e%8) and the
     // pmpaddr write-lock. pmpaddr[e] is read-only if its own entry is locked, OR
     // if the next entry is a locked TOR (entry e+1 reads pmpaddr[e] as its lower
-    // bound, so locking it must freeze this address too).
+    // bound, so locking it must freeze this address too), unless mseccfg.RLB.
     var pmp_cfgb       : logic<8> [16];
     var pmp_addr_locked: logic    [16];
+    var pmp_lock_vec   : logic<16>    ;
+    let pmp_any_locked : logic         = |pmp_lock_vec;
     always_comb {
         for e in 0..16 {
-            pmp_cfgb[e] = pmpcfg[e / 8][(e % 8) * 8+:8];
+            pmp_cfgb[e]     = pmpcfg[e / 8][(e % 8) * 8+:8];
+            pmp_lock_vec[e] = pmp_cfgb[e][7];
         }
         for e in 0..16 {
             if e == 15 {
-                pmp_addr_locked[e] = pmp_cfgb[15][7];
+                pmp_addr_locked[e] = pmp_cfgb[15][7] && !mseccfg[2];
             } else {
-                pmp_addr_locked[e] = pmp_cfgb[e][7] || (pmp_cfgb[e + 1][7] && pmp_cfgb[e + 1][4:3] == 2'd1);
+                pmp_addr_locked[e] = (pmp_cfgb[e][7] || (pmp_cfgb[e + 1][7] && pmp_cfgb[e + 1][4:3] == 2'd1)) && !mseccfg[2];
             }
         }
     }
@@ -1398,6 +1431,8 @@ pub module csr #(
     assign o_hstatus_vtsr  = hstatus[22];
     // P10 Supm/Ssnpm: PMM (pointer-masking mode) per priv level.
     assign o_pmm_m         = mseccfg[33:32];
+    assign o_pmp_sec.mml   = mseccfg[0];
+    assign o_pmp_sec.mmwp  = mseccfg[1];
     assign o_pmm_s         = menvcfg[33:32];
     assign o_pmm_u         = senvcfg[33:32];
     assign o_mstatus_mpp  = mstatus[12:11];
@@ -1805,13 +1840,15 @@ pub module csr #(
                     // PMP cfg: per-byte WARL (legal_pmpcfg); a locked byte (L=1)
                     // is read-only.
                     ADDR_PMPCFG0   : for b in 0..8 {
-                        if !pmpcfg[0][b * 8 + 7] {
-                            pmpcfg[0][b * 8+:8] = legal_pmpcfg(i_wr_data[b * 8+:8]);
+                        let v: logic<8> = legal_pmpcfg(i_wr_data[b * 8+:8], mseccfg[0]);
+                        if (!pmpcfg[0][b * 8 + 7] || mseccfg[2]) && !pmpcfg_denied(v, mseccfg[0], mseccfg[2]) {
+                            pmpcfg[0][b * 8+:8] = v;
                         }
                     }
                     ADDR_PMPCFG2   : for b in 0..8 {
-                        if !pmpcfg[1][b * 8 + 7] {
-                            pmpcfg[1][b * 8+:8] = legal_pmpcfg(i_wr_data[b * 8+:8]);
+                        let v: logic<8> = legal_pmpcfg(i_wr_data[b * 8+:8], mseccfg[0]);
+                        if (!pmpcfg[1][b * 8 + 7] || mseccfg[2]) && !pmpcfg_denied(v, mseccfg[0], mseccfg[2]) {
+                            pmpcfg[1][b * 8+:8] = v;
                         }
                     }
                     ADDR_SATP      : {
@@ -1864,7 +1901,7 @@ pub module csr #(
                     ADDR_STIMECMP  : stimecmp   = i_wr_data;
                     ADDR_MENVCFG   : menvcfg    = legal_envcfg(menvcfg, i_wr_data, MENVCFG_WMASK);
                     ADDR_SENVCFG   : senvcfg    = legal_envcfg(senvcfg, i_wr_data, SENVCFG_WMASK);
-                    ADDR_MSECCFG   : mseccfg    = legal_envcfg(mseccfg, i_wr_data, MSECCFG_WMASK); // Smmpm PMM only
+                    ADDR_MSECCFG   : mseccfg    = legal_mseccfg(mseccfg, i_wr_data, pmp_any_locked);
                     // Phase 11-H HS-level CSR writes (own addresses).
                     ADDR_HSTATUS   : {
                         hstatus = i_wr_data & HSTATUS_WMASK;

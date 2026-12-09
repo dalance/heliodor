@@ -45,8 +45,6 @@ DEFAULT_LISTS = [
 ]
 
 SPIKE_GAPS = {
-    "miprobe/mi_csr_warl": "spike implements mseccfg.MML/MMWP/RLB whenever PMP exists (the configuration has "
-                           "no Smepmp), and MML/MMWP are sticky",
     "miprobe/mi_svrsw": "spike has no Svrsw60t59b: PTE bits 60:59 are reserved and fault",
     "miprobe/mi_csrind": "spike's Smcdeleg sireg aliases the read-only hpmcounterN, so a delegated counter "
                          "write is illegal",
