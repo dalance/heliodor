@@ -494,7 +494,10 @@ impl Engine {
             pmp_granularity: 1 << a.u64("PMP_GRANULARITY")?,
             trigger_count: p.triggers.unwrap_or(a.u64("SDTRIG_NUM_TRIGGERS")?),
             max_vaddr_bits: a.max_vaddr_bits(),
-            geilen: if self.aia { platform::AIA_GEILEN } else { a.u64("NUM_EXTERNAL_GUEST_INTERRUPTS")? },
+            // Guest interrupt files exist only behind an IMSIC, so the
+            // configuration's GEILEN (the AIA SoC's) does not apply to the
+            // other maps.
+            geilen: if self.aia { platform::AIA_GEILEN } else { 0 },
             mstatus_reset_mask: platform::MSTATUS_RESET_MASK,
             mstatus_reset_val: platform::MSTATUS_RESET_VAL,
             reset_pc,
@@ -521,7 +524,7 @@ impl Engine {
         }
         // Delegation bits the configuration and spike disagree on, found by
         // probing spike's reset and writable masks.
-        let geilen = if self.aia { platform::AIA_GEILEN } else { a.u64("NUM_EXTERNAL_GUEST_INTERRUPTS")? };
+        let geilen = if self.aia { platform::AIA_GEILEN } else { 0 };
         self.medeleg_skip = a.mask("MEDELEG_DELEGATABLE")? ^ probe_writable(h, 0x302);
         let ro1 = unsafe { hc_get_csr(h, 0, 0x303) };
         let want_ro1 = if a.has("H") { (1 << 2) | (1 << 6) | (1 << 10) | if geilen > 0 { 1 << 12 } else { 0 } } else { 0 };
