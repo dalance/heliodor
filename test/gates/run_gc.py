@@ -54,6 +54,8 @@ SPIKE_GAPS = {
                         "the configuration (and Sail) make illegal",
     "m4probe/m4_scntinh": "spike's scountinhibit write clears the mcountinhibit bits mcounteren does not "
                           "delegate; Smcdeleg leaves them",
+    "m4probe/m4_sgei": "the arch cosim map gives spike no IMSIC, so its hstatus.VGEIN stays 0 and no guest "
+                       "interrupt file exists",
     "mvprobe/mv_pmp_span": "spike checks PMP for a CBO on the byte at rs1 only; the configuration checks the "
                            "whole cache block, as the CMO spec says",
 }
