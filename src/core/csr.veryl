@@ -51,8 +51,11 @@
 /// implemented.
 /// Smcdeleg/Ssccfg: menvcfg.CDE; with siselect 0x40 + i, sireg is mcycle,
 /// minstret or mhpmcounter i and sireg2 is mhpmevent i with MINH read-only
-/// zero (decode allows only those). scountinhibit reads zero like
-/// mcountinhibit. scountovf read from VS also masks by hcounteren.
+/// zero (decode allows only those). scountinhibit is the view of the
+/// mcountinhibit bits mcounteren delegates. scountovf read from VS also masks
+/// by hcounteren.
+/// mcountinhibit: CY, IR and HPM3-31 stop mcycle, minstret and the hpm
+/// counters; TM reads zero.
 /// Ssdbltrp: menvcfg.DTE and henvcfg.DTE (writable only while menvcfg.DTE is
 /// set, read ANDed with it). mstatus.SDT reads zero unless menvcfg.DTE and
 /// vsstatus.SDT unless both are set; a write with DTE clear stores zero, and
@@ -499,6 +502,8 @@ pub module csr #(
     // counter index is the low 5 bits of the address (e.g. mhpmcounter3 0xB03
     // → 3, mhpmevent3 0x323 → 3, hpmcounter3 0xC03 → 3).
     const ADDR_MCOUNTEREN: logic<12> = 12'h306;
+    const ADDR_MCOUNTINH : logic<12> = 12'h320;
+    const ADDR_SCOUNTINH : logic<12> = 12'h120;
     const ADDR_MHPMC_LO  : logic<12> = 12'hB03; // mhpmcounter3
     const ADDR_MHPMC_HI  : logic<12> = 12'hB1F; // mhpmcounter31
     const ADDR_HPMC_LO   : logic<12> = 12'hC03; // hpmcounter3   (URO alias)
@@ -690,6 +695,7 @@ pub module csr #(
     // indices 0..2 read 0 and hold no state (cycle/time/instret have dedicated
     // registers): hpmc_q[i - 3] and hpme_q[i - 3] hold counter i.
     var mcounteren : logic<64>     ;
+    var cnt_inh    : logic<32>     ; // mcountinhibit
     var hpmc_q     : logic<64> [29];
     var hpme_q     : logic<64> [29];
     var mhpmcounter: logic<64> [32];
@@ -1033,6 +1039,8 @@ pub module csr #(
                 ADDR_VSATP     : rd_data_w = vsatp;
                 ADDR_VSTIMECMP : rd_data_w = vstimecmp; // Phase 11-H Sstc-in-VS
                 ADDR_MCOUNTEREN: rd_data_w = mcounteren;
+                ADDR_MCOUNTINH : rd_data_w = {32'd0, cnt_inh};
+                ADDR_SCOUNTINH : rd_data_w = {32'd0, cnt_inh & mcounteren[31:0]};
                 ADDR_MEDELEG   : rd_data_w = medeleg;
                 ADDR_MIDELEG   : rd_data_w = mideleg;
                 ADDR_MIE       : rd_data_w = mie;
@@ -1519,6 +1527,7 @@ pub module csr #(
             vsatp      = 64'd0;
             vstimecmp  = 64'hFFFF_FFFF_FFFF_FFFF; // Phase 11-H Sstc-in-VS: never fires until set
             mcounteren = 64'd0;
+            cnt_inh    = 32'd0;
             for i in 0..29 {
                 hpmc_q[i] = 64'd0;
                 hpme_q[i] = 64'd0;
@@ -1904,6 +1913,9 @@ pub module csr #(
                     ADDR_VSATP     : vsatp      = legal_atp(vsatp, i_wr_data, 1'b0);
                     ADDR_VSTIMECMP : vstimecmp  = i_wr_data; // Phase 11-H Sstc-in-VS
                     ADDR_MCOUNTEREN: mcounteren = {32'd0, i_wr_data[31:0]};
+                    ADDR_MCOUNTINH : cnt_inh    = i_wr_data[31:0] & 32'hFFFF_FFFD;
+                    ADDR_SCOUNTINH : cnt_inh    = (cnt_inh & ~mcounteren[31:0]) | (i_wr_data[31:0] & mcounteren[31:0] &
+                        32'hFFFF_FFFD);
                     ADDR_SRMCFG    : srmcfg     = i_wr_data & SRMCFG_WMASK;
                     ADDR_SISELECT  : siselect   = i_wr_data[11:0];
                     ADDR_VSISELECT : vsiselect  = i_wr_data[11:0];
@@ -2004,10 +2016,10 @@ pub module csr #(
             // the increment when the same cycle CSR-writes the counter.
             let mcycle_being_written  : logic = i_wr_en && wr_a == ADDR_MCYCLE;
             let minstret_being_written: logic = i_wr_en && wr_a == ADDR_MINSTRET;
-            if !mcycle_being_written && !cnt_stop {
+            if !mcycle_being_written && !cnt_stop && !cnt_inh[0] {
                 mcycle = mcycle + 64'd1;
             }
-            if !minstret_being_written && !cnt_stop {
+            if !minstret_being_written && !cnt_stop && !cnt_inh[2] {
                 minstret = minstret + (i_instret_cnt as 64);
             }
             // P10 Zihpm: each mhpmcounter[3..31] counts the event its mhpmevent
@@ -2030,7 +2042,7 @@ pub module csr #(
                 let inhibit: logic = (priv == csr_pkg::PrivLevel::MACHINE && ev_sel[62])
                     || (priv == csr_pkg::PrivLevel::SUPERVISOR && (if virt ? ev_sel[59] : ev_sel[61]))
                     || (priv == csr_pkg::PrivLevel::USER && (if virt ? ev_sel[58] : ev_sel[60]));
-                let ev_hit : logic     = sel != 4'd0 && sel <= 4'd8 && hpm_ev_q[ev_idx] && !inhibit && !cnt_stop;
+                let ev_hit : logic     = sel != 4'd0 && sel <= 4'd8 && hpm_ev_q[ev_idx] && !inhibit && !cnt_stop && !cnt_inh[n];
                 let c_wr   : logic     = i_wr_en && wr_a == (ADDR_MHPMC_LO + (n as 12) - 12'd3);
                 let e_wr   : logic     = i_wr_en && wr_a == (ADDR_MHPME_LO + (n as 12) - 12'd3);
                 if ev_hit && !c_wr {

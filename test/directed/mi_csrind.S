@@ -11,7 +11,8 @@
 //   4 illegal from M: sireg with 0x41, sireg2 with 0x40 (no Smcntrpmf),
 //     sireg3-6, a siselect outside 0x40-0x5F, mireg, vsireg
 //   5 HS: mstateen0.CSRIND gates siselect; sireg reaches the counter;
-//     scountinhibit is illegal without CDE (also in M) and reads zero with it
+//     scountinhibit is illegal without CDE (also in M) and with it writes the
+//     delegated bits of mcountinhibit (all but TM, mcounteren is all ones)
 //   6 VS: hstateen0.CSRIND clear makes siselect virtual; set, siselect is
 //     vsiselect; sireg is virtual with CDE and illegal without it or outside
 //     the window (virtual again with hstateen0.CSRIND clear); vsiselect and
@@ -212,7 +213,8 @@ main:
     TRY     1, 0, csrrw t1, 0x120, t1
     EXPECT  5, E_S
     csrr    t1, 0x120
-    EXPECT_REG 5, t1, 0
+    EXPECT_REG 5, t1, 0xfffffffd
+    csrw    mcountinhibit, zero
 
     // 6
     csrw    hstateen0, zero
