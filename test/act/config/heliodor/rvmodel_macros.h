@@ -82,6 +82,47 @@
 // heliodor.yaml). Supervisor software and external interrupts go through
 // mip.SSIP and mip.SEIP, so their macros stay undefined.
 
+##### Guest External Interrupts #####
+
+// hgeip bit _GEI (1 to GEILEN) is the interrupt of guest interrupt file _GEI
+// of the IMSIC. SET enables delivery and identity 1 of the file through
+// vsiselect/vsireg with hstatus.VGEIN = _GEI (vsiselect is left changed),
+// then sends identity 1 to the file's page of the S window (hart 0, GEILEN 1:
+// page _GEI). CLR claims it through vstopei. Both run in M or HS mode. No test
+// of the pinned suite calls them (the framework requires them when GEILEN > 0),
+// and the Sail build has no IMSIC, so they are not run on the reference model.
+#define IMSIC_S_BASE  0x28000000
+#define HSTATUS_VGEIN 0x3f000
+#define RVMODEL_SET_GUEST_EXT_INT(_GEI, _R1, _R2) \
+    csrr _R1, hstatus;                           \
+    li _R2, HSTATUS_VGEIN;                       \
+    csrc hstatus, _R2;                           \
+    slli _R2, _GEI, 12;                          \
+    csrs hstatus, _R2;                           \
+    li _R2, 0x70;                                \
+    csrw vsiselect, _R2;                         \
+    li _R2, 1;                                   \
+    csrw vsireg, _R2;                            \
+    li _R2, 0xc0;                                \
+    csrw vsiselect, _R2;                         \
+    li _R2, 2;                                   \
+    csrs vsireg, _R2;                            \
+    csrw hstatus, _R1;                           \
+    slli _R2, _GEI, 12;                          \
+    li _R1, IMSIC_S_BASE;                        \
+    add _R2, _R2, _R1;                           \
+    li _R1, 1;                                   \
+    sw _R1, 0(_R2);
+
+#define RVMODEL_CLR_GUEST_EXT_INT(_GEI, _R1, _R2) \
+    csrr _R1, hstatus;                           \
+    li _R2, HSTATUS_VGEIN;                       \
+    csrc hstatus, _R2;                           \
+    slli _R2, _GEI, 12;                          \
+    csrs hstatus, _R2;                           \
+    csrw vstopei, zero;                          \
+    csrw hstatus, _R1;
+
 ##### Sscofpmf #####
 
 // Event 5 counts cycles in which a memory port carries a request, so a load
