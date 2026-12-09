@@ -146,15 +146,15 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      Verilator table for its `make -C test/hv` line).
   6. AIA, the default interrupt architecture of the SoC: `--ignored --test
      test_soc_71a_smp_linux_boot_2hart` (Linux 7.1 on the APLIC and IMSICs,
-     **26,537,727 cycles**) and `--ignored --test test_soc_hvlinux_aia` (the
+     **26,576,393 cycles**) and `--ignored --test test_soc_hvlinux_aia` (the
      guest's IMSIC on a guest interrupt file, **14,821,653 cycles**; `make -C
      test/hv aia GUEST=Image` first). The gates above stay on the PLIC: their
      images describe a PLIC, and the lockstep golden has no AIA.
   7. The I/O path (IO_SLOTS 4, IO_SLV, DMA_EN, IOMMU_EN), on by default in the SoC
      and in `boot_soc_harness`; the gates above build it but leave it idle.
      `--ignored --test test_soc_71io_linux_boot` (Linux 7.1 with the IOMMU and
-     dmatest on the DMA engine, **22,068,705 cycles**) and `--ignored --test
-     test_soc_71io_smp_linux_boot_2hart` (N=2, **29,656,064 cycles**); W4 is
+     dmatest on the DMA engine, **22,448,648 cycles**) and `--ignored --test
+     test_soc_71io_smp_linux_boot_2hart` (N=2, **29,716,715 cycles**); W4 is
      `test_w4_71io_*`. Under DMA load (`tb/io_load_master.veryl` on the I/O slave
      port: random reads of the software's memory, random writes to a region it
      never uses, checked against a shadow and read back at the end):

@@ -921,6 +921,46 @@ timing と Phase 18 への申し送り:
 
 残したこと: `ECC_EN` 1 の長いゲート (手順 6)。merge buffer の読みのコストの性能の測定 (`ECC_EN` 1 の SPEC)、ECC action の tag の読み手を既存の読み手と共用するかどうか、取り消しの経路と符号化の段 (Phase 18 の合成を見て)。
 
+#### 手順 6 の設計と結果 (2026-12-09)
+
+既定:
+
+- `soc_pkg::RNMI_EN` と `soc_pkg::RERI_EN` を 1 にした。`ECC_EN` は 0 のまま (§1 の決定どおり、合成と配置の結果を見て Phase 18 で決める)。
+- `arch_soc_harness` と `boot_soc_harness` は手順 1 の決定どおり `RNMI_EN` 0 のまま。`RERI_EN` はどちらも SoC の既定に従うので、lockstep、5.15、hvlinux を含む全てのゲートに RERI のバンクが入る。誤りが無ければ動きは変わらない (下の値)。
+- `gdb_soc_harness`: `RNMI_EN` を 0 に固定した。riscv-tests の debug suite のプログラムは Smrnmi を知らず、NMIE が 0 のままだと割込みが入らず、M への trap が mtvec に行かない。`IRQ_ARCH` を PLIC に固定しているのと同じ扱い。
+- `spec_soc_harness`: `RNMI_EN` を 0 に固定した。checkpoint の replay loader (`test/spec/ckpt/entry.S`) は NMIE を立てないので、プロセスの ecall や fault が mtvec でなく RNMI の例外の vector に行く。loader を直すと、local で共有している checkpoint の ELF を作り直すことになり、比較の基準も変わる。RNMI は誤りの無い区間のサイクル数を変えないので、測る値の意味は変わらない。
+- SoC の既定の構成で Linux を動かすゲートは 71a と 71io (AIA)。その試験 (W2 と W4 の N=1、N=2) に `RNMI_EN` 1 を足し、ファームウェアを `-DRNMI` で作り直した (`build.sh` の 71a と 71io の fwdef に `-DRNMI`)。カーネルの image と DRAM の hex は変えていない。hart_lottery の PA は今の hex の命令から読んだ (71a 0x801ca520、71io 0x801d6ba0)。この PA で `-DRNMI` 無しに作った出力は、今の hex と byte 単位で一致した。
+- hvlinux_aia の hypervisor のファームウェア (`test/hv`) は Smrnmi を知らないので、`boot_soc_harness` の既定どおり `RNMI_EN` 0 で走る。
+
+ファームウェアの直し: 最初の `-DRNMI` 版では 71a N=2 が 36,967,780 サイクル (+39 %) だった。HSM の hart_start は secondary を起こしたあと遅延のループ (0x80000 回、addi と bnez で 6 バイト) を回す。`-DRNMI` で前のコードがずれ、ループが 0x4de から始まって 8 バイトの fetch の block を跨いだ。boot ROM は uncached なので 1 反復ごとに ROM を 2 回読み、hart 0 の probe では 1 反復が約 20 から約 40 サイクルになって、ループが約 10M から約 20M サイクルに延びていた。`-DRNMI` のときだけループの前に `.p2align 3, , 4` を置き、跨ぐときだけ詰めて 1 つの block に収めた。relax する版では linker が上限を無視して常に詰めるので置かない (今の版のループは block の中にある)。`-DRNMI` 無しの出力は変わらない。
+
+`-DRNMI` の 7.1 の boot (`a52f0301`、全て合格、fell_back 0)。基準は手順 5 の `a6d4ac2b` (W2 の 71a N=1、N=2、71io N=1、W4 の 71a N=1、71io N=1 は `a6d4ac2b` で回し直し、記録と同じ値。他は M1 と M2 の記録):
+
+| boot | W2 | W4 |
+|---|---|---|
+| 7.1 AIA N=1 | 15,007,052 → 15,024,978 (+0.12 %) | 12,938,067 → 12,825,694 (−0.87 %) |
+| 7.1 AIA N=2 | 26,537,727 → 26,576,393 (+0.15 %) | 32,605,075 → 32,604,449 (−0.002 %) |
+| 71io N=1 | 22,068,705 → 22,448,648 (+1.7 %) | 19,444,965 → 18,532,323 (−4.7 %) |
+| 71io N=2 | 29,656,064 → 29,716,715 (+0.2 %) | 35,935,283 → 35,952,954 (+0.05 %) |
+
+差の出所: SBI の処理 (earlycon の 1 文字ごとの呼び出しを含む) は uncached の ROM から走る。`-DRNMI` は先頭の命令、`.option norelax`、末尾の handler でコードの配置を変えるので、fetch の block の跨ぎ方が変わる。W4 の 71a N=1 では hart 0 の retire の進みが boot の最初の 1M サイクルから先行し、差は boot 全体に広がっている。71io N=1 は dmatest の完了が timer の tick (HZ 250 で 400,000 サイクル) に量子化される: W2 の +379,943 は約 1 tick で、kernel の出力の時刻は dmatest の終わりまで probe の粒度で一致した。W4 の −912,642 は SBI の配置の分 (約 0.2M) と、dmatest が約 2 tick 早く終わった分 (instret 21,996,143 → 20,977,045)。
+
+`ECC_EN` 1 の長いゲート (`soc_pkg::ECC_EN` を一時的に 1 にした commit しない木、`dafd32ed`、全て合格、fell_back 0):
+
+| ゲート | `ECC_EN` 0 | `ECC_EN` 1 |
+|---|---|---|
+| lockstep | 10,244,837 | 10,278,654 (+0.33 %)、hash 60e504ab77211f61 は同じ |
+| hvlinux_aia | 14,821,653 | 14,984,975 (+1.1 %) |
+| N=2 | 13,793,079 | 13,825,178 (+0.23 %) |
+
+手順 3 と 4 の時点では `ECC_EN` 1 でも同じサイクル数だったので、差は手順 5 の L1D の部分書き込み (dword に満たない store の line ごとに全 bank を読み、2 サイクル遅れる) の代金と見る。lockstep は retire の流れ (hash) が同じで、毒や例外は起きていない。hvlinux_aia と N=2 は時間で動きが変わるので命令数も変わる。RERI に誤りが記録されていないことは直接は見ていない。
+
+既存のゲートの値 (`dafd32ed`。N=4 は `d46a0f03`。`a52f0301` との違いはファームウェアの .S と 71a、71io の hex、コメントだけ): 既定の試験は 904 通過、0 失敗で、全ての試験の出力が手順 5 と 1 行も違わない (test_w2_、test_w4_、残りを分けて順に回した)。CoreMark (W2) も同じ。`veryl check` は警告ゼロ。lockstep 10,244,837 (hash 60e504ab77211f61)、`test_soc_hvlinux_aia` 14,821,653、N=2 13,793,079 (hash 780611303bce6149)、N=4 18,883,732、N=4 ioload 20,691,749 で、すべて基準と同じ。いずれも fell_back 0。
+
+文書: book の SoC の章に `RNMI_EN`、`RERI_EN`、`ECC_EN` の引数、`i_rnmi` と `o_crit_err`、RERI の窓と割込みのソース 17、18、「Errors and RNMI」の節、ファームウェアの要件 (MDT と NMIE) を足した。性能と検証の章、CLAUDE.md の 71a と 71io の値を上の新しい値にした。
+
+残したこと: `ECC_EN` の既定 (Phase 18)。`gdb_soc_harness`、`spec_soc_harness`、hvlinux のファームウェアの `RNMI_EN` 0 (それぞれのソフトウェアが Smrnmi に対応したら外せる)。71 と 71v の hex は `-DRNMI` 無しのまま。`ECC_EN` 1 で RERI の記録が空であることの確認。
+
 ## 8. M4 軽い拡張 (概要)
 
 【決定】(2026-12-08、ユーザ) M3 の後に、実装の軽い拡張をまとめて入れ、既定で on にする。

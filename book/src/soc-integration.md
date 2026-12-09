@@ -31,6 +31,10 @@ interrupt inputs, an APB slave port for the debugger, and observation outputs.
 | `DMA_EN` | 1 | The [DMA engine](#dma-engine) |
 | `IOMMU_EN` | 1 | The [IOMMU](#iommu) in front of the I/O path |
 | `IOTLB_N` | 16 | Entries of the IOMMU's IOTLB |
+| `RNMI_EN` | `soc_pkg::RNMI_EN` (1) | Smrnmi and Smdbltrp in every hart, and the `i_rnmi` inputs (see [Errors and RNMI](#errors-and-rnmi)) |
+| `RNMI_IRQ_VEC`, `RNMI_EXC_VEC` | `RESET_PC + 0x3f00`, `RESET_PC + 0x3f80` | RNMI interrupt and exception vectors: by default the last 256 bytes of a 16 KiB boot ROM |
+| `RERI_EN` | `soc_pkg::RERI_EN` (1) | The RERI error banks |
+| `ECC_EN` | `soc_pkg::ECC_EN` (0) | Check bits on the core and L2 SRAM arrays |
 | `UART_WRCNT` | 0 | Test aid: a read of `UART + 0x100` returns the number of UART writes |
 | `BP_ORACLE`, `BP_ORACLE_FILE` | 0, `""` | Measurement aid: a branch-prediction oracle in every core, for measuring the prediction ceiling of a single hart. Needs `HELIODOR_OBS`. Leave it at 0. |
 
@@ -185,8 +189,10 @@ If nothing drives the port, leave it unconnected: its inputs default to 0.
 
 | Port | Direction | Meaning |
 |---|---|---|
-| `i_ext_irq_src` | in, 32 bits | External interrupt sources: bit `i` is source `i` of the APLIC (or the PLIC). Bit 10 is ORed with the UART's interrupt, bits 12 and 13 with the DMA engine's (`DMA_EN`) and bits 14 to 16 with the IOMMU's (`IOMMU_EN`), so use the other bits (1 to 31 are valid sources; bit 0 is not a source). |
+| `i_ext_irq_src` | in, 32 bits | External interrupt sources: bit `i` is source `i` of the APLIC (or the PLIC). Bit 10 is ORed with the UART's interrupt, bits 12 and 13 with the DMA engine's (`DMA_EN`) and bits 14 to 16 with the IOMMU's (`IOMMU_EN`) and bits 17 and 18 with the RERI banks' (`RERI_EN`), so use the other bits (1 to 31 are valid sources; bit 0 is not a source). |
 | `i_mtime_tick` | in | One `mtime` tick per cycle it is high, when `MTIME_SRC` is `MTIME_EXTERNAL` |
+| `i_rnmi` | in, one bit per hart | RNMI request of each hart (`RNMI_EN`), level |
+| `o_crit_err` | out, one bit per hart | The hart is in the Smdbltrp critical-error state and has stopped |
 
 ### UART
 
@@ -282,6 +288,7 @@ so an `EXT` region never reaches an internal device. Give an `EXT` region
 | Debug data | `DM_BASE + 0x1000` | 4 KiB | `DEBUG`, io-ordered |
 | CLINT | `0x0200_0000` | 64 KiB | `IO` |
 | IOMMU (`IOMMU_EN`) | `0x0301_0000` | 4 KiB | `IO` |
+| RERI error banks (`RERI_EN`) | `0x0304_0000` | 4 KiB per bank, `N_HARTS + 1` banks | `IO` |
 | APLIC machine domain (`AIA`) or PLIC (`PLIC`) | `0x0C00_0000` | 4 MiB | `IO` |
 | APLIC supervisor domain (`AIA`) | `0x0D00_0000` | 16 KiB | `IO` |
 | UART | `0x1000_0000` | 4 KiB | `IO` |
@@ -329,6 +336,7 @@ Module cannot run.
 | UART (16550 subset) | THR/RBR at offset 0, IER at 1, IIR at 2, LSR at 5. Transmit only. |
 | DMA engine (`DMA_EN`) | See [DMA engine](#dma-engine) |
 | IOMMU (`IOMMU_EN`) | RISC-V IOMMU 1.0 register layout; see [IOMMU](#iommu) |
+| RERI (`RERI_EN`) | RISC-V RERI 1.0 error banks; see [Errors and RNMI](#errors-and-rnmi) |
 
 ## Time and interrupts {#time-and-interrupts}
 
@@ -373,6 +381,34 @@ describe.
 | `MTIME_INSTRET` | One tick per `MTIME_DIV` retired instructions of hart 0. Needs `N_HARTS = 1`, `MTIME_DIV` at least the number of retire lanes, and a build that defines `HELIODOR_OBS` (it counts retire records). It makes the time seen by software independent of microarchitectural timing, which is what a lockstep comparison needs. |
 | `MTIME_EXTERNAL` | One tick per cycle in which `i_mtime_tick` is high |
 | `MTIME_OFF` | `mtime` stays 0 |
+
+## Errors and RNMI {#errors-and-rnmi}
+
+With `RNMI_EN`, every hart implements Smrnmi and Smdbltrp. `mnstatus.NMIE`
+resets to 0 and `mstatus.MDT` to 1. While `NMIE` is clear the hart takes no
+interrupt and a trap into machine mode goes to `RNMI_EXC_VEC`, or, with `MDT`
+set, is a critical error (`o_crit_err`). With `NMIE` set, an RNMI (from `i_rnmi`
+or a RERI bank) enters the handler at `RNMI_IRQ_VEC`, and a trap into machine
+mode with `MDT` set (a double trap) enters it too. See [Firmware requirements](#firmware-requirements).
+
+With `RERI_EN`, RISC-V RERI 1.0 error banks sit at `0x0304_0000`, one 4 KiB
+page each: the memory system's bank in page 0 (record 0 the L2, record 1 the
+AXI4 master port, record 2 the external MMIO port and the I/O path) and hart
+`h`'s in page `1 + h` (record 0 the L1I and the STLB, record 1 the L1D). A
+bus error on the ports is logged here as well as in `o_axi_err` and
+`o_mmio_err`. A record's low-priority signal is interrupt source 17; its
+high-priority one is an RNMI of the bank's hart (hart 0 for the memory bank)
+with `RNMI_EN`, else source 18. Software tests the path with the records'
+`control_i.eid` error injection.
+
+With `ECC_EN`, the L2 data, the L1I data and the STLB carry parity (an error
+rereads or refetches, a corrected error), and the L2 tag and directory words and
+the L1D data carry SECDED. An uncorrectable error in a dirty L1D line poisons
+the line: a load of it takes a hardware-error exception (cause 19), and poisoned
+data that leaves the core is reported as an uncontained error. Every error is
+logged in the RERI banks. The check bits widen the SRAM arrays; without errors
+the timing is the same, except that a store of less than a dword reads the
+L1D line first.
 
 ## I/O path {#io-path}
 
@@ -497,6 +533,7 @@ Linux boot firmware in `test/linux/fw/linux_boot_fw.S` is a working reference.
 | `menvcfg` | It resets to 0, which leaves `Sstc` (`STCE`, bit 63), `Svpbmt` (`PBMTE`, bit 62) and `Svadu` (`ADUE`, bit 61) off. `CBZE` (bit 7), `CBCFE` (bit 6) and `CBIE` (bits 5:4) enable `cbo.zero`, `cbo.clean` and `cbo.inval` below machine mode. Set only what the supervisor software uses: with `STCE` set, `mip.STIP` is driven by `stimecmp` and no longer by the firmware's SBI timer. |
 | `mcounteren` | Set the bits for the counters (`cycle`, `time`, `instret`) that supervisor software reads. |
 | Trap delegation | `medeleg` and `mideleg` select which traps go to supervisor mode. |
+| Smrnmi (`RNMI_EN`) | Clear `mstatus.MDT` (bit 42) and set `mnstatus.NMIE` (CSR `0x744`, bit 3) on every hart before anything can trap: until then no interrupt is taken and a trap into machine mode does not reach `mtvec`. Put an RNMI handler at `RNMI_IRQ_VEC` and one at `RNMI_EXC_VEC`; the reference firmware, built with `-DRNMI`, does all of this. |
 
 The `time` CSR reads the CLINT `mtime`; see
 [Time and interrupts](#time-and-interrupts). The device trees

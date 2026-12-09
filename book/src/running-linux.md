@@ -50,8 +50,11 @@ only if the result is correct.
 
 The `71a` image runs on the default interrupt architecture of the SoC, the APLIC
 and the IMSICs (see [Time and interrupts](soc-integration.md#time-and-interrupts));
-its firmware is built with `-DAIA`. Every other image except `71io` describes a
-PLIC, so its tests build the SoC with `IRQ_ARCH` set to `PLIC`.
+its firmware is built with `-DAIA -DRNMI`, and its tests keep the SoC's default
+of Smrnmi (`RNMI_EN`; see [Errors and RNMI](soc-integration.md#errors-and-rnmi)).
+Every other image except `71io` describes a PLIC, so its tests build the SoC
+with `IRQ_ARCH` set to `PLIC`; their firmware predates Smrnmi, so they also
+set `RNMI_EN` to 0.
 
 The `71io` image adds the [IOMMU](soc-integration.md#iommu) and the
 [DMA engine](soc-integration.md#dma-engine) to the AIA platform. The kernel has
