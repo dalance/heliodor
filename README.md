@@ -43,8 +43,8 @@ IOMMU. The design synthesizes
 with Vivado (`synth/vivado/`), and one core goes through to GDS on IHP SG13G2 with
 OpenROAD (`synth/orfs/`).
 
-It passes the official riscv-tests suites and 3,745 of the 3,749 tests of the
-pinned ACT4 RVA23 suite (W2; W4: 3,744), and its retire stream is compared with
+It passes the official riscv-tests suites and 3,790 of the 3,800 tests of the
+pinned ACT4 RVA23 suite (W2 and W4), and its retire stream is compared with
 spike and the Sail model. The Linux boots, a guest boot, and the RVWMO litmus tests
 pass.
 

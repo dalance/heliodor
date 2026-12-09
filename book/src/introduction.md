@@ -86,8 +86,8 @@ physical memory attribute table of the platform; see
 ## Compliance and status
 
 The core passes the official RISC-V riscv-tests integer, privileged, floating-point
-and vector suites, and 3,745 of the 3,749 tests of the pinned ACT4 suite in the
-2-wide configuration (3,744 in the 4-wide one). Every failing ACT4 test has a
+and vector suites, and 3,790 of the 3,800 tests of the pinned ACT4 suite in both
+the 2-wide and the 4-wide configurations. Every failing ACT4 test has a
 known cause that is not a defect of the core's architecture; see
 [Verification](verification.md). Linux 5.15 boots on one, two and four harts,
 Linux 6.6 and 7.1 boot with the RVA23 device tree, Linux 7.1 also boots on the

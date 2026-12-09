@@ -166,12 +166,12 @@ python3 test/gates/run_act.py --core w4 --pass-fail --suite i,zba    # a subset,
 runs them, and judges each result. A test passes when `tohost` is 1 and the
 checkers are clean; where a golden trace exists, its final hash must also match.
 
-Result on the pinned suite, 3,749 tests:
+Result on the pinned suite, 3,800 tests:
 
 | Configuration | Passing | Tests that fail |
 |---|---|---|
-| 2-wide | 3,745 | one hypervisor test whose Sail 0.16 reference lacks Sscsrind, two Zkt timing tests whose two timed runs differ by one front-end cycle, and one test that writes `mtime` |
-| 4-wide | 3,744 | the `mtime` test, the Sscsrind test, two tests that expect a trigger count of 2 (the 4-wide core has 4), and one interrupt-timing test |
+| 2-wide | 3,790 | seven tests the Sail 0.16 reference cannot judge: one hypervisor test that needs Sscsrind, three hypervisor tests that read `hvictl`, `stopi` or `vstopi` from VU-mode (a virtual-instruction exception with the AIA, illegal without it) and three state-enable tests that set the AIA and IMSIC bits of `mstateen0` and `hstateen0`; two Zkt timing tests whose two timed runs differ by one front-end cycle; and one test that writes `mtime` |
+| 4-wide | 3,790 | the same seven, the `mtime` test, and two tests that expect a trigger count of 2 (the 4-wide core has 4) |
 
 Each of these has a known cause and none points at the architecture of the core.
 Two Sdtrig tests do not fit the 4 MiB harness memory and are excluded with a note
