@@ -1042,6 +1042,21 @@ timing と Phase 18 への申し送り:
 - テスト: `m4_seed.S` は M の `csrrw` が 64 回以内に ES16 を返し、どの読みも WAIT か ES16 で他の bit が 0、続く 2 語が違うこと。M の `csrr` が illegal。SSEED/USEED が 0 の S、VS、U が illegal。両方を立てると `mseccfg` に読め、S と U は ecall まで進み、VS は virtual instruction、S の `csrr` は illegal。`mi_csr_warl.S` の `mseccfg` の期待値に SSEED と USEED を足した (0x300000304)。源の無い harness で WAIT になることは directed では見ていない (`gdb_soc_harness` の上に試験が無い)。
 - 結果: `m4probe` (5 本) と `mi_csr_warl` は W2/W4 で合格。cosim は m4.list が W2/W4 とも 10/10 (m4_scntinh を除く)、miprobe 12/12。lockstep 10,244,837 (hash 60e504ab77211f61)、hvlinux_aia 14,821,653、N=2 13,793,079 (hash 780611303bce6149) は変わらない (`fell_back` 0)。既定の suite (手順 2〜4 をまとめて) は 926 / 0 (`fell_back` 0)。変更前の `a52f0301` と共通の 904 本のうち、出力が違うのは期待値を直した `mi_csr_warl` と `mi_csrind` (W2/W4) の 4 本だけで、どれも合格。`veryl check` は警告ゼロ。
 
+#### 手順 5 の設計と結果 (2026-12-10)
+
+- ACT の設定: `sail.json` に Zbkb、Zbkx、Zknh、Zkr を足し、`mcountinhibit` の書ける bit を TM 以外 (0xFFFFFFFD) にした。`heliodor.yaml` の `SSEED_READ_ONLY_ZERO` と `USEED_READ_ONLY_ZERO` を false にした (UDB の検証が Zkr の宣言に要求する)。`gen_suite.py` の `GOLDEN_OFF_SUITE` に `zbk[bx]`、`zknh`、`zkr` を足し (旧コアが持たない)、suite は 3,749 本から 3,800 本になった (新しい 51 本は全て lockstep=0)。
+- ACT の作り直しで分かったこと: 共有の `toolchain/sail` は 0.12 で、pin の生成器は 0.16 を要る (`versions.env` の更新はコーディネータ側で行う)。UDB のキャッシュを NFS に置くと、読み取り専用の fd への `flock(LOCK_EX)` が EBADF で落ちるので、`XDG_CACHE_HOME` をローカルディスクに向けて作った。
+- GEILEN: M1 から DUT は GEILEN = 1 だが、ACT の宣言は 0 のままで、`hgeie` などを 0 と期待する Sm/H の試験が落ちていた (`a52f0301` で Sm の suite は 42/50)。【決定】(2026-12-09、ユーザ、案 (a)) ACT の側を GEILEN = 1 にする。`heliodor.yaml` の `NUM_EXTERNAL_GUEST_INTERRUPTS` を 1、`MIDELEG_DELEGATABLE` の bit 12 (SGEI) を true、`sail.json` の `geilen` を 1 にした。GEILEN > 0 では `check_defines.h` が `RVMODEL_SET_GUEST_EXT_INT` と `RVMODEL_CLR_GUEST_EXT_INT` を要るので、`rvmodel_macros.h` に IMSIC のゲスト用ファイルへの MSI で作った (SET は hstatus.VGEIN を指定の番号にして vsiselect で eidelivery と eie の bit 1 を立て、ゲスト用ファイルの seteipnum_le へ 1 を書く。CLR は vstopei を書いて claim する)。pin の試験はこれらを呼ばず、Sail も IMSIC を持たないので、`m4_sgei.S` (`m4probe`、lockstep=0) で直接確かめた。この試験の cosim は、run_gc の arch の map が spike に IMSIC を与えず hstatus.VGEIN が 0 のままなので、SPIKE_GAPS に入れた。
+- 全ての image が変わったので、GL-C の final (47 個、714 行) を golden (`4db557ab`) で取り直し、golden は 714/714 を受理した。
+- 結果 (GA、3,800 本):
+
+| | W2 | W4 |
+|---|---|---|
+| GEILEN = 0 (M4 の変更のみ) | 3,782 (GL-C 714/714) | (回さない) |
+| GEILEN = 1 | 3,790 (GL-C 714/714) | 3,790 |
+
+  GEILEN = 1 で通った 8 本は Sm/H の CSR の読み書き (`hcsr_access`、`hcsr_walk`、`mcsr_access`、`mcsr_walk`、`shadow`) である。残る fail は M4 と関係が無い。W2/W4 共通の 7 本は Sail 0.16 が判定できないもので、Sscsrind の `vucsr_00`、VU からの `hvictl`、`stopi`、`vstopi` (AIA では virtual instruction、Sail は illegal を期待) の `vucsr_02/04/05`、`mstateen0`/`hstateen0` の AIA と IMSIC の bit (58、59) を立てる `smstateen/01、02`、`ssstateen/02`。他に `mtime` を書く `mcsr_cntr_00`、W2 は Zkt の timing の 2 本、W4 は trigger の数を 2 と期待する Sdtrig の 2 本。book と README の数字を直した (前の 3,745/3,749 は M1 の AIA より前の値だった)。
+
 ## 9. M5 標準ブート (概要)
 
 【決定】(2026-12-08、ユーザ) M4 の直後、周波数を上げるフェーズの前に行う。理由: M4 の Smepmp と `mcountinhibit` は OpenSBI が使う機能で、使う側で確かめると検証が閉じる。M4 の後は ISA が増えないのでやり直しが無い。周波数のフェーズでパイプラインを組み替える前に、自作のファームウェアが通らない経路 (PMP の設定、HSM の停止と再開、SBI PMU、ドメイン) をゲートに持っておける。
