@@ -194,6 +194,24 @@ If nothing drives the port, leave it unconnected: its inputs default to 0.
 | `i_rnmi` | in, one bit per hart | RNMI request of each hart (`RNMI_EN`), level |
 | `o_crit_err` | out, one bit per hart | The hart is in the Smdbltrp critical-error state and has stopped |
 
+### Entropy source
+
+The `seed` CSR (Zkr) of every hart reads from one entropy input of the SoC.
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `i_es_valid` | in | A 16-bit entropy word is offered |
+| `i_es_data` | in, 16 bits | The word |
+| `o_es_ready` | out | The word is taken in a cycle where both `i_es_valid` and `o_es_ready` are high |
+
+Each hart buffers one word. The SoC offers the input to the harts in turn and
+moves on when the hart takes the word or its buffer is full. A `seed` read
+returns the buffered word as ES16 and empties the buffer, or WAIT when it is
+empty. The source must deliver conditioned, full-entropy words and does its own
+health testing: the core never reports BIST or DEAD. If nothing drives the
+input, leave it unconnected: every `seed` read returns WAIT. The arch-test and
+boot harnesses drive it from a 16-bit LFSR, so runs stay reproducible.
+
 ### UART
 
 `o_uart_tx_valid` and `o_uart_tx_data[7:0]` pulse when software writes the UART

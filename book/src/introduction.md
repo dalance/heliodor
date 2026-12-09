@@ -65,14 +65,15 @@ transfer records).
 | Group | Extensions |
 |---|---|
 | Base | RV64I, M, A, F, D, C (including compressed floating-point loads and stores), Zicsr, Zifencei |
-| Bit manipulation | B (Zba, Zbb, Zbs), Zicond, Zkt (data-independent latency) |
+| Bit manipulation | B (Zba, Zbb, Zbs), Zicond |
+| Scalar cryptography | Zbkb, Zbkx, Zknh (SHA-256 and SHA-512), Zkr (entropy from the SoC), Zkt (data-independent latency) |
 | Atomics | Zaamo, Zalrsc, Zacas (including the 128-bit `amocas.q`), Zabha (byte and halfword AMOs), Zawrs, Za64rs |
 | Floating point | Zfa, Zfhmin (binary16 conversions, loads, stores and moves) |
 | Vector | V (RVV 1.0, VLEN = 128, ELEN = 64) with Zvbb (and Zvkb), Zvfhmin and Zvkt |
 | Cache and memory | Zicbom, Zicboz, Zicbop, Zic64b, Ziccif, Ziccamoa, Zicclsm, Ziccrse |
 | Hints and may-be-operations | Zihintpause, Zihintntl, Zimop, Zcmop, Zcb |
-| Counters and state enable | Zicntr, Zihpm, Smstateen and Ssstateen |
-| Privilege | Machine, supervisor and user modes; Sv39 (Svnapot, Svpbmt, Svinval, Svade, Svadu); PMP (Smpmp); Sstc; Sscofpmf; Supm, Ssnpm, Smnpm and Smmpm (pointer masking); Ssccptr, Sscounterenw, Sstvala, Sstvecd, Ssu64xl, Svbare |
+| Counters and state enable | Zicntr, Zihpm (with a writable `mcountinhibit`), Smstateen and Ssstateen |
+| Privilege | Machine, supervisor and user modes; Sv39 (Svnapot, Svpbmt, Svinval, Svade, Svadu); PMP (Smpmp, Smepmp); Sstc; Sscofpmf; Supm, Ssnpm, Smnpm and Smmpm (pointer masking); Ssccptr, Sscounterenw, Sstvala, Sstvecd, Ssu64xl, Svbare |
 | Hypervisor | H, with Sha (Shcounterenw, Shvstvala, Shtvala, Shvstvecd, Shvsatpa, Shgatpa) |
 | Interrupts | Smaia and Ssaia, with the IMSIC interrupt files of the default SoC |
 | RVA23.1 options | Svrsw60t59b, Ssqosid, Ssdbltrp, Ssccfg (with Smcdeleg, and the Smcsrind and Sscsrind it depends on) |
@@ -104,8 +105,11 @@ to software are:
   (the vector specification allows this), and misaligned vector accesses trap.
 - Zvbc and the vector crypto extensions other than Zvbb, Zvkb and Zvkt are not
   implemented.
-- `mcountinhibit` (and so `scountinhibit`) reads zero, and the CLINT `mtime` cannot
-  be written.
+- The CLINT `mtime` cannot be written.
+- The scalar cryptography is Zbkb, Zbkx and Zknh; Zbkc and the AES and SM
+  extensions (Zkne, Zknd, Zksed, Zksh) are not implemented. The `seed` CSR
+  returns ES16 or WAIT, never BIST or DEAD: the health of the entropy source is
+  the SoC's responsibility.
 - Each hart has one guest interrupt file by default (`GEILEN`, configurable up
   to 63), and none when the SoC uses the PLIC. `htinst` and `mtinst` are zero
   except for a guest-page fault of an implicit access of a VS-stage walk.
