@@ -31,8 +31,6 @@ boots without a Linux toolchain. They are:
 | 5.15 | 1 | `linux_boot_fw.hex` | `linux_dram_real.hex` |
 | 5.15 | 2 | `linux_boot_fw_2hart.hex` | `linux_dram_real_2hart.hex` |
 | 5.15 | 4 | `linux_boot_fw_4hart_mt.hex` | `linux_dram_real_4hart.hex` |
-| 6.6 LTS | 1 | `linux_boot_fw_66.hex` | `linux_dram_66.hex` |
-| 6.6 LTS | 2, 4 | `linux_boot_fw_66_smp.hex` | `linux_dram_66_2hart.hex`, `linux_dram_66_4hart.hex` |
 | 7.1 | 1 | `linux_boot_fw_71.hex` | `linux_dram_71.hex` |
 | 7.1 | 2, 4 | `linux_boot_fw_71.hex` | `linux_dram_71_2hart.hex`, `linux_dram_71_4hart.hex` |
 | 7.1 with vector | 1 | `linux_boot_fw_71v.hex` | `linux_dram_71v.hex` |
@@ -43,7 +41,7 @@ The 4-hart 5.15 firmware waits for `mtime` instead of counting loop iterations
 when it starts the secondary harts, so that the start-up does not depend on the
 speed of the core.
 
-The 6.6 and 7.1 device trees describe the extensions of the core, and those
+The 7.1 device trees describe the extensions of the core, and those
 kernels discover them from the device tree. The `71v` image is a 7.1 kernel
 built with vector support; its `/init` runs a vector self-test and powers off
 only if the result is correct.
@@ -78,10 +76,10 @@ toolchain/fetch.sh linux
 source toolchain/env.sh
 git clone --depth 1 --branch v5.15 \
     https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git test/linux/src/v5.15
-test/linux/build.sh 515        # variants: 515 | 66 | 71 | 71v | 71a | 71io
+test/linux/build.sh 515        # variants: 515 | 71 | 71v | 71a | 71io
 ```
 
-The variants use kernel tags `v5.15`, `v6.6`, `v7.1` (for `71`, `71v`, `71a` and
+The variants use kernel tags `v5.15` and `v7.1` (for `71`, `71v`, `71a` and
 `71io`). The `71io` build applies `test/linux/patches/71io-dma.patch` to the
 kernel source: it adds the engine's driver to the tree, enables `IOMMU_DMA` for
 RISC-V, and runs `dmatest` late enough to find the channels. To use
@@ -118,8 +116,6 @@ Boots are `#[ignore]` tests, so pass `--ignored`. Commands for the 2-wide core:
 veryl test --ignored --test test_w2_linux_boot                # 5.15, 1 hart
 veryl test --ignored --test test_w2_smp_linux_boot_2hart      # 5.15, 2 harts
 veryl test --ignored --test test_w2_smp_linux_boot_4hart      # 5.15, 4 harts
-veryl test --ignored --test test_w2_linux_boot_66             # 6.6, 1 hart
-veryl test --ignored --test test_w2_smp_linux_boot_66_2hart   # 6.6, 2 harts
 veryl test --ignored --test test_w2_linux_boot_71             # 7.1, 1 hart
 veryl test --ignored --test test_w2_smp_linux_boot_71_2hart   # 7.1, 2 harts
 veryl test --ignored --test test_w2_linux_boot_71v            # 7.1 with vector
@@ -130,8 +126,8 @@ veryl test --ignored --test test_soc_71io_smp_linux_boot_2hart # 7.1 with the IO
 ```
 
 Replace `w2` by `w4` for the 4-wide core, for example
-`test_w4_smp_linux_boot_4hart`. The 4-hart boots of 6.6 and 7.1 are
-`test_soc_66_smp_linux_boot_4hart` and `test_soc_71_smp_linux_boot_4hart` (the
+`test_w4_smp_linux_boot_4hart`. The 4-hart boot of 7.1 is
+`test_soc_71_smp_linux_boot_4hart` (the
 `test_soc_*` tests run the default core, which is the 2-wide one). Cycle counts
 of all of these are in [Performance](performance.md). The 4-wide AIA boots are
 `test_w4_71a_linux_boot` and `test_w4_71a_smp_linux_boot_2hart`, and the 4-wide

@@ -124,8 +124,6 @@ at the default time base).
 | Linux 5.15 | 1 | 10,244,783 | 8,742,097 |
 | Linux 5.15 | 2 | 13,793,079 | 12,171,147 |
 | Linux 5.15 | 4 | 18,883,732 | 16,862,517 |
-| Linux 6.6 | 1 | 17,209,761 | 14,903,723 |
-| Linux 6.6 | 2 | 42,210,922 | 56,777,832 |
 | Linux 7.1 | 1 | 14,617,252 | 12,554,544 |
 | Linux 7.1 | 2 | 26,151,337 | 32,409,829 |
 | Linux 7.1 with vector | 1 | 15,904,089 | 13,530,206 |
@@ -139,7 +137,7 @@ at the default time base).
 | RVWMO litmus battery under DMA load | 4 | 4,419,879 | |
 | Linux 5.15 under DMA load | 4 | 20,691,749 | |
 
-The 4-wide core is faster on the single-hart boots. On the 6.6 and 7.1 two-hart
+The 4-wide core is faster on the single-hart boots. On the 7.1 two-hart
 boots it takes more cycles than the 2-wide core. A boot is a poor measure of
 throughput, because kernel waits tied to `mtime` and the timing of the other hart
 move the count; the benchmarks above are the measure.

@@ -169,10 +169,8 @@ _start:
      * (CBZE/7, CBCFE/6, CBIE=01/4) for S-mode. Gated: the 5.15 boot leaves
      * this off so the firmware SBI timer path keeps driving STIP.
      * Svadu (ADUE/61) is split out behind -DRVA23_ADUE because a kernel
-     * without Svadu support (e.g. 6.6) does software A/D, so it is not needed
-     * there. (NB: ADUE is NOT what blocks the 6.6 SMP boot — that storm is a
-     * separate heliodor d-side PTW dcache read bug and reproduces with ADUE
-     * off; keep the gate purely as a Svadu on/off control for 7.1.) */
+     * without Svadu support does software A/D, so it is not needed there.
+     * The gate is purely a Svadu on/off control. */
     li   t0, 3
     slli t0, t0, 62             /* STCE(63) | PBMTE(62) */
 #ifdef RVA23_ADUE

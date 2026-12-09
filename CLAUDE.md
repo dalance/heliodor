@@ -139,7 +139,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_soc_hvlinux`: guest Linux under the type-1
      hypervisor (**14,186,311 cycles**, ~10 min; the guest runs 2,048 CBOs, the
-     5.15 boots none, 6.6 4,096 and 7.1 2,048). The only gate that runs the
+     5.15 boots none and 7.1 2,048). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
      and still deadlock here. Needs `test/hv/hv_dram.hex` (gitignored; see the

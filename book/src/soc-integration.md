@@ -388,8 +388,8 @@ supervisor software and external interrupt bits only. With `GEILEN` 1 or more,
 
 With `PLIC`, the PLIC produces the machine and supervisor external interrupt of
 each hart, and the AIA CSRs do not exist (they raise an illegal-instruction
-exception). This is the platform that the Linux 5.15 and 6.6 device trees
-describe.
+exception). This is the platform that the Linux 5.15 device tree
+describes.
 
 `MTIME_SRC` selects what advances `mtime`:
 

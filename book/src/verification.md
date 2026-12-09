@@ -203,7 +203,7 @@ python3 test/glt/run_glt.py run --core w2 --harts 2             # the default se
 
 ## Linux and hypervisor boots {#linux-and-hypervisor-boots}
 
-The boots are the largest tests: unmodified Linux 5.15, 6.6 and 7.1 on one, two and
+The boots are the largest tests: unmodified Linux 5.15 and 7.1 on one, two and
 four harts, a 7.1 kernel built with vector support whose `/init` runs a vector
 self-test, a 7.1 kernel on the AIA interrupt controllers, a 7.1 kernel that runs
 `dmatest` on the DMA engine through the IOMMU, and a guest Linux under

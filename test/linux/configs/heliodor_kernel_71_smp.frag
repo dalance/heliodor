@@ -2,7 +2,7 @@
 # Apply on top of: make ARCH=riscv tinyconfig
 #   merge_config.sh + scripts/config --disable WERROR + make olddefconfig
 #
-# Extends the 6.6 SMP fragment with the RVA23 extensions that only Linux 7.1
+# Enables the RVA23 extensions that only Linux 7.1
 # exercises: Svadu (hardware A/D update, no Kconfig — auto-detected and used
 # via riscv_has_extension_unlikely(SVADU) in pgtable.h), Svinval (no Kconfig —
 # the non-KVM TLB range flush uses sinval.vma via has_svinval() in tlbflush.c)
@@ -17,7 +17,7 @@
 CONFIG_64BIT=y
 CONFIG_MMU=y
 CONFIG_RISCV_ISA_C=y
-# FPU: ON. This is the first heliodor Linux boot with userspace FP (5.15/6.6 and
+# FPU: ON. This is the first heliodor Linux boot with userspace FP (5.15 and
 # the initial 7.1 boot were all FP-off). Enabling it exposed — and we fixed — two
 # real heliodor RTL bugs, both reachable only with FP context switches under SMP:
 #   1. FP-SMP wedge in __schedule's __fstate_save/restore: cdb_dest_is_fp did not
@@ -37,7 +37,7 @@ CONFIG_RISCV_INTC=y
 CONFIG_SOC_VIRT=y
 CONFIG_RISCV_ERRATA_ALTERNATIVE=y
 
-# === RVA23 ISA extensions (6.6-supported, heliodor-implemented) ===
+# === RVA23 ISA extensions (kernel-supported, heliodor-implemented) ===
 CONFIG_RISCV_ISA_ZBB=y
 CONFIG_RISCV_ISA_ZICBOZ=y
 CONFIG_RISCV_ISA_ZICBOM=y
@@ -56,7 +56,7 @@ CONFIG_SMP=y
 CONFIG_NR_CPUS=8
 
 # === Unaligned access: assume fast, skip the boot-time speed probe ===
-# heliodor handles misaligned scalar accesses in hardware (Zicclsm; the 6.6/7.1
+# heliodor handles misaligned scalar accesses in hardware (Zicclsm; the 7.1
 # probe measured "8.00x byte access speed (fast)"). RISCV_PROBE_UNALIGNED_ACCESS
 # (the default) spends ~1.6M cycles/CPU running an 8ms x2 guest-time copy probe
 # at boot; assuming EFFICIENT skips it and selects DCACHE_WORD_ACCESS, which

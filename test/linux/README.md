@@ -1,7 +1,7 @@
 # `test/linux/` — Linux boot image build
 
 Regenerates the `test/hex/linux_*.hex` images the Linux boot tests load
-(`test_soc_linux_boot`, `_66`, `_71`, `_71v`, `_71a`, `_71io`, and the SMP variants). The boot
+(`test_soc_linux_boot`, `_71`, `_71v`, `_71a`, `_71io`, and the SMP variants). The boot
 `.hex` are committed (they are test inputs); this directory holds the **sources**
 and a reproducible build that uses one pinned toolchain.
 
@@ -68,7 +68,7 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   `fw/patch_pmp_allow_all.sh` added its allow-all PMP entry to them, and
   `fw/patch_hsm_mtime_wait.sh` derives `_4hart_mt` from `_4hart`.
 - **DRAM**: firmware @ `0x80000000`; DTB placed at `dtb_addr` (0x80AB9000 for
-  v5.15, 0x80300000 for 6.6/7.1/7.1v). DRAM size must match the DTS `reg` and the
+  v5.15, 0x80300000 for 7.1/7.1v). DRAM size must match the DTS `reg` and the
   harness array.
 - **AIA (`71a`)**: the 7.1 kernel already holds the IMSIC and APLIC drivers
   (`ARCH_RISCV` selects them), so `linux_dram_71a*.hex` are the `71` Image with
