@@ -594,9 +594,10 @@ impl Engine {
         let sgei = self.mideleg_skip & (1 << 12);
         match csr {
             // mtopi, stopi and vstopi are views of the pending set, which the
-            // step hides from spike while the DUT holds an interrupt off.
+            // step hides from spike while the DUT holds an interrupt off. seed
+            // returns the SoC's entropy.
             0xc00..=0xc1f | 0xb00..=0xb1f | 0x323..=0x33f | 0x344 | 0x144 | 0x244 | 0x644 | 0xda0 | 0x7a4 | 0xfb0
-            | 0xdb0 | 0xeb0 => {
+            | 0xdb0 | 0xeb0 | 0x015 => {
                 CsrKind::DutValued
             }
             0xf11 => CsrKind::Configured(self.mvendorid),

@@ -16,7 +16,7 @@
 //     STIE, SEIE (LCOFIE is not delegable to VS), and they are the hie bits
 //  12 scountovf in M: the OF bit of mhpmevent3 shows with mcounteren 0
 //  13 mseccfg <- ~0 but MML and MMWP (they stay set until reset): PMM
-//     (Smmpm) and RLB (no entry is locked)
+//     (Smmpm), SSEED, USEED and RLB (no entry is locked)
 #include "common/probe.h"
 
 .macro CHECK sub, csr, want
@@ -103,7 +103,7 @@ main:
     csrw    mhpmevent3, zero
     li      t0, -4
     csrw    mseccfg, t0
-    CHECK   13, mseccfg, 0x300000004
+    CHECK   13, mseccfg, 0x300000304
     csrw    mseccfg, zero
     beqz    s3, pass
     slli    s3, s3, 8
