@@ -1186,6 +1186,16 @@ D の実装 (編集のみ、カーネルの build と起動はまだ):
 
 起動の前に確かめること: ドライバはまだコンパイルしていない (カーネルの build で初めて通る)。
 
+#### 手順 6 の準備: OpenSBI → U-Boot → Linux の 1 回だけの起動 (2026-12-10)
+
+§9 の「一度だけ確かめるもの」(U-Boot を挟んだ起動) の image を作った。起動はまだしていない。常設のゲートにはしない。
+
+- 作り方: `build.sh 71u`。`build.sh 71s` のカーネルの Image (`build/71s/kbuild`) を使うので、先に 71s を build しておく。DTB は `heliodor_71s.dts` をそのまま使い (できた DTB は 71s のものとバイト単位で同じ)、`/init` も 71s と同じなので、確かめる内容 (hotplug、SBI PMU、RERI、`SEC_EXP`) は 71s と同じ。OpenSBI は 71s と同じ v1.9 の `fw_dynamic` (同じバイナリ)。`build_opensbi` を 71s と共用の関数に切り出した。
+- U-Boot: v2026.10 (この時点の最新の release、`UBOOT_TAG`、`src/u-boot/` に clone)。`qemu-riscv64_smode_defconfig` に `configs/heliodor_uboot_71u.frag` を重ねる。bootdelay 0、boot の命令は `booti 0x80200000 - ${fdtcontroladdr}` (DRAM に置いた Image と、OpenSBI から a1 で受けた DTB をそのまま渡す)。外したもの: PCI、USB、video、flash、MTD、AHCI、UFS、RTC、RNG (Zkr の `seed` を S で読むのをカーネルだけにするため)、EFI、FIT、distro/bootstd の走査、preboot、環境の保存 (`ENV_IS_NOWHERE`)、HTIF と SiFive の console、SMP、unit test。qemu-riscv の board の環境 (`include/configs/qemu-riscv.h` の distro boot) は NVMe、SCSI、virtio、DHCP が無いとコンパイルできないので、これらは残した (DTB に該当する節が無く、boot の命令が booti なので、走査も probe もしない)。gnutls と OpenSSL を使う host tool は外した。
+- DTB の節: U-Boot 用の追加は要らない。ns16550 と simple-bus の driver は relocation 前に bind する印を driver 側に持つので、`bootph-all` が無くても relocation 前から console が出る。console は `chosen/stdout-path` の ns16550 (0x10000000)。`clock-frequency = <1>` から divisor が 0 になり、U-Boot は DLAB を立てて 0 を書く。heliodor の UART は DLAB を持たないので、console に NUL が 1 文字出る (OpenSBI と同じ扱い)。
+- メモリの配置 (DRAM の hex を作るときに assert する): OpenSBI 0x80000000 (277,880 バイト)、カーネル 0x80200000 (Image 2,147,328 バイト、image_size 0x243000、booti は text_offset の位置にあるのでそのまま使う)、DTB 0x80600000 (3,137 バイト、OpenSBI がその場で広げる)、U-Boot 0x80800000〜0x8084ee18 (u-boot.bin 323,096 バイト)。U-Boot の relocation 前の stack は 0x80800000 から下で、その下に early malloc (0x4000) と gd を取る。assert は、カーネルの image_size が DTB の手前で終わること、DTB + 64 KiB が early malloc の 64 KiB 下に収まること、U-Boot が TEXT_BASE に link されていること、U-Boot の image が memory node の上 8 MiB (relocation の行き先) に掛からないこと、各部分が重ならず memory node (0x1FFE000) に収まること。malloc は 2 MiB (既定の 8 MiB は 32 MiB の DRAM には大きい)。initramfs はカーネルに埋め込み。DRAM の hex は 2,177,926 語。
+- 試験: `tb/test_soc_linux_boot_71u.veryl` の `test_soc_71u_linux_boot` (N=1、`#[ignore]`、71s の N=1 と同じ harness、地図 `MAP_BOOT_AIA_RAS`、`SEC_EXP`)。cycle の上限は 100M で仮のもの (U-Boot の分を測ってから決める)。まだ走らせていない。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
