@@ -69,6 +69,8 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 
 §8。
 
+【完了】(2026-12-11、ユーザ) 手順 1〜5 を終えた。既定で Smepmp、Zkr (エントロピー源ポート)、Zbkb、Zbkx、Zknh と書き込める mcountinhibit が入る。ACT4 は 3,790/3,800 (W2/W4)。default 931 件通過。節目のゲートは M3 の値と全て一致した (§8.1)。続けて strfix (front の straddle フラグの修正) の全ゲートも一致した。
+
 ### M5 標準ブート
 
 §9。
