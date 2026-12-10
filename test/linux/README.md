@@ -113,7 +113,8 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   place of `linux_boot_fw.S`. OpenSBI is built with
   `configs/heliodor_opensbi_defconfig` (only the drivers the DTB needs) and
   `patches/opensbi-*.patch` (one walk of the DT per `reg` lookup instead of
-  six). The ROM holds only `fw/opensbi_prestage.S` (mnstatus.NMIE, the RNMI
+  six, and one search for both IMSICs of an APLIC instead of one per
+  level). The ROM holds only `fw/opensbi_prestage.S` (mnstatus.NMIE, the RNMI
   vectors, `fw_dynamic_info` naming the kernel in S, hart 0 as the boot hart
   and no boot banner). DRAM: OpenSBI at 0x80000000, the kernel at
   0x80200000, the DTB at 0x80600000. The kernel is the `71v` config without V
