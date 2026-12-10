@@ -16,3 +16,6 @@ CONFIG_RISCV_PMU_SBI=y
 # CONFIG_RISCV_PMU_LEGACY is not set
 
 CONFIG_HELIODOR_RERI=y
+
+# /init reports through the SBI debug console (hvc0): the UART has no tty driver.
+CONFIG_HVC_RISCV_SBI=y

@@ -191,10 +191,17 @@ echo "== variant $variant  kernel=$KERNEL_SRC  dts=$dts  init=$init =="
 # freestanding-binary flag, not a toolchain-version workaround.)
 # GCC 16 rejects an ABI whose float registers the -march lacks.
 case "$imarch" in rv64g*|rv64imafd*) iabi=lp64d ;; *) iabi=lp64 ;; esac
-mkdir -p "$bd/initramfs/dev"
+# The initramfs is a gen_init_cpio list, so it can hold /dev/console without
+# root: without that node the kernel has no initial console and /init's
+# output, including the reason of a failed check, is lost.
+mkdir -p "$bd/initramfs"
 "${CC}gcc" -nostdlib -nostartfiles -Ttext=0x10000 -march="$imarch" -mabi="$iabi" -O2 -mno-relax \
   -o "$bd/initramfs/init" "$here/init/$init"
-( cd "$bd/initramfs" && find . | cpio -o -H newc 2>/dev/null ) > "$bd/initramfs.cpio"
+cat > "$bd/initramfs.list" <<LIST
+dir /dev 755 0 0
+nod /dev/console 600 0 0 c 5 1
+file /init $bd/initramfs/init 755 0 0
+LIST
 
 # ---- 2. kernel Image (single toolchain) -------------------------------------
 # binutils >= 2.43 has RVV `as`, `ld -shared` for the vDSO, and ld >= 2.38 so
@@ -239,14 +246,14 @@ else
 fi
 # Point the embedded initramfs at our cpio.
 "$KERNEL_SRC/scripts/config" --file "$bd/kbuild/.config" \
-  --set-str INITRAMFS_SOURCE "$bd/initramfs.cpio"
+  --set-str INITRAMFS_SOURCE "$bd/initramfs.list"
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" olddefconfig
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"${JOBS:-$(nproc)}" Image
 [ "$variant" != 71v ] || grep -q 'CONFIG_RISCV_ISA_V=y' "$bd/kbuild/.config" || echo "WARNING: CONFIG_RISCV_ISA_V not set"
 
 image="$bd/kbuild/arch/riscv/boot/Image"
 if [ "$variant" = 71s ]; then
-  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI; do
+  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI HVC_RISCV_SBI; do
     grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
   done
   build_71s "$image"
