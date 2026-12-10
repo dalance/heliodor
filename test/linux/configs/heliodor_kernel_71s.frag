@@ -4,7 +4,7 @@
 # through perf_event_open. It also injects errors into the RERI banks, which
 # the heliodor-reri driver (patches/71s-reri.patch) handles in S-mode.
 
-# The AIA images run without V (as the 71a boots).
+# The AIA images run without V.
 # CONFIG_RISCV_ISA_V is not set
 
 CONFIG_HOTPLUG_CPU=y

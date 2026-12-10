@@ -4,13 +4,12 @@
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71a | 71io | 71s | 71u
+#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71io | 71s | 71u
 #   KERNEL_SRC=/path/to/linux test/linux/build.sh 71v   # use an existing tree
 #
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
 # (gitignored — fetch the matching kernel version there yourself; versions:
-#  515→v5.15, 71→v7.1, 71v→v7.1 + CONFIG_RISCV_ISA_V, 71a→v7.1 on
-#  the AIA platform: the 71 kernel, an AIA DTB and the -DAIA -DRNMI firmware,
+#  515→v5.15, 71→v7.1, 71v→v7.1 + CONFIG_RISCV_ISA_V,
 #  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine: the 71v
 #  config without V plus configs/heliodor_kernel_71io.frag, the
 #  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
@@ -24,7 +23,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <515|71|71v|71a|71io|71s|71u>}"
+variant="${1:?usage: build.sh <515|71|71v|71io|71s|71u>}"
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
@@ -173,7 +172,6 @@ case "$variant" in
   515) ksrc=v5.15; dts=heliodor.dts;     init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="";                          dtb_addr=0x80AB9000 ;;
   71)  ksrc=v7.1;  dts=heliodor_71.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
-  71a) ksrc=v7.1;  dts=heliodor_71a.dts; init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DRNMI"; dtb_addr=0x80300000 ;;
   71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr
         base_snap=heliodor_kernel_71v.config ;;
   71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DDMA_M_PAGE=0x10011000 -DRNMI"; dtb_addr=0x80300000

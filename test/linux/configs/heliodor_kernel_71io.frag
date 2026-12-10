@@ -3,7 +3,7 @@
 # the SoC DMA engine; dmatest runs at boot through the heliodor-dma driver and
 # /init (linux_init_dmatest.c) checks its results.
 
-# The AIA images run without V (as the 71a boots).
+# The AIA images run without V.
 # CONFIG_RISCV_ISA_V is not set
 
 # RISC-V IOMMU (platform driver, wire-signaled interrupts). IOMMU_DMA is
