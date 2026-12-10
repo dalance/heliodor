@@ -402,12 +402,14 @@ pub module csr #(
     /// A vstopei write: claims i_wr_old[26:16] in the selected guest file
     o_gfile_claim: output logic          ,
 
-    // P10 Zihpm: per-cycle event bus. Each mhpmcounter selects one of these via
-    // its mhpmevent[3:0] (1..8 → bit 0..7; 0 = counter frozen). Event meaning:
+    // P10 Zihpm: per-cycle event bus. Each mhpmcounter selects an event via
+    // its mhpmevent[3:0] (1..7 → bus bit 0..6; 0 = counter frozen):
     //   1 branch-mispredict  2 redirect       3 front-end-idle  4 dispatch-stall
-    //   5 mem-port-busy      6 retire-stall   7 load-issue-wait  8 (reserved)
+    //   5 mem-port-busy      6 retire-stall   7 load-issue-wait
+    // Selectors 8 (cycles) and 9 (instructions retired, i_instret_cnt per
+    // cycle) are counted here, so SBI PMU can place them on any counter.
     /// Registered here before counting
-    i_hpm_events: input logic<8>,
+    i_hpm_events: input logic<7>,
 ) {
     // === CSR address constants (subset) ===
     const ADDR_FFLAGS  : logic<12> = 12'h001;
@@ -1359,10 +1361,10 @@ pub module csr #(
     }
     // The event bus is registered before counting: it carries no timing
     // contract, and the counters stay off the paths of the event sources.
-    var hpm_ev_q: logic<8>;
+    var hpm_ev_q: logic<7>;
     always_ff (clk, rst) {
         if_reset {
-            hpm_ev_q = 8'd0;
+            hpm_ev_q = 7'd0;
         } else {
             hpm_ev_q = i_hpm_events;
         }
@@ -2088,7 +2090,7 @@ pub module csr #(
                 minstret = minstret + (i_instret_cnt as 64);
             }
             // P10 Zihpm: each mhpmcounter[3..31] counts the event its mhpmevent
-            // selects (sel 1..8 → event bus bit 0..7; sel 0 freezes it). A CSR
+            // selects (see i_hpm_events; sel 0 and 10..15 freeze it). A CSR
             // write to the counter this cycle takes priority over the increment.
             // Per-counter overflow-pend bits are gathered into an independent
             // vector (distinct indices, no loop-carried dependency); a single
@@ -2101,22 +2103,26 @@ pub module csr #(
                 let sel    : logic<4>  = ev_sel[3:0];
                 let sel_m1 : logic<4>  = sel - 4'd1;
                 let ev_idx : logic<3>  = sel_m1[2:0];
+                let ev_bus : logic<8>  = {1'b1, hpm_ev_q}; // selector 8: every cycle
                 // P10 Sscofpmf: per-mode counting filter. MINH(62)/SINH(61)/
                 // UINH(60) inhibit counting in M/S/U mode (VS/VU 59/58 unused —
                 // no hypervisor). All reset to 0, so legacy code counts as before.
                 let inhibit: logic = (priv == csr_pkg::PrivLevel::MACHINE && ev_sel[62])
                     || (priv == csr_pkg::PrivLevel::SUPERVISOR && (if virt ? ev_sel[59] : ev_sel[61]))
                     || (priv == csr_pkg::PrivLevel::USER && (if virt ? ev_sel[58] : ev_sel[60]));
-                let ev_hit : logic     = sel != 4'd0 && sel <= 4'd8 && hpm_ev_q[ev_idx] && !inhibit && !cnt_stop && !cnt_inh[n];
+                let ev_on  : logic     = !inhibit && !cnt_stop && !cnt_inh[n];
+                let ev_one : logic     = sel != 4'd0 && sel <= 4'd8 && ev_bus[ev_idx];
+                let ev_inc : logic<64> = if sel == 4'd9 ? (i_instret_cnt as 64) : {63'd0, ev_one};
+                let ev_hit : logic     = ev_on && ev_inc != 64'd0;
                 let c_wr   : logic     = i_wr_en && wr_a == (ADDR_MHPMC_LO + (n as 12) - 12'd3);
                 let e_wr   : logic     = i_wr_en && wr_a == (ADDR_MHPME_LO + (n as 12) - 12'd3);
                 if ev_hit && !c_wr {
-                    // P10 Sscofpmf: detect wrap (all-1s → 0) on this increment;
-                    // set the event's OF (bit 63) sticky and pend LCOFI (mip[13]).
-                    // A same-cycle event-CSR write owns OF, so suppress the set.
-                    let will_wrap: logic = mhpmcounter[n] == 64'hFFFFFFFFFFFFFFFF;
-                    hpmc_q[n - 3] = mhpmcounter[n] + 64'd1;
-                    if will_wrap && !e_wr && !mhpmevent[n][63] {
+                    // P10 Sscofpmf: a carry out of the add is the wrap; set the
+                    // event's OF (bit 63) sticky and pend LCOFI (mip[13]). A
+                    // same-cycle event-CSR write owns OF, so suppress the set.
+                    let ev_sum: logic<65> = {1'b0, mhpmcounter[n]} + {1'b0, ev_inc};
+                    hpmc_q[n - 3] = ev_sum[63:0];
+                    if ev_sum[64] && !e_wr && !mhpmevent[n][63] {
                         hpme_q[n - 3][63] = 1'b1; // OF
                         hpm_ovf_pend[n]  = 1'b1; // pend LCOFI (OR-reduced below)
                     }
