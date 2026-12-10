@@ -1056,6 +1056,8 @@ timing と Phase 18 への申し送り:
 | GEILEN = 1 | 3,790 (GL-C 714/714) | 3,790 |
 
   GEILEN = 1 で通った 8 本は Sm/H の CSR の読み書き (`hcsr_access`、`hcsr_walk`、`mcsr_access`、`mcsr_walk`、`shadow`) である。残る fail は M4 と関係が無い。W2/W4 共通の 7 本は Sail 0.16 が判定できないもので、Sscsrind の `vucsr_00`、VU からの `hvictl`、`stopi`、`vstopi` (AIA では virtual instruction、Sail は illegal を期待) の `vucsr_02/04/05`、`mstateen0`/`hstateen0` の AIA と IMSIC の bit (58、59) を立てる `smstateen/01、02`、`ssstateen/02`。他に `mtime` を書く `mcsr_cntr_00`、W2 は Zkt の timing の 2 本、W4 は trigger の数を 2 と期待する Sdtrig の 2 本。book と README の数字を直した (前の 3,745/3,749 は M1 の AIA より前の値だった)。
+- cosim: `heliodor.yaml` の GEILEN を 1 にしたので、run_gc の AIA 以外の map (arch、boot、ras) でも spike が GEILEN 1 になり、PLIC 構成の試験 (`io_plic`、`mi_csr_warl`、`mv_mei_modes`) で `mideleg` の bit 12 (SGEI、GEILEN > 0 で読み 1) が食い違った。DUT は IMSIC の無い構成で GEILEN が 0 なので、cosim は AIA の map のときだけ GEILEN を持つようにした (`f0aa3018`)。DEFAULT_LISTS の cosim は W2/W4 とも 378/378。
+- 節目のゲート (`e67dacf8`、cosim の直しは RTL に関係しない。全て合格、`fell_back` 0): 既定の suite は 931 / 0 (`f3e2c3ec` の 907 と M4 の 24)。値は全て M3 手順 6 (§7.1) と同じ。lockstep 10,244,837 (hash 60e504ab77211f61)、N=1 10,244,783、N=2 13,793,079 (hash 780611303bce6149)、N=4 18,883,732、N=4 ioload 20,691,749、litmus 4,340,781、litmus ioload 4,419,879、hvlinux 14,186,311、hvlinux_aia 14,821,653、71a N=1 15,024,978、71a N=2 26,576,393、71io N=1 22,448,648、71io N=2 29,716,715。W4: N=2 12,171,147、N=4 16,862,517、litmus 4,299,521、hvlinux 12,167,835、hvlinux_aia 12,656,678、71a N=1 12,825,694、71a N=2 32,604,449、71io N=1 18,532,323、71io N=2 35,952,954。
 
 ## 9. M5 標準ブート (概要)
 
