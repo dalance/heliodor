@@ -1138,6 +1138,41 @@ OpenSBI が見た hart (起動時の表示): priv v1.12、PMP 16 本 (粒度 4 �
 
 残したこと: 予測の訂正の抜けの修正 (RTL、ユーザ判断)。HTIF の不具合の上流への報告。71s の試験を `HELIODOR_CHK` ありで通すこと。OpenSBI の起動の短縮 (defconfig を絞る、バナーを消す、OpenSBI に手を入れる、のどれを取るか) は、置き換えの段 (手順 5) の前に決める。
 
+#### 手順 2、3 の準備 (2026-12-10)
+
+branch `phase17/m5` を `phase17/strfix` (`a63e708f`、M4 と 6.6 の削除と予測の訂正の抜けの修正を含む) の上へ移した。`build.sh` の衝突は 6.6 を除いた形で解いた。編集だけで、カーネルの build と起動はまだしていない。
+
+- DTB (`heliodor_71s*.dts`): isa に `zkr`、`smepmp`、`sscofpmf` を足した。Sscofpmf は RTL にある (`csr.veryl`: `scountovf`、mhpmevent の OF と MINH、SINH、UINH、VSINH、VUINH、LCOFI の 13 番)。`smrnmi` は書かない (v1.9 は platform の hook が無いと panic する)。
+- `riscv,pmu` の節: コアの HPM イベントのバス (`heliodor_core.veryl` の `hpm_ev`、mhpmevent の選択子 n がバスのビット n − 1 を数える) のうち、SBI の汎用イベントに意味が合うものだけを対応させた: BRANCH_MISSES (6) を選択子 1 (retire した予測外れの制御命令)、STALLED_CYCLES_FRONTEND (8) を 3 (dispatch が空)、STALLED_CYCLES_BACKEND (9) を 4 (資源待ちの dispatch の停止)。どれも `mhpmcounter3..31` のどれでも数えられる。選択子 0..7 は raw イベントとして通す。cycle と instret は固定のカウンタ。CACHE_* などはコアに対応するイベントが無いので書かない。
+- `syscon-reboot` の節: reboot で tohost に 3 を書く (harness は 0、1 以外を失敗とする)。`/init` が失敗のときに reboot して、起動はすぐに失敗で終わる。
+- カーネル: `build.sh 71s` が `heliodor_kernel_71v.config` に `configs/heliodor_kernel_71s.frag` (V を外す、`HOTPLUG_CPU`、`SYSFS`、`PERF_EVENTS`、`RISCV_PMU_SBI`、legacy PMU は外す) を重ね、GCC 16 で build してから OpenSBI と DRAM の hex を作る。71a の hex から Image を取り出す経路と `KERNEL_IMAGE` は外した。4 つの config が `=y` でなければ止める。`JOBS` で make の並列度を絞れる。71io と同じ作り方なので、71a の対照もこのカーネルで測り直せる (71a の `/init` は `linux_init.c` のままでよい)。
+- `/init` (`linux_init_71s.c`): sysfs を mount し、cpu1 があれば `online` に 0 と 1 を書いて SBI HSM の停止と再開を確かめる (`/sys/devices/system/cpu/online` が `0`、次に `0-1`)。N=1 では飛ばす。次に `perf_event_open` で cycles、instructions、branch-misses を user だけで数え、LFSR で分岐する 20,000 回のループを回す。どれかが 0 か、instructions がループの下限より小さければ reboot する。
+- Smepmp と Zkr (`boot_soc_harness` の `SEC_EXP`、71s の 2 つの試験で 1): retire の記録の CSR の書き込みから、`mseccfg` (0x747) に MML (bit 0) と SSEED (bit 9) が立ったこと、S-mode の `seed` (0x015) の読みが ES16 (OPST = 2'b10) を返したことを確かめ、どれかが無ければ合格にしない。OpenSBI のバナーは UART にしか出ず harness では見ないので、hardware の側で見る形にした。カーネルは `arch_get_random_seed_longs` で Zkr を使う (`random_init_early`)。エントロピー源は M4 で `boot_soc_harness` に入れた `es_lfsr` (16 ビットの LFSR、常に valid) をそのまま使う。
+- 試験の cycle の上限は変えていない (N=1 は 51M、N=2 は 100M)。新しいカーネルで足りなければ測ってから決める。
+
+起動の前に確かめること: カーネルの `image_size` が DTB (0x80600000) の手前で終わること (DRAM の hex を作るときに assert する)。hotplug で cpu1 を落とすとき、IMSIC と APLIC の割込みが cpu0 へ移ること。
+
+#### 手順 4 の設計案: OpenSBI v1.9 での RNMI と RERI (2026-12-10、ユーザの判断待ち)
+
+前提:
+
+- RERI の記録は、ソフトウェアが記録ごとの `control_i` で知らせ方 (ces、ueds、uecs) を選ぶまで何も知らせない。リセット値では誤りは記録に残るだけで、割込みも RNMI も起きない。RNMI は uecs (または ueds) = 2 のときだけで、hardware が勝手に RNMI を上げる経路は無い (§7.1 手順 2、4、5)。
+- heliodor の RNMI のベクタは ROM の 0x3f00 と 0x3f80 に固定 (`soc_pkg::RNMI_IRQ_OFF`、`RNMI_EXC_OFF`)。今の 71s は前段が NMIE を立て、ROM のベクタは x3 に 0xEC か 0xED を書いて止まる。
+- OpenSBI v1.9 には `smrnmi_handlers_init` (ベクタを hardware に書かせる) と `rnmi_handler` (C の処理) の platform の hook があるが、実装している platform は無い。`_trap_rnmi_handler` は入口で `mnscratch` と tp を入れ替えるので、全てのレジスタを保ったまま入る必要がある。ROM の固定のベクタから DRAM の handler へは、レジスタを 1 本も壊さずに飛べない (`jal` は ±1 MiB で DRAM に届かず、scratch の空きを借りる案は OpenSBI の scratch の配置に依存して脆い)。
+- SSE: OpenSBI は RAS のイベント ID を持つが上げるドライバが無い。Linux 7.1 には SSE の client (`SBI_EXT_SSE`) が無い。RERI のドライバも Linux 7.1 と OpenSBI v1.9 の両方に無い。
+- 71s の地図 `MAP_BOOT_AIA` は RERI の窓 (`0x0304_0000`) を含まない (`MAP_RAS` だけが含む)。どの案でも、RERI を使うなら 71s の地図と DTB に窓を足す。
+
+| 案 | 内容 | 代金 | 危険 |
+|---|---|---|---|
+| A. 今のまま | 前段が NMIE を立て、DTB に `smrnmi` を書かない。RERI は誰も設定せず、誤りは記録に残るだけ。RNMI が来れば ROM のベクタで止まる | 0 | 誤りが黙って残る。M3 の処理 (記録の読み、片付け、RNMI) は自作ファームウェアの試験 (`test/ras`) でしか確かめない |
+| B. 書けるベクタと OpenSBI の platform | RNMI のベクタを hart ごとに書ける形にする (M の custom CSR か MMIO、リセット値は今の ROM の番地)。OpenSBI に heliodor の platform override (`platform/generic/heliodor/`、DTB の compatible で選ぶ) を足し、`smrnmi_handlers_init` でベクタを書き、`rnmi_handler` で RERI の記録を読んで表示し、片付ける。RERI の uecs を 2 にして訂正できない誤りを RNMI で受ける。DTB に `smrnmi` を書く | RTL は小さい (CSR 1 つ、cosim の spike のベクタも合わせる)。OpenSBI の patch を `test/linux/patches/` に持ち、tag を上げるたびに当て直す。試験は RERI の `eid` の注入を `/init` か OpenSBI から行う | RTL の変更が全てのゲートの基準に入る (動きは変わらない見込み)。OpenSBI の patch の保守。上流に出すなら heliodor の SoC として出すことになる |
+| C. B に SSE を足す | B の `rnmi_handler` と、M の APLIC で受けた低い優先度の RAS の割込みから `sbi_sse_inject_event` で RAS のイベントを S に上げる | B に加えて Linux 側の SSE の client と RAS の処理 (7.1 に無いので、上流の patch を持ち込むか自作) | Linux の patch が大きく、上流で形が決まっていない。M5 の範囲を超える |
+| D. RERI を S に任せる | RNMI は使わない (A と同じ前段)。RERI の窓を S に見せ、heliodor の Linux ドライバ (`drivers/heliodor-reri.c`、71io の DMA ドライバと同じ持ち方) が記録の知らせ方を低い優先度の割込み (ソース 17、S の APLIC へ委譲済み) にして、割込みで記録を読み、表示し、片付ける。`/init` は `eid` で CE と UE を注入し、ドライバが数えたことを確かめる | ドライバ 1 本 (200 行程度)、DTB の節、71s の地図に窓を足す。RTL と OpenSBI は変えない | 訂正できない誤りも S の割込みで遅れて知る (封じ込めはもともと無く、毒の load は cause 19 の precise な例外なので実害は小さい)。M の処理を通らないので、RAS のファームウェアの経路 (RNMI) は Linux の起動では使われない |
+
+推奨: **D、その後に必要なら B**。理由: RTL と OpenSBI に手を入れずに、M3 の RERI を Linux の起動の中で常に動かせる (今は `test/ras` の自作ファームウェアでしか動いていない)。RNMI は A のまま前段が NMIE を立てて ROM で止まるので、RNMI の経路の確かめは `test/ras` に残る。B は OpenSBI の patch を抱えることになり、上流の platform の作法 (SoC の compatible、ベクタの書き方) を決める必要があるので、OpenSBI に RAS の枠組み (RERI のドライバか RAS agent) が入るのを待つか、Phase 18 以降に回すのがよい。C は Linux の SSE が上流に入るまで見送る。
+
+ユーザが決めること: 案の選択 (D を取るなら、71s の地図と DTB に RERI の窓を足すこと、ドライバを heliodor に持つこと)。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
