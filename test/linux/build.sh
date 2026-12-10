@@ -4,7 +4,7 @@
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71a | 71io | 71s
+#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71a | 71io | 71s | 71u
 #   KERNEL_SRC=/path/to/linux test/linux/build.sh 71v   # use an existing tree
 #
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
@@ -17,13 +17,14 @@
 #  boot, and 1-hart and 2-hart DRAM images, 71s→v7.1 on the AIA
 #  platform booted through OpenSBI: the 71v config without V plus
 #  configs/heliodor_kernel_71s.frag, the patches/71s-*.patch kernel patches
-#  and drivers/heliodor-reri.c (see build_71s below)). JOBS caps the
+#  and drivers/heliodor-reri.c (see build_71s below), 71u→the 71s kernel
+#  booted through OpenSBI and U-Boot (see build_71u below)). JOBS caps the
 #  make jobs (default nproc).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <515|71|71v|71a|71io|71s>}"
+variant="${1:?usage: build.sh <515|71|71v|71a|71io|71s|71u>}"
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
@@ -34,16 +35,22 @@ command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source too
 # kernel's image_size; OpenSBI grows the DTB in place. The ROM holds only
 # test/linux/fw/opensbi_prestage.S.
 OPENSBI_TAG=v1.9
-build_71s() {
-  local bd="$here/build/71s" osrc="${OPENSBI_SRC:-$here/src/opensbi}"
-  local fw_addr=0x80000000 kernel_addr=0x80200000 dtb_addr=0x80600000
+# Clones OpenSBI at OPENSBI_TAG if needed and builds fw_dynamic at 0x80000000
+# into <dir>/opensbi.
+build_opensbi() {
+  local osrc="${OPENSBI_SRC:-$here/src/opensbi}"
   [ -d "$osrc" ] || git clone --depth 1 --branch "$OPENSBI_TAG" \
     https://github.com/riscv-software-src/opensbi.git "$osrc"
   [ "$(git -C "$osrc" describe --tags --exact-match 2>/dev/null)" = "$OPENSBI_TAG" ] || \
     { echo "OpenSBI at $osrc is not $OPENSBI_TAG"; exit 1; }
-  mkdir -p "$bd"
-  make -C "$osrc" O="$bd/opensbi" CROSS_COMPILE="$CC" PLATFORM=generic \
-    FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=$fw_addr -j"${JOBS:-$(nproc)}"
+  mkdir -p "$1"
+  make -C "$osrc" O="$1/opensbi" CROSS_COMPILE="$CC" PLATFORM=generic \
+    FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=0x80000000 -j"${JOBS:-$(nproc)}"
+}
+build_71s() {
+  local bd="$here/build/71s"
+  local fw_addr=0x80000000 kernel_addr=0x80200000 dtb_addr=0x80600000
+  build_opensbi "$bd"
   local sbi="$bd/opensbi/platform/generic/firmware/fw_dynamic.bin"
 
   local image="$1"
@@ -80,6 +87,84 @@ PY
   python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_71s.hex"
   echo "== done: test/hex/linux_boot_fw_71s.hex + linux_dram_71s*.hex =="
 }
+
+# ---- 71u: OpenSBI fw_dynamic -> U-Boot (S-mode) -> the 71s kernel -----------
+# A one-off image, not a gate: the 71s boot with U-Boot between OpenSBI and
+# Linux. Takes the kernel Image of `build.sh 71s` (build that first) and the
+# 71s DTB unchanged; U-Boot (UBOOT_TAG, qemu-riscv64_smode_defconfig plus
+# configs/heliodor_uboot_71u.frag, cloned into src/u-boot/) gets the DTB from
+# OpenSBI and runs `booti` on the Image already in DRAM. DRAM: OpenSBI at
+# 0x80000000, the kernel at 0x80200000 (its text_offset, where booti leaves
+# it), the DTB at 0x80600000, U-Boot at 0x80800000 with its early stack and
+# malloc below; U-Boot relocates itself to the top of the memory node.
+UBOOT_TAG=v2026.10
+build_71u() {
+  local bd="$here/build/71u" usrc="${UBOOT_SRC:-$here/src/u-boot}"
+  local fw_addr=0x80000000 kernel_addr=0x80200000 dtb_addr=0x80600000 uboot_addr=0x80800000
+  local image="$here/build/71s/kbuild/arch/riscv/boot/Image"
+  [ -f "$image" ] || { echo "no 71s kernel at $image: run build.sh 71s first"; exit 1; }
+  build_opensbi "$bd"
+  local sbi="$bd/opensbi/platform/generic/firmware/fw_dynamic.bin"
+
+  [ -d "$usrc" ] || git clone --depth 1 --branch "$UBOOT_TAG" \
+    https://github.com/u-boot/u-boot.git "$usrc"
+  [ "$(git -C "$usrc" describe --tags --exact-match 2>/dev/null)" = "$UBOOT_TAG" ] || \
+    { echo "U-Boot at $usrc is not $UBOOT_TAG"; exit 1; }
+  local ub="$bd/u-boot" frag="$here/configs/heliodor_uboot_71u.frag"
+  make -C "$usrc" O="$ub" CROSS_COMPILE="$CC" qemu-riscv64_smode_defconfig
+  ( cd "$usrc" && scripts/kconfig/merge_config.sh -m -O "$ub" "$ub/.config" "$frag" )
+  make -C "$usrc" O="$ub" CROSS_COMPILE="$CC" olddefconfig
+  grep -q "^CONFIG_TEXT_BASE=$uboot_addr$" "$ub/.config" || { echo "U-Boot TEXT_BASE is not $uboot_addr"; exit 1; }
+  make -C "$usrc" O="$ub" CROSS_COMPILE="$CC" -j"${JOBS:-$(nproc)}"
+
+  dtc -I dts -O dtb -o "$bd/71u.dtb" "$here/dts/heliodor_71s.dts"
+  python3 - "$repo/test/hex/linux_dram_71u.hex" "$ub/System.map" "$ub/.config" \
+    "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/71u.dtb" "$dtb_addr" "$ub/u-boot.bin" "$uboot_addr" <<'PY'
+import re, struct, sys
+out, smap, cfg = sys.argv[1:4]
+a = sys.argv[4:]
+parts = [(open(a[i], "rb").read(), int(a[i + 1], 16)) for i in range(0, len(a), 2)]
+sbi, kimg, dtb, ub = parts
+# The memory node of the 71s DTB; the page above it holds tohost.
+mem_end = 0x80000000 + 0x1FFE000
+syms = {}
+for l in open(smap):
+    v, _, n = l.split()
+    syms[n] = int(v, 16)
+conf = open(cfg).read()
+sp = int(re.search(r"^CONFIG_CUSTOM_SYS_INIT_SP_ADDR=(\S+)", conf, re.M).group(1), 16)
+malloc_f = int(re.search(r"^CONFIG_SYS_MALLOC_F_LEN=(\S+)", conf, re.M).group(1), 16)
+assert kimg[1] + struct.unpack_from("<Q", kimg[0], 16)[0] <= dtb[1], "DTB inside the kernel's image_size"
+# OpenSBI grows the DTB in place; 64 KiB covers its fixups. Below the early
+# stack U-Boot carves the early malloc area and gd.
+assert dtb[1] + len(dtb[0]) + 0x10000 <= sp - malloc_f - 0x10000, "U-Boot early stack over the DTB"
+assert sp <= ub[1], "U-Boot early stack above its text"
+ub_end = ub[1] + (syms["_end"] - syms["_start"])
+assert syms["_start"] == ub[1], "U-Boot linked elsewhere"
+assert ub_end <= mem_end - 0x800000, "U-Boot image where it relocates to"
+end = max(addr + len(d) for d, addr in parts) - 0x80000000
+buf = bytearray((end + 3) & ~3)
+prev = 0
+for d, addr in sorted(parts, key=lambda p: p[1]):
+    off = addr - 0x80000000
+    assert off >= prev, "overlapping DRAM parts"
+    buf[off:off + len(d)] = d
+    prev = off + len(d)
+assert 0x80000000 + len(buf) <= mem_end, "image past the memory node"
+with open(out, "w") as f:
+    for i in range(0, len(buf), 4):
+        f.write("%08x\n" % struct.unpack_from("<I", buf, i)[0])
+print("wrote", out, len(buf) // 4, "words; U-Boot %#x..%#x (bin %d bytes)" % (ub[1], ub_end, len(ub[0])))
+PY
+
+  "${CC}gcc" -nostdlib -nostartfiles -Ttext=0x0 -march=rv64imac_zicsr -mabi=lp64 \
+    -DDTB_ADDR=$dtb_addr -DFW_ADDR=$fw_addr -DKERNEL_ADDR=$uboot_addr \
+    -o "$bd/prestage.elf" "$here/fw/opensbi_prestage.S"
+  "${CC}objcopy" -O binary "$bd/prestage.elf" "$bd/prestage.bin"
+  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_71u.hex"
+  echo "== done: test/hex/linux_boot_fw_71u.hex + linux_dram_71u.hex =="
+}
+if [ "$variant" = 71u ]; then build_71u; exit 0; fi
 
 # ---- per-variant parameters -------------------------------------------------
 # march note: binutils >= 2.38 requires `zicsr` to be explicit in -march for CSR

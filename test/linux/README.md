@@ -125,3 +125,9 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   `patches/71s-reri.patch`, DT node `ras@3040000` on APLIC source 17) to
   count them; the tests' `SEC_EXP` checks that the firmware set mseccfg.MML
   and SSEED and that the kernel read entropy from `seed`.
+- **U-Boot (`71u`)**: a one-off image, not a gate. The `71s` boot with U-Boot
+  (`UBOOT_TAG` in `build.sh`, `qemu-riscv64_smode_defconfig` plus
+  `configs/heliodor_uboot_71u.frag`, cloned into `src/u-boot/`) in S-mode
+  between OpenSBI and the kernel. It reuses the `71s` kernel Image (run
+  `build.sh 71s` first), DTB and `/init`; U-Boot takes the DTB from OpenSBI
+  and runs `booti` on the Image at 0x80200000. U-Boot sits at 0x80800000.
