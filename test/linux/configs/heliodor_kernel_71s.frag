@@ -1,7 +1,8 @@
 # Heliodor 7.1 boot through OpenSBI: merged on top of heliodor_kernel_71v.config.
 # /init (linux_init_71s.c) checks the SBI services only a standard firmware
 # provides: HSM hart stop and start through CPU hotplug, and the SBI PMU
-# through perf_event_open.
+# through perf_event_open. It also injects errors into the RERI banks, which
+# the heliodor-reri driver (patches/71s-reri.patch) handles in S-mode.
 
 # The AIA images run without V (as the 71a boots).
 # CONFIG_RISCV_ISA_V is not set
@@ -13,3 +14,5 @@ CONFIG_PERF_EVENTS=y
 CONFIG_RISCV_PMU=y
 CONFIG_RISCV_PMU_SBI=y
 # CONFIG_RISCV_PMU_LEGACY is not set
+
+CONFIG_HELIODOR_RERI=y

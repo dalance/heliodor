@@ -5,7 +5,10 @@
  *     through sysfs (skipped when the system has one CPU);
  *   - SBI PMU: user-space counts of cycles, instructions and branch misses
  *     over a loop with data-dependent branches are non-zero, and the
- *     instruction count covers the loop.
+ *     instruction count covers the loop;
+ *   - RERI in S-mode: a CE injected into the memory system's bank and a UED
+ *     into hart 0's bank both reach the heliodor-reri driver through APLIC
+ *     source 17 and are counted.
  * On a failure it reboots instead: the DTB's syscon-reboot then writes a
  * failure code where the power-off would write 1, so the boot fails at once.
  */
@@ -121,6 +124,14 @@ static long read_file(const char *path, char *buf, long n) {
     return r;
 }
 
+static void write_file(const char *path, const char *val, const char *what) {
+    long fd = sys3(SYS_openat, AT_FDCWD, path, O_WRONLY);
+    long n = slen(val);
+    if (fd < 0 || sys3(SYS_write, fd, val, n) != n)
+        fail(what);
+    sys3(SYS_close, fd, 0, 0);
+}
+
 static void set_online(const char *val) {
     long fd = sys3(SYS_openat, AT_FDCWD, "/sys/devices/system/cpu/cpu1/online", O_WRONLY);
     if (fd < 0 || sys3(SYS_write, fd, val, 1) != 1)
@@ -202,10 +213,44 @@ static void check_pmu(void) {
         fail("pmu: instruction count below the loop");
 }
 
+#define RERI_DIR "/sys/bus/platform/devices/3040000.ras/"
+
+static unsigned long read_count(const char *path) {
+    char buf[24];
+    unsigned long v = 0;
+    if (read_file(path, buf, sizeof(buf)) <= 0)
+        fail("reri: read count");
+    for (char *p = buf; *p >= '0' && *p <= '9'; p++)
+        v = v * 10 + (*p - '0');
+    return v;
+}
+
+/* The driver counts from its interrupt; a few reads cover the delivery. */
+static void wait_count(const char *path, unsigned long want, const char *what) {
+    for (int i = 0; i < 1000; i++)
+        if (read_count(path) >= want)
+            return;
+    fail(what);
+}
+
+static void check_reri(void) {
+    unsigned long ce = read_count(RERI_DIR "ce_count");
+    unsigned long ue = read_count(RERI_DIR "ue_count");
+    if (ce != 0 || ue != 0)
+        fail("reri: errors before injection");
+    write_file(RERI_DIR "inject", "0 0 ce", "reri: inject ce");
+    wait_count(RERI_DIR "ce_count", 1, "reri: injected CE not handled");
+    write_file(RERI_DIR "inject", "1 1 ued", "reri: inject ued");
+    wait_count(RERI_DIR "ue_count", 1, "reri: injected UED not handled");
+    putu("71s init: reri ce=", read_count(RERI_DIR "ce_count"));
+    putu("71s init: reri ue=", read_count(RERI_DIR "ue_count"));
+}
+
 void _start(void) {
     puts_("71s init: start\n");
     check_hotplug();
     check_pmu();
+    check_reri();
     puts_("71s init: all checks passed\n");
     syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
     for (;;)

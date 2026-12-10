@@ -115,10 +115,13 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   and hart 0 as the boot hart). DRAM: OpenSBI at 0x80000000, the kernel at
   0x80200000, the DTB at 0x80600000. The kernel is the `71v` config without V
   plus `configs/heliodor_kernel_71s.frag` (CPU hotplug, sysfs, the SBI PMU
-  driver). The DTB (`heliodor_71s*.dts`) adds the M-level APLIC and IMSIC
+  driver, the RERI driver). The DTB (`heliodor_71s*.dts`) adds the M-level APLIC and IMSIC
   nodes, Smepmp, Sscofpmf and Zkr, a `riscv,pmu` node, and `syscon-poweroff`
   and `syscon-reboot` nodes that write 1 and 3 to 0x81FFE008, the tests'
   tohost. `/init` (`linux_init_71s.c`) takes cpu1 offline and back online
   (SBI HSM) and counts cycles, instructions and branch misses through
-  `perf_event_open` (SBI PMU); the tests' `SEC_EXP` checks that the firmware
-  set mseccfg.MML and SSEED and that the kernel read entropy from `seed`.
+  `perf_event_open` (SBI PMU), then injects a CE and a UED into the RERI
+  banks and waits for the `heliodor-reri` driver (`drivers/heliodor-reri.c`,
+  `patches/71s-reri.patch`, DT node `ras@3040000` on APLIC source 17) to
+  count them; the tests' `SEC_EXP` checks that the firmware set mseccfg.MML
+  and SSEED and that the kernel read entropy from `seed`.

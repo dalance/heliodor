@@ -16,7 +16,8 @@
 #  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
 #  boot, and 1-hart and 2-hart DRAM images, 71s→v7.1 on the AIA
 #  platform booted through OpenSBI: the 71v config without V plus
-#  configs/heliodor_kernel_71s.frag (see build_71s below)). JOBS caps the
+#  configs/heliodor_kernel_71s.frag, the patches/71s-*.patch kernel patches
+#  and drivers/heliodor-reri.c (see build_71s below)). JOBS caps the
 #  make jobs (default nproc).
 set -euo pipefail
 
@@ -133,6 +134,9 @@ done
 if [ "$variant" = 71io ]; then
   cp "$here/drivers/heliodor-dma.c" "$KERNEL_SRC/drivers/dma/heliodor-dma.c"
 fi
+if [ "$variant" = 71s ]; then
+  cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
+fi
 
 # Config: a committed full snapshot (configs/heliodor_kernel_<variant>.config) if
 # present (e.g. 71v with V enabled), or a base snapshot of another variant plus
@@ -159,7 +163,7 @@ make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"${JOBS:-$
 
 image="$bd/kbuild/arch/riscv/boot/Image"
 if [ "$variant" = 71s ]; then
-  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI; do
+  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI; do
     grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
   done
   build_71s "$image"
