@@ -139,8 +139,14 @@ static void set_online(const char *val) {
     sys3(SYS_close, fd, 0, 0);
 }
 
+static int cpu1_is(const char *val) {
+    char buf[8];
+    read_file("/sys/devices/system/cpu/cpu1/online", buf, sizeof(buf));
+    return streq(buf, val);
+}
+
 static void check_hotplug(void) {
-    char buf[32];
+    char buf[32], all[32];
     sys3(SYS_mkdirat, AT_FDCWD, "/sys", 0755);
     if (syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0) != 0)
         fail("mount sysfs");
@@ -148,13 +154,14 @@ static void check_hotplug(void) {
         puts_("71s init: hotplug skipped (one CPU)\n");
         return;
     }
+    read_file("/sys/devices/system/cpu/online", all, sizeof(all));
     set_online("0");
     read_file("/sys/devices/system/cpu/online", buf, sizeof(buf));
-    if (!streq(buf, "0\n"))
+    if (streq(buf, all) || !cpu1_is("0\n"))
         fail("hotplug: cpu1 still online");
     set_online("1");
     read_file("/sys/devices/system/cpu/online", buf, sizeof(buf));
-    if (!streq(buf, "0-1\n"))
+    if (!streq(buf, all) || !cpu1_is("1\n"))
         fail("hotplug: cpu1 not back online");
     puts_("71s init: hotplug cpu1 off and on\n");
 }

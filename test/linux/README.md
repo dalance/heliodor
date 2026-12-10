@@ -128,7 +128,11 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   banks and waits for the `heliodor-reri` driver (`drivers/heliodor-reri.c`,
   `patches/71s-reri.patch`, DT node `ras@3040000` on APLIC source 17) to
   count them; the tests' `SEC_EXP` checks that the firmware set mseccfg.MML
-  and SSEED and that the kernel read entropy from `seed`.
+  and SSEED and that the kernel read entropy from `seed`. One kernel and
+  firmware, three DTBs: `linux_dram_71s.hex`, `_2hart.hex` and `_4hart.hex`
+  (N=1, 2, 4; the same 32 MiB memory node). The 4-hart DRAM image also runs
+  under DMA load (`test_soc_71s_smp_linux_boot_4hart_ioload`) on a 64 MiB
+  DRAM, whose upper half, outside the memory node, takes the load's writes.
 - **U-Boot (`71u`)**: a one-off image, not a gate. The `71s` boot with U-Boot
   (`UBOOT_TAG` in `build.sh`, `qemu-riscv64_smode_defconfig` plus
   `configs/heliodor_uboot_71u.frag`, cloned into `src/u-boot/`) in S-mode

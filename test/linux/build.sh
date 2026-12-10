@@ -67,7 +67,7 @@ build_71s() {
 
   local image="$1"
 
-  for e in heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart; do
+  for e in heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart heliodor_71s_4hart.dts:71s_4hart; do
     [ -f "$here/dts/${e%%:*}" ] || continue
     dtc -I dts -O dtb -o "$bd/${e#*:}.dtb" "$here/dts/${e%%:*}"
     python3 - "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/${e#*:}.dtb" "$dtb_addr" \
@@ -238,7 +238,8 @@ if [ "$variant" = 71io ]; then
   cp "$here/drivers/heliodor-dma.c" "$KERNEL_SRC/drivers/dma/heliodor-dma.c"
 fi
 if [ "$variant" = 71s ]; then
-  cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
+  cmp -s "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c" ||
+    cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
 fi
 
 # Config: a committed full snapshot (configs/heliodor_kernel_<variant>.config) if
