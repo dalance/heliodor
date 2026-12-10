@@ -1069,6 +1069,75 @@ timing と Phase 18 への申し送り:
 - 5.15 の段の置き換え (2026-12-08、ユーザ、上の「入れ替えない」を改める): spike との cosim を 7.1 AIA (OpenSBI) の起動の全体に広げ (デバイスの読み値の合わせ込みと長い起動の速度が課題)、それを Linux の起動の照合にできたら、主の段 (N=1、N=2、N=4、hvlinux) を 7.1 AIA と OpenSBI に移し、5.15 の段、golden lockstep の 5.15 の image、5.15 のための PLIC と `RNMI_EN` 0 の固定を外す。理由: 5.15 は既定の SoC 構成を通らず、ファームウェアの hex は今の `.S` から作れない (古い toolchain の image にバイナリパッチを当てたもの) ので M5 の変更を入れられない。5.15 を残す理由は Linux の起動を命令単位で照合する唯一のゲートであることなので、代わりの照合ができるまでは残す。Phase 18 で cycle 数の基準はどのみち変わるので、その前に移せば基準の取り直しが 1 回で済む。
 - 6.6 (2026-12-08、ユーザ): 照合にも既定の構成にも関わらないので外す (試験、hex、performance の表)。M3 手順 2 の後に行う。
 
+#### 手順 1 の設計と結果 (先行、2026-12-10)
+
+branch `phase17/m5` (`f3e2c3ec` から、worktree `.wt/p17m5`)。既存のゲートは置き換えていない。
+
+構成:
+
+- OpenSBI は v1.9 (`cbf9f673`、着手時点の最新リリース) に pin した。`build.sh` の `OPENSBI_TAG` に書き、`test/linux/src/opensbi/` (gitignore) に clone する。generic platform の既定の defconfig で `FW_DYNAMIC=y FW_TEXT_START=0x80000000`、linux-gnu の toolchain (GCC 16) で作る。
+- `build.sh 71s`: ROM は前段 (`test/linux/fw/opensbi_prestage.S`、全 hart が走る) だけにした。前段は MDT を下ろして NMIE を立て、`a0` = hartid、`a1` = DTB、`a2` = ROM の中の `fw_dynamic_info` (次の段 0x80200000、S、boot_hart 0) で OpenSBI に飛ぶ。RNMI と RNMI 例外のベクタは 0x3f00 と 0x3f80 に置き、71a と同じく記録して x3 = 0xEC/0xED で止まる。DRAM は OpenSBI 0x80000000、カーネル 0x80200000 (Image の text_offset)、DTB 0x80600000 (カーネルの image_size 0x201000 の後ろ、OpenSBI が DTB をその場で広げる余地を残す)。
+- カーネルは 71a の Image を `linux_dram_71a.hex` から取り出して使う。比較をファームウェアの差だけにするため。この Image は古い toolchain (elf GCC 14.2、binutils 2.43) で作られ、今の `build.sh` では同じものにならない (IKCONFIG の塊も入っていない)。`KERNEL_IMAGE` で別の Image を渡せる。
+- DTB (`heliodor_71s.dts`、`_2hart`): 71a のものに APLIC の M ドメイン (0x0C000000、`riscv,children` と `riscv,delegation = <&aplic 1 31>`、`msi-parent` は M の IMSIC) と IMSIC の M ファイル (0x24000000、`interrupts-extended` は 11) を足した。OpenSBI は M の節を `status = "disabled"` にしてから渡し、APLIC の委譲も DTB どおりに行った。msiaddrcfg は lock を読むので OpenSBI は書かない。メモリは 71a と同じ 32 MiB − 8 KiB。
+- 終了の検出: OpenSBI の SRST は syscon-poweroff (DTB の `syscon@81ffe000`、offset 8、value 1) で 0x81FFE008 に 1 を書く。試験は `PASS_BY_X3` 0、`TOHOST_PA` 0x81FFE008 で、この store を tohost として合格にする。N=2 では SRST を呼んだ hart がこの store をするので、`boot_soc_harness` に `PASS_ANY` (どの hart の合格でも終わる) を足した。既定は 0 で、既存の試験の出力は変わらない。
+- 試験: `test_soc_71s_linux_boot` (N=1) と `test_soc_71s_smp_linux_boot_2hart` (N=2)、どちらも `#[ignore]`、W2、`RNMI_EN` 1、`MAP_BOOT_AIA`。
+
+見つかった問題:
+
+1. フロントエンドの予測の訂正の抜け (RTL、未修正)。`HELIODOR_CHK` ありでは、71s の boot は全て (W2 N=1、N=2 の hart 1、W4 N=1、バナー無し) "Run /init as init process" の console の書き込みの中で `chk_fetch_stream` の bit 1 (block の連鎖) が立って止まる。W2 N=1 は 21,016,817 サイクル、Verilator でも同じサイクルと同じ chk で再現した。VCD の窓 (21,010,000 から 21,017,500) で見た経過:
+   - OpenSBI の `nputs` の block [0x80002010, 0x80002020) の最後の halfword 0x8000201e は 16 ビットの `c.beqz a5, 0x80002082`。
+   - この block の予測は exit_foff 7、kind JAL_CALL、target 0x80003044、str 1 で、別の block の古い (alias した) 予測と見られる。
+   - extract の検査は exit_ok を通す (`!(e_str && !p.str)` は 16 ビットの exit で真)。V3 で target を 0x80002082 に直して redirect するが、`cp.str` は 1 のまま残る。
+   - checker は `c_pred.str` を見て次の block を b_base + FB (0x80002020) と期待し、実際の次の block 0x80002082 と食い違う。
+
+   命令の流れは正しい。`HELIODOR_CHK` を外すと 4 つの boot は全て最後まで走る。ただし訂正後の予測 (`o_pdw.pred`) には誤った str が残り、FTQ と BPU の学習に入る。V4 の逆 (str の予測があるのに exit が最後の halfword の 32 ビットの命令でない) を訂正で外す (`cp.str = e_str` など) のが筋に見える。71a では同じ alias がたまたま起きない。直すまで 71s の試験は既定の定義では合格しない。
+2. OpenSBI の HTIF のリセット (DTB で番地を与える `ucb,htif0`) は GCC 16 で壊れる。`htif_system_reset` の無限ループの中の store が volatile でないポインタを通るので、コンパイラが store を消し、`lbu htif_custom; bnez self` の空回りになる。最初の版はこれで "reboot: Power down" の後に止まった。syscon-poweroff に替えて避けた。OpenSBI 側の不具合で、上流に報告できる。
+3. OpenSBI の起動は遅い (下の表)。カーネルに入るまで 10,068,918 命令を retire し、W2 で約 6.26M サイクル (IPC 約 1.6) かかる。全命令の retire trace から関数ごとの包含の命令数を取った (Verilator):
+
+| 関数 | 命令数 | 割合 |
+|---|---|---|
+| `fdt_driver_init_all` | 6,295,950 | 62.5 % |
+| `sbi_irqchip_init` | 4,358,757 | 43.3 % |
+| `irqchip_aplic_cold_init` | 3,318,412 | 33.0 % |
+| `fdt_parent_offset` | 3,168,377 | 31.5 % |
+| `generic_final_init` (`fdt_fixups` 19.0 %) | 2,169,991 | 21.6 % |
+| `generic_early_init` | 1,333,598 | 13.2 % |
+| `sbi_timer_init` | 749,280 | 7.4 % |
+| `_bss_zero` | 381,525 | 3.8 % |
+
+libfdt の線形な走査 (`fdt_next_tag` が包含で 80.7 %) が支配的。`fdt_get_node_addr_size` は呼ぶたびに `fdt_parent_offset` で根から辿り直す。APLIC の節を 2 つ解析するだけで 3.3M 命令かかる。DTB 自体は小さい (1 hart で約 2.5 KiB)。次の 2 つは一度だけ測った (いずれも `HELIODOR_CHK` 無し、カーネルに入るまで、16,384 サイクル刻みの probe)。
+- バナーと起動時の表示を消す (`fw_dynamic_info` の options の bit 0) と約 0.33M サイクル短い (HTIF の DTB の版で測った)。
+- ドライバを使うもの (APLIC、IMSIC、MSWI、mtimer、uart8250) だけに絞った defconfig は約 0.39M サイクル短い。ただし syscon が無いので終われない。
+
+削れるのは数 % で、残りは OpenSBI の generic のコードそのもの。
+
+サイクル数 (`HELIODOR_CHK` 無し。対照の 71a N=1 は `HELIODOR_CHK` 無しでも 15,024,978 で、checker はサイクル数を変えない。fell_back 0):
+
+| boot | 71a | 71s (OpenSBI) |
+|---|---|---|
+| W2 N=1 | 15,024,978 (instret 12,433,596) | 21,943,343 (+46.0 %、instret 23,608,907) |
+| W2 N=2 | 26,576,393 | 24,692,382 (−7.1 %、hart 0 が SRST) |
+| W4 N=1 | 12,825,694 | 17,293,210 (+34.8 %) |
+
+W2 N=1 の差 +6.92M サイクルの内訳 (16,384 サイクル刻みの PC の sample):
+
+- OpenSBI の起動からカーネルに入るまで: 約 6.26M。最初にカーネルの PC になる sample は 6,258,688。
+- 残り: 約 0.66M。カーネルに入った後の時間は 15.68M で、71a の 15.02M より長い。うち約 0.31M (19 sample) は OpenSBI の中で、earlycon の DBCN、M に残った trap (OpenSBI は illegal instruction と misaligned を委譲せず M で扱う) などの SBI の処理。カーネル側の命令は約 1.1M 増えている (23.61M − 10.07M = 13.54M と 12.43M の比較)。
+
+N=2 が速いのは、71a のファームウェアの HSM の hart_start が uncached の ROM で約 10M サイクルの待ちのループを回す (§7 手順 6) のに対し、OpenSBI は IPI で secondary を起こし、待たないから。hart 1 がカーネルに入るのは 15M サイクル前後 (1M 刻みの probe)。
+
+OpenSBI が見た hart (起動時の表示): priv v1.12、PMP 16 本 (粒度 4 バイト、アドレス 38 ビット)、MHPM 29 本 (0xfffffff8)、debug trigger 2 本。拡張の検出は smaia、smstateen、sscofpmf、sstc、zicntr、zihpm、zicboz、zicbom、svpbmt、sdtrig、svadu、ssstateen。sscofpmf は DTB に書いていないが `scountovf` の probe で見つかった。MIDELEG 0x3666 (LCOFI を含む)、MEDELEG 0xf4b509。SBI の拡張は time、rfnc、ipi、base、hsm、srst、pmu、dbcn、fwft、legacy、dbtr、sse。PMU device は無し (`riscv,pmu` の節が無い)。`Platform HART Protection` は pmp (DTB に smepmp が無く、この branch には M4 の Smepmp も無い)。
+
+調べたこと (v1.9 のソース、実装はしない):
+
+- Smepmp: DTB の isa の文字列 (`smepmp`) でだけ検出し、CSR の probe はしない。検出すると最後の段で、RLB を立てる → M 専用の領域を lock 付きで置く → MML を立てる → 共有と S/U の領域を置く、の順に設定する。MMWP は立てず、RLB は立てたまま。入る時点で MML が 1 だと起動を拒む。PMP は entry 0 を予約し、firmware の text と RW、domain の領域ごとに 1 本使う。16 本あれば足りる。M4 の後に DTB へ `smepmp` を足すだけで使われる。
+- SBI PMU: `riscv,pmu` の節の `riscv,event-to-mhpmevent`、`riscv,event-to-mhpmcounters`、`riscv,raw-event-to-mhpmcounters` を読む。節が無いと cycle と instret だけで、汎用のイベントは対応が無く失敗する。カウンタは `mhpmcounter3..31` を読み書きの probe で数える。`mcountinhibit` は初期化で 0xfffffff8 を書き、開始と停止に使う。Sscofpmf は `scountovf` の probe で検出し、LCOFI を mideleg に入れる。Linux に渡す前に `riscv,*` のイベントの property を消す。手順 2 で節を足し、M4 の書ける `mcountinhibit` が要る。
+- Zkr: DTB の `zkr` だけで検出する。検出すると `mseccfg.SSEED` を立て `USEED` を下ろし、stack protector の guard を `seed` から作る (ES16 を最大 1,000 回待つ。DEAD で諦める)。BIST や WAIT を返し続けると 1,000 回空回りする。手順 3 で決定的なエントロピー源と合わせる。
+- Smrnmi: v1.9 は DTB の `smrnmi` で検出し、platform の `smrnmi_handlers_init` でベクタを設定させてから NMIE を立てる。この hook を持つ platform は無く、generic で `smrnmi` を書くと panic する。ベクタが ROM に固定の heliodor では、hook が何も書かない実装か、ROM のベクタから RAM の handler に飛ぶ仕組みが要る。`fw_base.S` は MDT を無条件に下ろすので Smdbltrp の MDT は OpenSBI が扱う (Smdbltrp の検出は無い)。今回は前段で NMIE を立て、DTB に `smrnmi` を書かない形で動いた。
+- RAS と RERI: SSE は実装済みで、RAS のイベント ID (局所と全体、高と低の優先度) は定義されている。ただし登録されているのは double trap と PMU の overflow だけで、RAS のイベントを上げるドライバ、RERI のドライバ、RAS agent (MPXY/RPMI) は無い。M3 の処理を移すなら、RERI の bank を DTB か platform で見つけ、domain の MMIO 領域に入れ、RNMI (高い優先度) から `sbi_sse_inject_event` で SSE の RAS イベントを上げる platform の部分を書くことになる。低い優先度の RAS の割込みは S の APLIC へ直接送るのが簡単。手順 4 で決める。
+
+残したこと: 予測の訂正の抜けの修正 (RTL、ユーザ判断)。HTIF の不具合の上流への報告。71s の試験を `HELIODOR_CHK` ありで通すこと。OpenSBI の起動の短縮 (defconfig を絞る、バナーを消す、OpenSBI に手を入れる、のどれを取るか) は、置き換えの段 (手順 5) の前に決める。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。

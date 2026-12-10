@@ -4,7 +4,7 @@
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71a | 71io
+#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71a | 71io | 71s
 #   KERNEL_SRC=/path/to/linux test/linux/build.sh 71v   # use an existing tree
 #
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
@@ -14,15 +14,81 @@
 #  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine: the 71v
 #  config without V plus configs/heliodor_kernel_71io.frag, the
 #  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
-#  boot, and 1-hart and 2-hart DRAM images).
+#  boot, and 1-hart and 2-hart DRAM images, 71s→71a booted through OpenSBI
+#  (see build_71s below)).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <515|71|71v|71a|71io>}"
+variant="${1:?usage: build.sh <515|71|71v|71a|71io|71s>}"
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
+
+# ---- 71s: OpenSBI fw_dynamic + ROM pre-stage ---------------------------------
+# DRAM: OpenSBI at 0x80000000, the kernel at 0x80200000 (its text_offset),
+# the DTB at 0x80600000, past the kernel's image_size; OpenSBI grows the DTB
+# in place. The ROM holds only test/linux/fw/opensbi_prestage.S. The kernel
+# is the 71a Image taken from linux_dram_71a.hex (KERNEL_IMAGE overrides),
+# so the cycle counts compare the firmware alone: that Image was built by an
+# older toolchain and is not reproduced by this script.
+OPENSBI_TAG=v1.9
+build_71s() {
+  local bd="$here/build/71s" osrc="${OPENSBI_SRC:-$here/src/opensbi}"
+  local fw_addr=0x80000000 kernel_addr=0x80200000 dtb_addr=0x80600000
+  [ -d "$osrc" ] || git clone --depth 1 --branch "$OPENSBI_TAG" \
+    https://github.com/riscv-software-src/opensbi.git "$osrc"
+  [ "$(git -C "$osrc" describe --tags --exact-match 2>/dev/null)" = "$OPENSBI_TAG" ] || \
+    { echo "OpenSBI at $osrc is not $OPENSBI_TAG"; exit 1; }
+  mkdir -p "$bd"
+  make -C "$osrc" O="$bd/opensbi" CROSS_COMPILE="$CC" PLATFORM=generic \
+    FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=$fw_addr -j"${JOBS:-$(nproc)}"
+  local sbi="$bd/opensbi/platform/generic/firmware/fw_dynamic.bin"
+
+  local image="${KERNEL_IMAGE:-$bd/Image_71a}"
+  if [ -z "${KERNEL_IMAGE:-}" ]; then
+    python3 - "$repo/test/hex/linux_dram_71a.hex" "$image" <<'PY'
+import struct, sys
+words = [int(l, 16) for l in open(sys.argv[1])]
+buf = b"".join(struct.pack("<I", w) for w in words)
+assert buf[0x38:0x3c] == b"RSC\x05", "no RISC-V Image header"
+open(sys.argv[2], "wb").write(buf[:0x300000].rstrip(b"\0"))
+PY
+  fi
+
+  for e in heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart; do
+    [ -f "$here/dts/${e%%:*}" ] || continue
+    dtc -I dts -O dtb -o "$bd/${e#*:}.dtb" "$here/dts/${e%%:*}"
+    python3 - "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/${e#*:}.dtb" "$dtb_addr" \
+      "$repo/test/hex/linux_dram_${e#*:}.hex" <<'PY'
+import struct, sys
+a = sys.argv[1:]
+parts = [(open(a[i], "rb").read(), int(a[i + 1], 16)) for i in (0, 2, 4)]
+end = max(addr + len(d) for d, addr in parts) - 0x80000000
+buf = bytearray((end + 3) & ~3)
+prev = 0
+for d, addr in sorted(parts, key=lambda p: p[1]):
+    off = addr - 0x80000000
+    assert off >= prev, "overlapping DRAM parts"
+    buf[off:off + len(d)] = d
+    prev = off + len(d)
+kimg = parts[1]
+assert kimg[1] + struct.unpack_from("<Q", kimg[0], 16)[0] <= parts[2][1], "DTB inside the kernel's image_size"
+with open(a[6], "w") as f:
+    for i in range(0, len(buf), 4):
+        f.write("%08x\n" % struct.unpack_from("<I", buf, i)[0])
+print("wrote", a[6], len(buf) // 4, "words")
+PY
+  done
+
+  "${CC}gcc" -nostdlib -nostartfiles -Ttext=0x0 -march=rv64imac_zicsr -mabi=lp64 \
+    -DDTB_ADDR=$dtb_addr -DFW_ADDR=$fw_addr -DKERNEL_ADDR=$kernel_addr \
+    -o "$bd/prestage.elf" "$here/fw/opensbi_prestage.S"
+  "${CC}objcopy" -O binary "$bd/prestage.elf" "$bd/prestage.bin"
+  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_71s.hex"
+  echo "== done: test/hex/linux_boot_fw_71s.hex + linux_dram_71s*.hex =="
+}
+if [ "$variant" = 71s ]; then build_71s; exit 0; fi
 
 # ---- per-variant parameters -------------------------------------------------
 # march note: binutils >= 2.38 requires `zicsr` to be explicit in -march for CSR

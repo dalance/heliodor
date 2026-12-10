@@ -22,7 +22,7 @@ build.sh   one-toolchain build of a variant
 ```bash
 toolchain/fetch.sh linux && source toolchain/env.sh   # pinned linux-gnu gcc (binutils 2.46)
 # put the matching kernel source at test/linux/src/<ver>/ (gitignored), then:
-test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v | 71a | 71io
+test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v | 71a | 71io | 71s
 veryl test --ignored --test test_soc_71v_linux_boot    # expect x3 == 0xAA
 ```
 
@@ -108,3 +108,12 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   not been scheduled yet, as on one hart), then powers off only if the log
   shows the IOMMU probed, the engine in an IOMMU DMA domain and a 0-failure
   summary from both channels.
+- **OpenSBI (`71s`)**: the `71a` boot with OpenSBI (`OPENSBI_TAG` in
+  `build.sh`, generic platform, `fw_dynamic`, cloned into `src/opensbi/`) in
+  place of `linux_boot_fw.S`. The ROM holds only `fw/opensbi_prestage.S`
+  (mnstatus.NMIE, the RNMI vectors, `fw_dynamic_info` naming the kernel in S
+  and hart 0 as the boot hart). DRAM: OpenSBI at 0x80000000, the kernel at
+  0x80200000, the DTB at 0x80600000. The kernel is the `71a` Image taken from
+  `linux_dram_71a.hex`, so the two boots differ only in the firmware and the
+  DTB (`heliodor_71s*.dts`: the M-level APLIC and IMSIC nodes, and a
+  `syscon-poweroff` whose write of 1 to 0x81FFE008 the tests take as tohost).
