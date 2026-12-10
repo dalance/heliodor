@@ -35,10 +35,11 @@ append_env_var pa_args VIA_IN_PIN_MIN_LAYER -via_in_pin_bottom_layer 1
 append_env_var pa_args VIA_IN_PIN_MAX_LAYER -via_in_pin_top_layer 1
 log_cmd pin_access {*}$pa_args
 
-# The first detailed routing pass splits the die into workers of 7 gcells. A
-# wire that ends or drops a via on a worker boundary at the edge of a macro pin
-# hands the pin to the worker across the boundary, which may have no access
-# point for it and stops. Those nets are routed again from their guides.
+# Works around a detailed router bug. The first pass splits the die into
+# workers of 7 gcells. A wire that ends or drops a via on a worker boundary at
+# the edge of a macro pin hands the pin to the worker across the boundary, which
+# may have no access point for it and stops. Those nets are routed again from
+# their guides.
 proc unroute_boundary_pins {block} {
     set grid [$block getGCellGrid]
     set gx [$grid getGridX]

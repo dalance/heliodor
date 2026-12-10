@@ -116,7 +116,7 @@ repairs hold on them with a margin of 0.1 ns. The routed cells stay fixed while
 the detailed placer places the new buffers in the gaps between them. The global
 router runs in incremental mode around the repair and routes only the nets the
 repair changed, and the detailed router routes only the nets without wires and
-keeps the rest. Three details keep the routing incremental:
+keeps the rest. Two details keep the routing incremental:
 
 - `pin_access` runs after the incremental global routing ends. Inside it, the
   new access points mark every net as changed, and the global router drops the
@@ -124,11 +124,14 @@ keeps the rest. Three details keep the routing incremental:
 - The detailed router runs with `-no_pin_access`, so the access points are
   computed once. The router keeps them and updates them for the cells the
   antenna repair adds and moves.
-- Some nets to macro pins are routed again from their guides. The first
-  detailed routing pass splits the die into workers of 7 gcells. When a macro
-  edge lies on a worker boundary and an old wire ends or drops a via on it
-  inside a pin, the worker across the boundary takes the pin, finds no access
-  point for it and stops.
+
+`eco.tcl` also works around a bug in the detailed router of the ORFS image used
+here (built 2026-11-26), which stops a routing pass over existing wires with
+DRT-1231 on some macro pins. The first pass splits the die into workers of 7
+gcells. When a macro edge lies on a worker boundary and an old wire ends or
+drops a via on it inside a pin, the worker across the boundary takes the pin
+and finds no access point for it. The script routes those few nets again from
+their guides, which a router without the bug does not need.
 
 Antenna repair then alternates with detailed routing until no violation
 remains, and `eco.sh` runs the fill, report and GDS stages again on the result.
