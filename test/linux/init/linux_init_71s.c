@@ -1,0 +1,213 @@
+/* /init for the heliodor OpenSBI boot: no libc, raw syscalls only.
+ *
+ * Checks what only a standard SBI firmware provides, then powers off:
+ *   - SBI HSM stop and start: cpu1 goes offline and comes back online
+ *     through sysfs (skipped when the system has one CPU);
+ *   - SBI PMU: user-space counts of cycles, instructions and branch misses
+ *     over a loop with data-dependent branches are non-zero, and the
+ *     instruction count covers the loop.
+ * On a failure it reboots instead: the DTB's syscon-reboot then writes a
+ * failure code where the power-off would write 1, so the boot fails at once.
+ */
+
+#define SYS_mkdirat         34
+#define SYS_mount           40
+#define SYS_openat          56
+#define SYS_close           57
+#define SYS_read            63
+#define SYS_write           64
+#define SYS_ioctl           29
+#define SYS_reboot          142
+#define SYS_perf_event_open 241
+
+#define AT_FDCWD (-100)
+#define O_RDONLY 0
+#define O_WRONLY 1
+
+#define LINUX_REBOOT_MAGIC1        0xfee1dead
+#define LINUX_REBOOT_MAGIC2        672274793
+#define LINUX_REBOOT_CMD_POWER_OFF 0x4321fedc
+#define LINUX_REBOOT_CMD_RESTART   0x01234567
+
+#define PERF_TYPE_HARDWARE            0
+#define PERF_COUNT_HW_CPU_CYCLES      0
+#define PERF_COUNT_HW_INSTRUCTIONS    1
+#define PERF_COUNT_HW_BRANCH_MISSES   5
+#define PERF_EVENT_IOC_ENABLE         0x2400
+#define PERF_EVENT_IOC_DISABLE        0x2401
+#define PERF_EVENT_IOC_RESET          0x2403
+
+/* perf_event_attr up to config1 (PERF_ATTR_SIZE_VER0). */
+struct perf_attr {
+    unsigned int type;
+    unsigned int size;
+    unsigned long config;
+    unsigned long sample_period;
+    unsigned long sample_type;
+    unsigned long read_format;
+    unsigned long flags;
+    unsigned int wakeup_events;
+    unsigned int bp_type;
+    unsigned long config1;
+};
+#define ATTR_DISABLED       (1UL << 0)
+#define ATTR_EXCLUDE_KERNEL (1UL << 5)
+#define ATTR_EXCLUDE_HV     (1UL << 6)
+
+#define LOOP_N 20000
+
+static long syscall6(long num, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long _a0 __asm__("a0") = a0;
+    register long _a1 __asm__("a1") = a1;
+    register long _a2 __asm__("a2") = a2;
+    register long _a3 __asm__("a3") = a3;
+    register long _a4 __asm__("a4") = a4;
+    register long _a5 __asm__("a5") = a5;
+    register long _num __asm__("a7") = num;
+    __asm__ volatile("ecall"
+                     : "+r"(_a0)
+                     : "r"(_a1), "r"(_a2), "r"(_a3), "r"(_a4), "r"(_a5), "r"(_num)
+                     : "memory");
+    return _a0;
+}
+#define sys3(n, a, b, c) syscall6(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
+
+/* Kept as a loop: gcc would turn it into a call to strlen, which -nostdlib lacks. */
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+static long slen(const char *s) {
+    long n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void puts_(const char *s) { sys3(SYS_write, 1, s, slen(s)); }
+
+static void putu(const char *name, unsigned long v) {
+    char b[24];
+    int i = sizeof(b);
+    b[--i] = '\n';
+    do {
+        b[--i] = '0' + v % 10;
+        v /= 10;
+    } while (v);
+    puts_(name);
+    sys3(SYS_write, 1, b + i, sizeof(b) - i);
+}
+
+static void fail(const char *why) {
+    puts_("71s init: FAIL ");
+    puts_(why);
+    puts_("\n");
+    syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART, 0, 0, 0);
+    for (;;)
+        ;
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *a == *b)
+        a++, b++;
+    return *a == *b;
+}
+
+/* Reads a short sysfs file into buf, NUL-terminated; -1 if it cannot be opened. */
+static long read_file(const char *path, char *buf, long n) {
+    long fd = sys3(SYS_openat, AT_FDCWD, path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    long r = sys3(SYS_read, fd, buf, n - 1);
+    sys3(SYS_close, fd, 0, 0);
+    buf[r > 0 ? r : 0] = 0;
+    return r;
+}
+
+static void set_online(const char *val) {
+    long fd = sys3(SYS_openat, AT_FDCWD, "/sys/devices/system/cpu/cpu1/online", O_WRONLY);
+    if (fd < 0 || sys3(SYS_write, fd, val, 1) != 1)
+        fail("hotplug: write cpu1/online");
+    sys3(SYS_close, fd, 0, 0);
+}
+
+static void check_hotplug(void) {
+    char buf[32];
+    sys3(SYS_mkdirat, AT_FDCWD, "/sys", 0755);
+    if (syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0) != 0)
+        fail("mount sysfs");
+    if (read_file("/sys/devices/system/cpu/cpu1/online", buf, sizeof(buf)) < 0) {
+        puts_("71s init: hotplug skipped (one CPU)\n");
+        return;
+    }
+    set_online("0");
+    read_file("/sys/devices/system/cpu/online", buf, sizeof(buf));
+    if (!streq(buf, "0\n"))
+        fail("hotplug: cpu1 still online");
+    set_online("1");
+    read_file("/sys/devices/system/cpu/online", buf, sizeof(buf));
+    if (!streq(buf, "0-1\n"))
+        fail("hotplug: cpu1 not back online");
+    puts_("71s init: hotplug cpu1 off and on\n");
+}
+
+static long open_counter(unsigned long config) {
+    struct perf_attr a = {0};
+    a.type = PERF_TYPE_HARDWARE;
+    a.size = sizeof(a);
+    a.config = config;
+    a.flags = ATTR_DISABLED | ATTR_EXCLUDE_KERNEL | ATTR_EXCLUDE_HV;
+    long fd = syscall6(SYS_perf_event_open, (long)&a, 0, -1, -1, 0, 0);
+    if (fd < 0)
+        fail("pmu: perf_event_open");
+    return fd;
+}
+
+/* Branches on the low bit of a 16-bit LFSR: about half of them mispredict. */
+static unsigned long work(void) {
+    unsigned long lfsr = 0xace1, acc = 0;
+    for (int i = 0; i < LOOP_N; i++) {
+        lfsr = (lfsr >> 1) ^ (-(lfsr & 1) & 0xb400);
+        if (lfsr & 1)
+            acc += i;
+        else
+            acc ^= lfsr;
+        __asm__ volatile("" : "+r"(acc));
+    }
+    return acc;
+}
+
+static void check_pmu(void) {
+    static const unsigned long cfg[3] = {
+        PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES};
+    static const char *const name[3] = {
+        "71s init: pmu cycles=", "71s init: pmu instructions=", "71s init: pmu branch-misses="};
+    long fd[3];
+    unsigned long v[3];
+    for (int i = 0; i < 3; i++) {
+        fd[i] = open_counter(cfg[i]);
+        sys3(SYS_ioctl, fd[i], PERF_EVENT_IOC_RESET, 0);
+        sys3(SYS_ioctl, fd[i], PERF_EVENT_IOC_ENABLE, 0);
+    }
+    unsigned long acc = work();
+    __asm__ volatile("" : : "r"(acc));
+    for (int i = 0; i < 3; i++)
+        sys3(SYS_ioctl, fd[i], PERF_EVENT_IOC_DISABLE, 0);
+    for (int i = 0; i < 3; i++) {
+        if (sys3(SYS_read, fd[i], &v[i], sizeof(v[i])) != sizeof(v[i]))
+            fail("pmu: read");
+        sys3(SYS_close, fd[i], 0, 0);
+        putu(name[i], v[i]);
+    }
+    if (v[0] == 0 || v[2] == 0)
+        fail("pmu: zero count");
+    if (v[1] < 4UL * LOOP_N)
+        fail("pmu: instruction count below the loop");
+}
+
+void _start(void) {
+    puts_("71s init: start\n");
+    check_hotplug();
+    check_pmu();
+    puts_("71s init: all checks passed\n");
+    syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
+    for (;;)
+        ;
+}

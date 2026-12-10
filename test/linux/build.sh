@@ -14,8 +14,10 @@
 #  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine: the 71v
 #  config without V plus configs/heliodor_kernel_71io.frag, the
 #  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
-#  boot, and 1-hart and 2-hart DRAM images, 71s→71a booted through OpenSBI
-#  (see build_71s below)).
+#  boot, and 1-hart and 2-hart DRAM images, 71s→v7.1 on the AIA
+#  platform booted through OpenSBI: the 71v config without V plus
+#  configs/heliodor_kernel_71s.frag (see build_71s below)). JOBS caps the
+#  make jobs (default nproc).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,12 +28,10 @@ CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
 
 # ---- 71s: OpenSBI fw_dynamic + ROM pre-stage ---------------------------------
-# DRAM: OpenSBI at 0x80000000, the kernel at 0x80200000 (its text_offset),
-# the DTB at 0x80600000, past the kernel's image_size; OpenSBI grows the DTB
-# in place. The ROM holds only test/linux/fw/opensbi_prestage.S. The kernel
-# is the 71a Image taken from linux_dram_71a.hex (KERNEL_IMAGE overrides),
-# so the cycle counts compare the firmware alone: that Image was built by an
-# older toolchain and is not reproduced by this script.
+# Called after the kernel build with its Image. DRAM: OpenSBI at 0x80000000,
+# the kernel at 0x80200000 (its text_offset), the DTB at 0x80600000, past the
+# kernel's image_size; OpenSBI grows the DTB in place. The ROM holds only
+# test/linux/fw/opensbi_prestage.S.
 OPENSBI_TAG=v1.9
 build_71s() {
   local bd="$here/build/71s" osrc="${OPENSBI_SRC:-$here/src/opensbi}"
@@ -45,16 +45,7 @@ build_71s() {
     FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=$fw_addr -j"${JOBS:-$(nproc)}"
   local sbi="$bd/opensbi/platform/generic/firmware/fw_dynamic.bin"
 
-  local image="${KERNEL_IMAGE:-$bd/Image_71a}"
-  if [ -z "${KERNEL_IMAGE:-}" ]; then
-    python3 - "$repo/test/hex/linux_dram_71a.hex" "$image" <<'PY'
-import struct, sys
-words = [int(l, 16) for l in open(sys.argv[1])]
-buf = b"".join(struct.pack("<I", w) for w in words)
-assert buf[0x38:0x3c] == b"RSC\x05", "no RISC-V Image header"
-open(sys.argv[2], "wb").write(buf[:0x300000].rstrip(b"\0"))
-PY
-  fi
+  local image="$1"
 
   for e in heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart; do
     [ -f "$here/dts/${e%%:*}" ] || continue
@@ -88,7 +79,6 @@ PY
   python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_71s.hex"
   echo "== done: test/hex/linux_boot_fw_71s.hex + linux_dram_71s*.hex =="
 }
-if [ "$variant" = 71s ]; then build_71s; exit 0; fi
 
 # ---- per-variant parameters -------------------------------------------------
 # march note: binutils >= 2.38 requires `zicsr` to be explicit in -march for CSR
@@ -98,6 +88,8 @@ case "$variant" in
   71)  ksrc=v7.1;  dts=heliodor_71.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71a) ksrc=v7.1;  dts=heliodor_71a.dts; init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DRNMI"; dtb_addr=0x80300000 ;;
+  71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr
+        base_snap=heliodor_kernel_71v.config ;;
   71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DDMA_M_PAGE=0x10011000 -DRNMI"; dtb_addr=0x80300000
         base_snap=heliodor_kernel_71v.config; extra_dts="heliodor_71io_2hart.dts:71io_2hart" ;;
   *)   echo "unknown variant '$variant'"; exit 1 ;;
@@ -162,10 +154,17 @@ fi
 "$KERNEL_SRC/scripts/config" --file "$bd/kbuild/.config" \
   --set-str INITRAMFS_SOURCE "$bd/initramfs.cpio"
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" olddefconfig
-make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"$(nproc)" Image
+make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"${JOBS:-$(nproc)}" Image
 [ "$variant" != 71v ] || grep -q 'CONFIG_RISCV_ISA_V=y' "$bd/kbuild/.config" || echo "WARNING: CONFIG_RISCV_ISA_V not set"
 
 image="$bd/kbuild/arch/riscv/boot/Image"
+if [ "$variant" = 71s ]; then
+  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI; do
+    grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
+  done
+  build_71s "$image"
+  exit 0
+fi
 # hart_lottery: System.map holds a virtual address on a VA-mapped kernel; the
 # firmware needs the physical address (PA = VA - PAGE_OFFSET + DRAM_BASE).
 hl="$(awk '/ hart_lottery$/{print $1}' "$bd/kbuild/System.map" | head -1)"

@@ -22,7 +22,7 @@ build.sh   one-toolchain build of a variant
 ```bash
 toolchain/fetch.sh linux && source toolchain/env.sh   # pinned linux-gnu gcc (binutils 2.46)
 # put the matching kernel source at test/linux/src/<ver>/ (gitignored), then:
-test/linux/build.sh 71v        # variant: 515 | 66 | 71 | 71v | 71a | 71io | 71s
+test/linux/build.sh 71v        # variant: 515 | 71 | 71v | 71a | 71io | 71s
 veryl test --ignored --test test_soc_71v_linux_boot    # expect x3 == 0xAA
 ```
 
@@ -108,12 +108,17 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   not been scheduled yet, as on one hart), then powers off only if the log
   shows the IOMMU probed, the engine in an IOMMU DMA domain and a 0-failure
   summary from both channels.
-- **OpenSBI (`71s`)**: the `71a` boot with OpenSBI (`OPENSBI_TAG` in
+- **OpenSBI (`71s`)**: 7.1 on the AIA platform with OpenSBI (`OPENSBI_TAG` in
   `build.sh`, generic platform, `fw_dynamic`, cloned into `src/opensbi/`) in
   place of `linux_boot_fw.S`. The ROM holds only `fw/opensbi_prestage.S`
   (mnstatus.NMIE, the RNMI vectors, `fw_dynamic_info` naming the kernel in S
   and hart 0 as the boot hart). DRAM: OpenSBI at 0x80000000, the kernel at
-  0x80200000, the DTB at 0x80600000. The kernel is the `71a` Image taken from
-  `linux_dram_71a.hex`, so the two boots differ only in the firmware and the
-  DTB (`heliodor_71s*.dts`: the M-level APLIC and IMSIC nodes, and a
-  `syscon-poweroff` whose write of 1 to 0x81FFE008 the tests take as tohost).
+  0x80200000, the DTB at 0x80600000. The kernel is the `71v` config without V
+  plus `configs/heliodor_kernel_71s.frag` (CPU hotplug, sysfs, the SBI PMU
+  driver). The DTB (`heliodor_71s*.dts`) adds the M-level APLIC and IMSIC
+  nodes, Smepmp, Sscofpmf and Zkr, a `riscv,pmu` node, and `syscon-poweroff`
+  and `syscon-reboot` nodes that write 1 and 3 to 0x81FFE008, the tests'
+  tohost. `/init` (`linux_init_71s.c`) takes cpu1 offline and back online
+  (SBI HSM) and counts cycles, instructions and branch misses through
+  `perf_event_open` (SBI PMU); the tests' `SEC_EXP` checks that the firmware
+  set mseccfg.MML and SSEED and that the kernel read entropy from `seed`.
