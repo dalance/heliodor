@@ -1152,7 +1152,7 @@ branch `phase17/m5` を `phase17/strfix` (`a63e708f`、M4 と 6.6 の削除と�
 
 起動の前に確かめること: カーネルの `image_size` が DTB (0x80600000) の手前で終わること (DRAM の hex を作るときに assert する)。hotplug で cpu1 を落とすとき、IMSIC と APLIC の割込みが cpu0 へ移ること。
 
-#### 手順 4 の設計案: OpenSBI v1.9 での RNMI と RERI (2026-12-10、ユーザの判断待ち)
+#### 手順 4 の設計: OpenSBI v1.9 での RNMI と RERI (2026-12-10)
 
 前提:
 
@@ -1171,7 +1171,20 @@ branch `phase17/m5` を `phase17/strfix` (`a63e708f`、M4 と 6.6 の削除と�
 
 推奨: **D、その後に必要なら B**。理由: RTL と OpenSBI に手を入れずに、M3 の RERI を Linux の起動の中で常に動かせる (今は `test/ras` の自作ファームウェアでしか動いていない)。RNMI は A のまま前段が NMIE を立てて ROM で止まるので、RNMI の経路の確かめは `test/ras` に残る。B は OpenSBI の patch を抱えることになり、上流の platform の作法 (SoC の compatible、ベクタの書き方) を決める必要があるので、OpenSBI に RAS の枠組み (RERI のドライバか RAS agent) が入るのを待つか、Phase 18 以降に回すのがよい。C は Linux の SSE が上流に入るまで見送る。
 
-ユーザが決めること: 案の選択 (D を取るなら、71s の地図と DTB に RERI の窓を足すこと、ドライバを heliodor に持つこと)。
+決定 (2026-12-10、ユーザ): **D** を取る。RTL と OpenSBI は変えない。B は見送る (後で要れば改めて決める)。
+
+D の実装 (編集のみ、カーネルの build と起動はまだ):
+
+- ドライバ `test/linux/drivers/heliodor-reri.c` (`compatible = "heliodor,reri"`、`CONFIG_HELIODOR_RERI`)。`build.sh 71s` が `drivers/misc/` へ写し、`patches/71s-reri.patch` が Kconfig と Makefile に足す (71io の DMA ドライバと同じ持ち方)。
+  - probe: 窓の 4 KiB のページを先頭から見て、`bank_info` の version が 0 のページで止める (ページ 0 がメモリ系、1 + h が hart h)。全ての記録の `control_i` を else = 1、ces = ueds = uecs = 1 (低い優先度の信号) にする。RNMI (2) は選ばない。リセットの値では記録は残っても信号が出ないので、probe の最後に 1 度全ての記録を見て片付ける。
+  - 割込み (ソース 17、level): 各バンクの `valid_summary` から有効な記録を見つけ、status、addr、info を表示し (CE と UE で分けて数える)、sinv で無効にする。読む間に新しい報告で rdip が落ちて sinv が効かなければ、srdp で読み直す。無効にすると信号が落ちる。
+  - sysfs (`/sys/bus/platform/devices/3040000.ras/`): `ce_count`、`ue_count`、`inject` (`<bank> <record> <ce|ued|uec>`: 無効な記録の status_i に class と ec 1 を書き、`control_i.eid` を 1 にする)。
+- DTB (`heliodor_71s*.dts`): `ras@3040000` (64 KiB、`interrupts = <17 4>`、親は S の APLIC。M の APLIC は 1..31 を S へ委譲している)。
+- 地図: `tb_platform_pkg::MAP_BOOT_AIA_RAS` (`MAP_BOOT_AIA` に RERI の窓を足したもの) を 71s の 2 つの試験で使う。harness の `RERI_EN` は既定の 1。
+- `/init`: hotplug と PMU の後に、起動中に記録が 0 件であることを確かめてから、メモリ系のバンクの記録 0 に CE、hart 0 のバンクの記録 1 に UED を注入し、それぞれ `ce_count`、`ue_count` が 1 になるのを待つ (sysfs の読みを最大 1,000 回)。来なければ reboot して失敗にする。
+- カーネルの config: `CONFIG_HELIODOR_RERI=y` を 71s の fragment に足し、`build.sh` の `=y` の確認にも入れた。
+
+起動の前に確かめること: ドライバはまだコンパイルしていない (カーネルの build で初めて通る)。
 
 ## 10. 未決
 
