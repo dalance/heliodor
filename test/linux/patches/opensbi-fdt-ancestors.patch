@@ -1,0 +1,145 @@
+From 9c004a6f47461b2efae3c176b61e3fae53ca1099 Mon Sep 17 00:00:00 2001
+From: Naoya Hatta <dalance@gmail.com>
+Date: Thu, 10 Dec 2026 22:23:11 +0900
+Subject: [PATCH] lib: utils/fdt: Find the ancestors of a node in one walk
+
+fdt_get_node_addr_size() needs the parent of the node for #address-cells
+and #size-cells, and every ancestor up to the root for the "ranges"
+translation. It looks each one up with fdt_parent_offset(), which walks
+the structure block from the root twice (fdt_node_depth() and
+fdt_supernode_atdepth_offset()). For a node under /soc that is three
+lookups, so six walks from the root, on every call, and the IMSIC and
+APLIC parsers call it several times per node (once more for each "reg"
+index they probe, and again for each APLIC that resolves its IMSIC).
+
+Record the offsets of all ancestors in one walk instead, and pass the
+grandparent to fdt_translate_address() rather than looking it up there.
+Ancestors deeper than FDT_ADDR_MAX_ANCESTORS are still looked up one at
+a time, so the results do not depend on the depth of the tree.
+
+On a single-hart RV64 RTL simulation of a generic platform with an APLIC
+and IMSICs, fdt_get_node_addr_size() accounted for 34.5% of the 10.07M
+instructions retired from reset to the kernel entry, and this change
+brings the cycles to the kernel entry down from 5.99M to 4.84M (-19%).
+The return values, addresses and sizes are the same as before for every
+node and the first four "reg" indexes of 80 device trees of
+the Linux RISC-V and arm64 trees, and for a 22-level synthetic tree.
+
+Signed-off-by: Naoya Hatta <dalance@gmail.com>
+---
+ lib/utils/fdt/fdt_helper.c | 68 ++++++++++++++++++++++++++++++++------
+ 1 file changed, 58 insertions(+), 10 deletions(-)
+
+diff --git a/lib/utils/fdt/fdt_helper.c b/lib/utils/fdt/fdt_helper.c
+index ad4efaaf..958644a1 100644
+--- a/lib/utils/fdt/fdt_helper.c
++++ b/lib/utils/fdt/fdt_helper.c
+@@ -81,7 +81,7 @@ int fdt_parse_phandle_with_args(const void *fdt, int nodeoff,
+ }
+ 
+ static int fdt_translate_address(const void *fdt, uint64_t reg, int parent,
+-				 uint64_t *addr)
++				 int grandparent, uint64_t *addr)
+ {
+ 	int i, rlen;
+ 	int cell_parent_addr, cell_child_addr, cell_size;
+@@ -94,7 +94,7 @@ static int fdt_translate_address(const void *fdt, uint64_t reg, int parent,
+ 		if (cell_child_addr < 1)
+ 			return SBI_ENODEV;
+ 
+-		cell_parent_addr = fdt_address_cells(fdt, fdt_parent_offset(fdt, parent));
++		cell_parent_addr = fdt_address_cells(fdt, grandparent);
+ 		if (cell_parent_addr < 1)
+ 			return SBI_ENODEV;
+ 
+@@ -122,10 +122,55 @@ static int fdt_translate_address(const void *fdt, uint64_t reg, int parent,
+ 	return 0;
+ }
+ 
++/*
++ * Number of ancestors fdt_get_node_addr_size() records from its walk of
++ * the structure block; deeper ancestors are looked up one at a time.
++ */
++#define FDT_ADDR_MAX_ANCESTORS		16
++
++/*
++ * Record the offsets of the ancestors of @node, root first, in @anc (up to
++ * @max of them) and return the depth of @node. One walk of the structure
++ * block replaces the two walks of each fdt_parent_offset() call.
++ */
++static int fdt_node_ancestors(const void *fdt, int node, int *anc, int max)
++{
++	int offset, depth = 0;
++
++	offset = fdt_check_header(fdt);
++	if (offset)
++		return offset;
++
++	for (offset = 0; offset >= 0 && offset <= node;
++	     offset = fdt_next_node(fdt, offset, &depth)) {
++		if (depth < max)
++			anc[depth] = offset;
++		if (offset == node)
++			return depth;
++	}
++
++	if (offset == -FDT_ERR_NOTFOUND || offset >= 0)
++		return -FDT_ERR_BADOFFSET;
++	if (offset == -FDT_ERR_BADOFFSET)
++		return -FDT_ERR_BADSTRUCTURE;
++	return offset;
++}
++
++static int fdt_node_ancestor(const void *fdt, int node, const int *anc,
++			     int depth)
++{
++	if (depth < 0)
++		return -FDT_ERR_NOTFOUND;
++	if (depth < FDT_ADDR_MAX_ANCESTORS)
++		return anc[depth];
++	return fdt_supernode_atdepth_offset(fdt, node, depth, NULL);
++}
++
+ int fdt_get_node_addr_size(const void *fdt, int node, int index,
+ 			   uint64_t *addr, uint64_t *size)
+ {
+-	int parent, len, i, rc;
++	int anc[FDT_ADDR_MAX_ANCESTORS];
++	int depth, parent, len, i, rc;
+ 	int cell_addr, cell_size;
+ 	const fdt32_t *prop_addr, *prop_size;
+ 	uint64_t temp = 0;
+@@ -133,7 +178,10 @@ int fdt_get_node_addr_size(const void *fdt, int node, int index,
+ 	if (!fdt || node < 0 || index < 0)
+ 		return SBI_EINVAL;
+ 
+-	parent = fdt_parent_offset(fdt, node);
++	depth = fdt_node_ancestors(fdt, node, anc, array_size(anc));
++	if (depth < 0)
++		return depth;
++	parent = fdt_node_ancestor(fdt, node, anc, depth - 1);
+ 	if (parent < 0)
+ 		return parent;
+ 	cell_addr = fdt_address_cells(fdt, parent);
+@@ -157,15 +205,15 @@ int fdt_get_node_addr_size(const void *fdt, int node, int index,
+ 	if (addr) {
+ 		for (i = 0; i < cell_addr; i++)
+ 			temp = (temp << 32) | fdt32_to_cpu(*prop_addr++);
+-		do {
+-			if (parent < 0)
+-				break;
+-			rc  = fdt_translate_address(fdt, temp, parent, addr);
++		for (depth--; depth >= 0; depth--) {
++			rc = fdt_translate_address(fdt, temp,
++				fdt_node_ancestor(fdt, node, anc, depth),
++				fdt_node_ancestor(fdt, node, anc, depth - 1),
++				addr);
+ 			if (rc)
+ 				break;
+-			parent = fdt_parent_offset(fdt, parent);
+ 			temp = *addr;
+-		} while (1);
++		}
+ 	}
+ 	temp = 0;
+ 

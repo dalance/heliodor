@@ -34,16 +34,29 @@ command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source too
 # kernel's image_size; OpenSBI grows the DTB in place. The ROM holds only
 # test/linux/fw/opensbi_prestage.S.
 OPENSBI_TAG=v1.9
-# Clones OpenSBI at OPENSBI_TAG if needed and builds fw_dynamic at 0x80000000
-# into <dir>/opensbi.
+# Clones OpenSBI at OPENSBI_TAG if needed, applies patches/opensbi-*.patch
+# (idempotent) and builds fw_dynamic at 0x80000000 into <dir>/opensbi with
+# configs/heliodor_opensbi_defconfig (only the drivers the 71s DTB needs).
 build_opensbi() {
   local osrc="${OPENSBI_SRC:-$here/src/opensbi}"
   [ -d "$osrc" ] || git clone --depth 1 --branch "$OPENSBI_TAG" \
     https://github.com/riscv-software-src/opensbi.git "$osrc"
   [ "$(git -C "$osrc" describe --tags --exact-match 2>/dev/null)" = "$OPENSBI_TAG" ] || \
     { echo "OpenSBI at $osrc is not $OPENSBI_TAG"; exit 1; }
+  for p in "$here"/patches/opensbi-*.patch; do
+    [ -f "$p" ] || continue
+    if ! patch -d "$osrc" -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1; then
+      patch -d "$osrc" -p1 -N -s < "$p"
+    fi
+  done
+  # PLATFORM_DEFCONFIG is a path under platform/generic/configs/.
+  local defconfig
+  defconfig="$(python3 -c 'import os, sys; print(os.path.relpath(*sys.argv[1:]))' \
+    "$here/configs/heliodor_opensbi_defconfig" "$osrc/platform/generic/configs")"
+  rm -rf "$1/opensbi"
   mkdir -p "$1"
   make -C "$osrc" O="$1/opensbi" CROSS_COMPILE="$CC" PLATFORM=generic \
+    PLATFORM_DEFCONFIG="$defconfig" \
     FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=0x80000000 -j"${JOBS:-$(nproc)}"
 }
 build_71s() {
