@@ -20,9 +20,10 @@
 #ifndef FW_ADDR
 #define FW_ADDR 0x80000000
 #endif
-/* fw_dynamic_info options (SBI_SCRATCH_NO_BOOT_PRINTS is bit 0). */
+/* fw_dynamic_info options: bit 0 (SBI_SCRATCH_NO_BOOT_PRINTS) drops the
+ * boot banner, which the tests do not read. */
 #ifndef FW_OPTIONS
-#define FW_OPTIONS 0
+#define FW_OPTIONS 1
 #endif
 #ifndef KERNEL_ADDR
 #define KERNEL_ADDR 0x80200000
