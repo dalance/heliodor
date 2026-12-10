@@ -19,3 +19,11 @@ CONFIG_HELIODOR_RERI=y
 
 # /init reports through the SBI debug console (hvc0): the UART has no tty driver.
 CONFIG_HVC_RISCV_SBI=y
+
+# The command line comes from the DT bootargs, as a standard boot passes it.
+CONFIG_CMDLINE=""
+# CONFIG_CMDLINE_FORCE is not set
+
+# With sysfs, registering the 256 legacy BSD pty pairs costs as much as the rest
+# of the boot; /dev/pts covers every user.
+# CONFIG_LEGACY_PTYS is not set
