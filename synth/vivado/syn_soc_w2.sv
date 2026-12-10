@@ -91,7 +91,7 @@ module syn_soc_w2 (
         .i_dbg_retire_limit_en ('0), .i_dbg_retire_limit ('0),
         .i_dbg_irq_mask ('0), .i_dbg_irq_allow ('0),
         .i_ext_irq_src (i_ext_irq_src),
-        .o_io_obs (),
+        .o_io_obs (), .o_msi_obs (),
         .i_dm_rst (i_dm_rst), .i_dm_psel (i_dm_psel),
         .i_dm_penable (i_dm_penable), .i_dm_pwrite (i_dm_pwrite),
         .i_dm_paddr (i_dm_paddr), .i_dm_pwdata (i_dm_pwdata),
