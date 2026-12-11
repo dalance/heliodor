@@ -16,6 +16,8 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 
 【決定】(2026-12-05、ユーザ) 各機構は構成定数で入れ、開発中の既定は今の挙動とする。各段階の完了時に既定を on にし、サイクル数の基準とドキュメントを取り直す (Phase 16 の L1D 8-way と同じ)。M3 の ECC を既定にする時期は、合成と配置の作業と合わせる。
 
+【完了】(2026-12-12、ユーザ) Phase 17 を終えた。M1〜M5 は全て完了 (master `7e4555d1`)。持ち越すもの: `ECC_EN` の既定 (Phase 18、合成を見て)、IOMMU の複数の walker と hit-under-miss (§6.1)、`ECC_EN` 1 で RERI の記録が空であることの確認と I/O の観測に IMSIC と APLIC を含めること (§7)、`gdb_soc_harness`、`spec_soc_harness`、hvlinux のファームウェアの `RNMI_EN` 0、N=4 の Verilator の照合、`/init` の文字列 `71s init:` (次のカーネルの更新で直す)。
+
 ## 2. 現状 (2026-12-05、master `1d856365`)
 
 - 周辺は CLINT (`0x0200_0000`)、PLIC (`0x0C00_0000`、31 ソース、hart あたり M と S の 2 context)、UART (`0x1000_0000`)、Debug Module だけで、どれも SoC の中にある。SoC から外へ出るのは DRAM と ROM 向けの AXI4 マスタ 1 本で、外部の周辺へ出る MMIO ポートも、外部からメモリへ入るポートも無い。
