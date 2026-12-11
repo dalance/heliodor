@@ -73,13 +73,13 @@ says which of them to run for which change.
 | `test_cosim_w2_linux_n1` | pass, the same cycles, no difference | Any difference in the retired instructions of the whole boot, against spike |
 | `test_w2_linux_n2` | pass, 32,042,121 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start |
 | `test_cosim_w2_linux_n2` | pass, the same cycles, no difference | The same comparison with spike on two harts |
-| `test_w2_linux_n4` | pass, @@W2_N4@@ cycles | Livelocks and races that no smaller test shows |
+| `test_w2_linux_n4` | pass, 38,158,622 cycles | Livelocks and races that no smaller test shows |
 | `test_w2_hvlinux_n1` | pass, 15,319,190 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
 | `test_w2_linux_axi_n1` | pass, 25,884,904 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
 | `test_w2_linux_io_n1` | pass, 30,456,102 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
 | `test_w2_linux_io_n2` | pass, 28,685,839 cycles | The same on two harts |
 | `test_w2_litmus_ioload_n4` | pass, 4,419,879 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
-| `test_w2_linux_ioload_n4` | pass, @@W2_IOLOAD_N4@@ cycles | The four-hart boot with the same DMA load |
+| `test_w2_linux_ioload_n4` | pass, 40,506,129 cycles | The four-hart boot with the same DMA load |
 
 All of them build the SoC's default I/O path; only the `io` boots and the
 `ioload` tests put traffic on it. `test_w2_hvlinux_n1` needs

@@ -140,7 +140,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      `test_w2_linux_axi_n1` (**25,884,904 cycles**) is the N=1 boot behind the AXI4
      slave model's REORDER setting; run it after a change to the AXI port.
   4. `veryl test --ignored --test test_w2_linux_n4`: N=4 SMP Linux boot
-     (**@@W2_N4@@ cycles**, W4 @@W4_N4@@). The Verilator wrappers give identical cycle
+     (**38,158,622 cycles**, W4 @@W4_N4@@). The Verilator wrappers give identical cycle
      counts and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_w2_hvlinux_n1`: guest Linux under the type-1
      hypervisor (**15,319,190 cycles**, W4 13,759,455; the guest runs 2,048 CBOs and
@@ -158,7 +158,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      memory, random writes to a region it never uses, checked against a shadow and
      read back at the end): `--ignored --test test_w2_litmus_ioload_n4`
      (**4,419,879 cycles**) and `--ignored --test test_w2_linux_ioload_n4` (the N=4
-     boot on a 64 MiB DRAM, **@@W2_IOLOAD_N4@@ cycles**). Run them after any change to
+     boot on a 64 MiB DRAM, **40,506,129 cycles**). Run them after any change to
      mem_ctrl or the I/O path.
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
   default core, `test_cbench_w2_{dhrystone,coremark}` and the

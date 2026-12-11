@@ -124,7 +124,7 @@ at the default time base).
 |---|---|---|---|
 | Linux | 1 | 24,352,729 | 20,722,734 |
 | Linux | 2 | 32,042,121 | 28,651,740 |
-| Linux | 4 | @@W2_N4@@ | @@W4_N4@@ |
+| Linux | 4 | 38,158,622 | @@W4_N4@@ |
 | Linux, AXI responses reordered | 1 | 25,884,904 | |
 | Linux with the IOMMU and `dmatest` | 1 | 30,456,102 | 23,885,993 |
 | Linux with the IOMMU and `dmatest` | 2 | 28,685,839 | 23,320,120 |
@@ -132,7 +132,7 @@ at the default time base).
 | Guest Linux under the hypervisor | 1 | 15,319,190 | 13,759,455 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
 | RVWMO litmus battery under DMA load | 4 | 4,419,879 | |
-| Linux under DMA load | 4 | @@W2_IOLOAD_N4@@ | |
+| Linux under DMA load | 4 | 40,506,129 | |
 
 All the Linux boots run Linux 7.1 through OpenSBI v1.9. A boot is a poor
 measure of throughput, because kernel waits tied to `mtime` and the timing of

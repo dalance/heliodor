@@ -1338,8 +1338,8 @@ gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlin
 |---|---|
 | test_w2_linux_n1 | 24,352,729 (spike の cosim `test_cosim_w2_linux_n1` は mismatch 0、同じ cycles) |
 | test_w2_linux_n2 | 32,042,121 (cosim の W2 N=2 は mismatch 0、同じ cycles) |
-| test_w2_linux_n4 | @@W2_N4@@ |
-| test_w2_linux_ioload_n4 | @@W2_IOLOAD_N4@@ |
+| test_w2_linux_n4 | 38,158,622 |
+| test_w2_linux_ioload_n4 | 40,506,129 |
 | test_w4_linux_n1 | 20,722,734 |
 | test_w4_linux_n2 | 28,651,740 |
 | test_w4_linux_n4 | @@W4_N4@@ |
