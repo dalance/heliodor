@@ -2,10 +2,13 @@
 # /init (linux_init_71s.c) checks the SBI services only a standard firmware
 # provides: HSM hart stop and start through CPU hotplug, and the SBI PMU
 # through perf_event_open. It also injects errors into the RERI banks, which
-# the heliodor-reri driver (patches/71s-reri.patch) handles in S-mode.
+# the heliodor-reri driver (patches/71s-reri.patch) handles in S-mode, and runs
+# a user-space vector self-test (V comes from the base config).
 
-# The AIA images run without V.
-# CONFIG_RISCV_ISA_V is not set
+# The vector unaligned-access probe runs in a kthread whose function is __init:
+# when it outlives free_initmem it returns into freed text and the kernel oopses.
+CONFIG_RISCV_SLOW_VECTOR_UNALIGNED_ACCESS=y
+# CONFIG_RISCV_PROBE_VECTOR_UNALIGNED_ACCESS is not set
 
 CONFIG_HOTPLUG_CPU=y
 CONFIG_SYSFS=y

@@ -3,11 +3,13 @@
 # Produces:
 #   hvfw.hex     - minimal M-mode firmware (SoC firmware ROM)
 #   hv_dram.hex  - HS-mode hypervisor (+ guest, added later) flat DRAM image
-#   `make aia GUEST=...` - hvfw_aia.hex and hv_dram_aia.hex, the same with the
+#   `make aia`   - hvfw_aia.hex and hv_dram_aia.hex, the same with the
 #                  guest's AIA interrupt file
 #
 # GUEST is the guest payload to embed at host offset 0x600000 (guest-physical
 # 0x80200000). Override with `make GUEST=/path/to/Image GUEST_DTB=/path/to/dtb`.
+# GUEST_AIA is the payload of `make aia`: by default the 71s kernel with the
+# guest /init, built by `test/linux/build.sh 71g`.
 CC      = riscv64-unknown-elf-gcc
 OBJCOPY = riscv64-unknown-elf-objcopy
 OBJDUMP = riscv64-unknown-elf-objdump
@@ -20,6 +22,7 @@ MKHEX   = python3 mkhex.py
 
 GUEST     ?= guest_bare.bin
 GUEST_DTB ?=
+GUEST_AIA ?= ../linux/build/71g/kbuild/arch/riscv/boot/Image
 
 all: hvfw.hex hv_dram.hex
 
@@ -63,8 +66,8 @@ hv_aia.bin: hv_aia.elf
 	$(OBJCOPY) -O binary $< hv_aia.bin
 guest_aia.dtb: guest_aia.dts
 	dtc -I dts -O dtb -o $@ $<
-hv_dram_aia.hex: hv_aia.bin $(GUEST) guest_aia.dtb
-	$(MKHEX) $@ 0:hv_aia.bin 0x600000:$(GUEST) 0x1400000:guest_aia.dtb
+hv_dram_aia.hex: hv_aia.bin $(GUEST_AIA) guest_aia.dtb
+	$(MKHEX) $@ 0:hv_aia.bin 0x600000:$(GUEST_AIA) 0x1400000:guest_aia.dtb
 
 aia: hvfw_aia.hex hv_dram_aia.hex
 

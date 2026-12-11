@@ -1,6 +1,10 @@
 /* /init for the heliodor OpenSBI boot: no libc, raw syscalls only.
  *
- * Checks what only a standard SBI firmware provides, then powers off:
+ * Checks what only a standard SBI firmware provides, and the vector unit
+ * under the kernel, then powers off:
+ *   - V in user space: the first vector instruction traps and the kernel
+ *     enables the vector state; vle32/vadd.vv/vse32 give the sums, and after
+ *     a syscall (a vector context save and restore) vmul.vx scales them;
  *   - SBI HSM stop and start: cpu1 goes offline and comes back online
  *     through sysfs (skipped when the system has one CPU);
  *   - SBI PMU: user-space counts of cycles, instructions and branch misses
@@ -11,6 +15,10 @@
  *     source 17 and are counted.
  * On a failure it reboots instead: the DTB's syscon-reboot then writes a
  * failure code where the power-off would write 1, so the boot fails at once.
+ *
+ * Built with -DGUEST it is the /init of the guest under the test hypervisor,
+ * which has neither V, a second hart, the SBI PMU nor the RERI banks: it only
+ * reports that user space runs and powers off.
  */
 
 #define SYS_mkdirat         34
@@ -82,6 +90,15 @@ static long slen(const char *s) {
     while (s[n])
         n++;
     return n;
+}
+
+/* gcc zeroes a struct through memset, which -nostdlib lacks. */
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+void *memset(void *d, int c, unsigned long n) {
+    unsigned char *p = d;
+    while (n--)
+        *p++ = c;
+    return d;
 }
 
 static void puts_(const char *s) { sys3(SYS_write, 1, s, slen(s)); }
@@ -213,6 +230,44 @@ static void check_pmu(void) {
         fail("pmu: instruction count below the loop");
 }
 
+#ifndef GUEST
+/* Volatile so the checks are not constant-folded away. */
+static volatile unsigned int va[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+static volatile unsigned int vb[8] = {100, 200, 300, 400, 500, 600, 700, 800};
+static volatile unsigned int vc[8];
+
+static void check_vec(void) {
+    unsigned long vl;
+    __asm__ volatile(
+        "vsetvli %0, %4, e32, m1, ta, ma\n\t"
+        "vle32.v v8, (%1)\n\t"
+        "vle32.v v9, (%2)\n\t"
+        "vadd.vv v10, v8, v9\n\t"
+        "vse32.v v10, (%3)\n\t"
+        : "=&r"(vl)
+        : "r"(va), "r"(vb), "r"(vc), "r"(8UL)
+        : "memory", "v8", "v9", "v10");
+    if (vl < 1)
+        fail("vec: vl 0");
+    for (unsigned long i = 0; i < vl && i < 8; i++)
+        if (vc[i] != va[i] + vb[i])
+            fail("vec: vadd.vv");
+    sys3(SYS_write, 1, "", 0);
+    __asm__ volatile(
+        "vsetvli %0, %2, e32, m1, ta, ma\n\t"
+        "vle32.v v8, (%1)\n\t"
+        "vmul.vx v11, v8, %3\n\t"
+        "vse32.v v11, (%1)\n\t"
+        : "=&r"(vl)
+        : "r"(vc), "r"(8UL), "r"(3UL)
+        : "memory", "v8", "v11");
+    for (unsigned long i = 0; i < vl && i < 8; i++)
+        if (vc[i] != (va[i] + vb[i]) * 3)
+            fail("vec: vmul.vx after a syscall");
+    putu("71s init: vec ok vl=", vl);
+}
+#endif
+
 #define RERI_DIR "/sys/bus/platform/devices/3040000.ras/"
 
 static unsigned long read_count(const char *path) {
@@ -248,9 +303,12 @@ static void check_reri(void) {
 
 void _start(void) {
     puts_("71s init: start\n");
+#ifndef GUEST
+    check_vec();
     check_hotplug();
     check_pmu();
     check_reri();
+#endif
     puts_("71s init: all checks passed\n");
     syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
     for (;;)

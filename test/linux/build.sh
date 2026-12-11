@@ -4,7 +4,7 @@
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71io | 71s | 71u
+#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71io | 71s | 71g | 71u
 #   KERNEL_SRC=/path/to/linux test/linux/build.sh 71v   # use an existing tree
 #
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
@@ -14,16 +14,18 @@
 #  through OpenSBI like 71s: the 71v config without V plus
 #  configs/heliodor_kernel_71io.frag, the patches/71io-*.patch kernel patches
 #  and drivers/heliodor-dma.c, dmatest at boot, 71s→v7.1 on the AIA
-#  platform booted through OpenSBI: the 71v config without V plus
+#  platform booted through OpenSBI: the 71v config plus
 #  configs/heliodor_kernel_71s.frag, the patches/71s-*.patch kernel patches
-#  and drivers/heliodor-reri.c (see build_sbi_boot below), 71u→the 71s kernel
-#  booted through OpenSBI and U-Boot (see build_71u below)). JOBS caps the
-#  make jobs (default nproc).
+#  and drivers/heliodor-reri.c (see build_sbi_boot below), 71g→the 71s kernel
+#  with the guest /init (linux_init_71s.c built with -DGUEST) for the
+#  hypervisor guest: only the Image, which `make -C test/hv aia` embeds,
+#  71u→the 71s kernel booted through OpenSBI and U-Boot (see build_71u
+#  below)). JOBS caps the make jobs (default nproc).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <515|71|71v|71io|71s|71u>}"
+variant="${1:?usage: build.sh <515|71|71v|71io|71s|71g|71u>}"
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
@@ -188,13 +190,17 @@ case "$variant" in
   515) ksrc=v5.15; dts=heliodor.dts;     init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="";                          dtb_addr=0x80AB9000 ;;
   71)  ksrc=v7.1;  dts=heliodor_71.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
-  71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr
+  71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64gcv
         base_snap=heliodor_kernel_71v.config ;;
+  71g) ksrc=v7.1;  dts=../../hv/guest_aia.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr; icflags=-DGUEST
+        base_snap=heliodor_kernel_71v.config; kvar=71s ;;
   71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr
         base_snap=heliodor_kernel_71v.config ;;
   *)   echo "unknown variant '$variant'"; exit 1 ;;
 esac
 
+# kvar names the patches, drivers and fragment: 71g builds the 71s kernel.
+kvar="${kvar:-$variant}"
 KERNEL_SRC="${KERNEL_SRC:-$here/src/$ksrc}"
 [ -d "$KERNEL_SRC" ] || { echo "kernel source not found at $KERNEL_SRC (set KERNEL_SRC=...)"; exit 1; }
 
@@ -211,7 +217,7 @@ case "$imarch" in rv64g*|rv64imafd*) iabi=lp64d ;; *) iabi=lp64 ;; esac
 # root: without that node the kernel has no initial console and /init's
 # output, including the reason of a failed check, is lost.
 mkdir -p "$bd/initramfs"
-"${CC}gcc" -nostdlib -nostartfiles -Ttext=0x10000 -march="$imarch" -mabi="$iabi" -O2 -mno-relax \
+"${CC}gcc" -nostdlib -nostartfiles -Ttext=0x10000 -march="$imarch" -mabi="$iabi" -O2 -mno-relax ${icflags:-} \
   -o "$bd/initramfs/init" "$here/init/$init"
 cat > "$bd/initramfs.list" <<LIST
 dir /dev 755 0 0
@@ -232,7 +238,7 @@ grep -q 'VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT && BROKEN' "$KERNEL_SRC/ar
     "$KERNEL_SRC/arch/riscv/Kconfig"
 
 # Kernel patches and out-of-tree sources of the variant (idempotent).
-for p in "$here"/patches/"$variant"-*.patch; do
+for p in "$here"/patches/"$kvar"-*.patch; do
   [ -f "$p" ] || continue
   if ! patch -d "$KERNEL_SRC" -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1; then
     patch -d "$KERNEL_SRC" -p1 -N -s < "$p"
@@ -241,8 +247,9 @@ done
 if [ "$variant" = 71io ]; then
   cp "$here/drivers/heliodor-dma.c" "$KERNEL_SRC/drivers/dma/heliodor-dma.c"
 fi
-if [ "$variant" = 71s ]; then
-  cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
+if [ "$kvar" = 71s ]; then
+  cmp -s "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c" || \
+    cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
 fi
 
 # Config: a committed full snapshot (configs/heliodor_kernel_<variant>.config) if
@@ -255,7 +262,7 @@ if [ -f "$snap" ]; then
 elif [ -n "${base_snap:-}" ]; then
   cp "$here/configs/$base_snap" "$bd/kbuild/.config"
   "$KERNEL_SRC/scripts/kconfig/merge_config.sh" -m -O "$bd/kbuild" "$bd/kbuild/.config" \
-    "$here/configs/heliodor_kernel_${variant}.frag"
+    "$here/configs/heliodor_kernel_${kvar}.frag"
 else
   make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" defconfig
   [ -f "$here/configs/heliodor_kernel.frag" ] && \
@@ -269,10 +276,14 @@ make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"${JOBS:-$
 [ "$variant" != 71v ] || grep -q 'CONFIG_RISCV_ISA_V=y' "$bd/kbuild/.config" || echo "WARNING: CONFIG_RISCV_ISA_V not set"
 
 image="$bd/kbuild/arch/riscv/boot/Image"
-if [ "$variant" = 71s ]; then
-  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI HVC_RISCV_SBI; do
+if [ "$kvar" = 71s ]; then
+  for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI HVC_RISCV_SBI RISCV_ISA_V; do
     grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
   done
+  if [ "$variant" = 71g ]; then
+    echo "== done: $image (make -C test/hv aia embeds it) =="
+    exit 0
+  fi
   build_sbi_boot 71s "$image" heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart
   exit 0
 fi
