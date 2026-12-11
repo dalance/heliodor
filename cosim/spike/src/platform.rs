@@ -203,8 +203,8 @@ pub struct Region {
     pub device: bool,
 }
 
-/// The harness memory maps (tb_platform_pkg MAP_ARCH, MAP_BOOT and the ones
-/// named below): memory
+/// The harness memory maps (tb_platform_pkg MAP_ARCH and the ones named
+/// below): memory
 /// regions and device windows. Device reads return the DUT's values; every
 /// other address is a hole and faults.
 /// IMSIC windows of the AIA map: a 4 KiB page per hart, seteipnum_le at
@@ -228,11 +228,6 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             v.extend(devices);
             (v, DRAM_BASE)
         }
-        "boot" => {
-            let mut v = vec![mem(DRAM_BASE, 32 << 20), mem(0, 0x4000)];
-            v.extend(devices);
-            (v, 0)
-        }
         // The arch map and the IMSIC M and S windows (AIA).
         "aia" => {
             let mut v = vec![mem(DRAM_BASE, 4 << 20)];
@@ -249,9 +244,9 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             v.push(dev(RERI_BASE, 0x1_0000));
             (v, DRAM_BASE)
         }
-        // The boot map with the RERI banks, the APLIC S domain and the
-        // IMSIC windows (MAP_BOOT_AIA_RAS); the APLIC M domain sits in the
-        // PLIC window.
+        // 32 MiB of DRAM, the firmware ROM at 0, the RERI banks, the APLIC S
+        // domain and the IMSIC windows (MAP_BOOT_AIA_RAS); the APLIC M domain
+        // sits in the PLIC window.
         "boot_aia_ras" => {
             let mut v = vec![mem(DRAM_BASE, 32 << 20), mem(0, 0x4000)];
             v.extend(devices);
@@ -263,6 +258,6 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             ]);
             (v, 0)
         }
-        _ => bail!("unknown MAP {name:?} (arch, boot, aia, ras or boot_aia_ras)"),
+        _ => bail!("unknown MAP {name:?} (arch, aia, ras or boot_aia_ras)"),
     })
 }

@@ -275,7 +275,7 @@ def update_manifest(manifest: Path, suite: str, golden_commit: str, rows: dict):
         f"test_prefix     = {TEST_PREFIX}{suite}_",
         f"ck_log2         = {CK_LOG2}",
         "mtime_src       = OFF",
-        "# ck.hex : test/golden/arch/" + suite + "/<test>.ck.hex, same layout as boot",
+        "# ck.hex : test/golden/arch/" + suite + "/<test>.ck.hex, layout above",
         "# <test> <image sha256> <records> <final hash> <traps>",
     ] + [merged[k] for k in sorted(merged)]
     if start < len(lines):

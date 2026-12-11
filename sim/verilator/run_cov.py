@@ -8,8 +8,9 @@
 
 Run from a tree where `veryl build` has emitted heliodor.f (--sv-root, default
 the project root). `build` compiles tb_cov_arch_w2.sv (arch harness, one
-binary for every image) or tb_soc_linux_boot_w2.sv (N=1 5.15 boot) with
---coverage-line --coverage-toggle into sim/verilator/build_cov_<top>/.
+binary for every image) or tb_soc_71s_smp_linux_boot_2hart_w2.sv (the N=2
+71s boot) with --coverage-line --coverage-toggle into
+sim/verilator/build_cov_<top>/.
 
 `arch` runs every single-hart entry of the gate lists (default: the arch and
 directed lists run_gc.py runs, then test/gates/mi_act.list, every K-th entry of
@@ -45,7 +46,7 @@ import run_gc  # noqa: E402
 
 HERE = MASTER / "sim" / "verilator"
 OUT = MASTER / ".build" / "cov_rtl"
-TOPS = {"arch": "tb_cov_arch_w2", "boot": "tb_soc_linux_boot_w2"}
+TOPS = {"arch": "tb_cov_arch_w2", "boot": "tb_soc_71s_smp_linux_boot_2hart_w2"}
 
 
 def build(a):
@@ -121,7 +122,7 @@ def boot(a):
     p = subprocess.run([str(exe), f"+verilator+coverage+file+{OUT / 'boot.dat'}"], cwd=MASTER,
                        text=True, capture_output=True)
     (OUT / "boot.log").write_text(p.stdout + p.stderr)
-    m = re.search(r"pass=(\d) r3=\w+ cy=(\d+) instret=(\d+)", p.stdout)
+    m = re.search(r"pass=(\d) fail=\d x3=\w+ cy=(\d+) instret=(\d+)", p.stdout)
     summary = {"pass": bool(m) and m[1] == "1", "cycles": int(m[2]) if m else 0,
                "instret": int(m[3]) if m else 0, "wall_s": round(time.time() - t0)}
     (OUT / "boot.json").write_text(json.dumps(summary, indent=1) + "\n")
