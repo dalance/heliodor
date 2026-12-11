@@ -1255,6 +1255,32 @@ N=1 の増分は 71s の手順 1 と同じく OpenSBI の起動 (DT の線形な
 
 カーネルの build: 共有の `test/linux/src/v7.1` には 71io の patch と driver が入っていないので、worktree の `test/linux/src/v7.1` に `git clone --shared` した木で build した (共有の木は変えていない)。
 
+#### 手順 10 の結果 (2026-12-11)
+
+外したもの:
+
+- 5.15 の段: 試験 (`tb/test_soc_linux_boot.veryl` と `tb/test_soc_smp_linux_boot.veryl` の全体、`test_soc_linux_boot_harness` を含む。`tb/test_core_smp.veryl` の W2/W4 の SMP 起動 4 本)、cosim (`test_cosim_spike_w2/_w4_linux_boot`、`_smp_linux_boot_2hart/_4hart`)、image (`linux_boot_fw*.hex`、`linux_dram_real*.hex`、どこからも参照の無い `heliodor_dtb.hex`、`linux_dram_real_3hart_test.hex`、`linux_dram_real_v4_patched.hex`)、DTS (`heliodor.dts`、`_2hart`、`_4hart`、`_8hart`)、config (`heliodor_kernel.frag`、`_2hart.config`、`_8hart.config`)、`linux_init.c`、Verilator のラッパー (`tb_soc_linux_boot*.sv`、`tb_soc_smp_linux_boot_{2,4,8}hart*.sv`)。
+- 71 と 71v の系統: 試験 (`tb/test_soc_linux_boot_71.veryl`、`tb/test_soc_smp_linux_boot_71.veryl`、`test_w4_smp_linux_boot_71_2hart`、cosim の 4 本)、hex、DTS、`linux_init_vec.c`、`heliodor_kernel_71_smp.frag`。
+- 自作の Linux 用ファームウェア: `linux_boot_fw.S`、`.ld`、`patch_*.sh`。`build.sh` は 71s、71io、71g、71u だけになり、旧ファームウェアの経路 (defconfig と fragment、hart_lottery、ファームウェアの hex、カーネルと DTB だけの DRAM の hex) を外した。config は全ての系統で土台の snapshot と系統の fragment になる。
+- PLIC の hvlinux: `test_soc_hvlinux`、`test_w2/_w4_hvlinux`、cosim の 2 本、`hvfw.hex`、`guest.dts`、Verilator のラッパー 3 本、Makefile の PLIC の target。裸のゲスト (`guest_bare.S`、`.ld`) は PLIC の `hv_dram.hex` の既定のゲストとしてだけ使われていたので外した。`make -C test/hv` は `aia` と同じになる。`hv.c` と `hvfw.S` の `#ifdef AIA` は残した (動きは変わらない)。
+- 5.15 の golden lockstep: `test/golden/boot/`、MANIFEST の `[boot/linux515_n1]` (ck.hex の形式の説明は見出しに移した)、`test_axi_gm.veryl` の `gm_lockstep_harness`、`gm_smp2_harness` と 8 本の試験。GM は N=2 の litmus の 6 本になる。
+- cosim の `boot` の地図: 残る試験に使うものが無いので外した (`arch`、`aia`、`ras`、`boot_aia_ras` が残る)。
+- `fire_matrix.txt`: `boot` は W2 の 71s の N=1 の起動の意味に改め、`bootls` を外した。`cm.cut_limit` の行は外した。この事象は retire の上限 (lockstep)、デバッグの single step、icount で立つが、M6 の GF では dbg のログで 0 で、発火したのは bootls だけだった。`test_commit` の単体試験が cov[15] で確かめている。
+
+変えたもの:
+
+- `boot_soc_harness`: `FW_HEX` と `DRAM_HEX` の既定を空にし、`DRAM_HEX` が空、または `ROM_EN` で `FW_HEX` が空なら時刻 0 で `$assert` で止める。Veryl には elaboration で止める手段が無い (未定義のモジュールの instance は generate の条件によらず失敗する) ので、生成ブロックの `initial` にした。ROM を使うのに `FW_HEX` の無い仮の試験で止まることを確かめた (試験は消した)。`IRQ_ARCH` PLIC、`MAP_BOOT`、`RNMI_EN` 0 の既定は残し、コメントを裸の試験の既定と書き直した。残る全ての instance が `DRAM_HEX` を指定し、`FW_HEX` の無いものは全て `ROM_EN` 0。
+- `test_cboot_w2/_w4`: 71s の N=1 の image に向け、`test_soc_71s_linux_boot` と同じ parameter にした。
+- `run_cov.py` の boot は `tb_soc_71s_smp_linux_boot_2hart_w2` (N=2) にした。N=1 の 71s のラッパーは無い。`cov_report.py` の `boot` は `test_cosim_spike_w2_linux_boot_71s`。
+
+残したもの:
+
+- `heliodor_kernel_71v.config`: 71s、71io、71g の土台 (改名は手順 11)。
+- `MAP_BOOT_64M` と `tb/test_ioload.veryl` の 5.15 の ioload 試験: `phase17/n4s` が置き換えるので触れていない。その試験は消した hex を読むので、n4s を merge するまで走らない。
+- `boot_soc_harness` の `REPLAY_EN`、`IRQ_FILE`、`CK_EN`、`CK_FILE` (golden lockstep 用): 使う試験は無くなったが、harness の機能として残した。
+
+確かめたこと: `veryl check` は警告 0 (rc 0)。`test_soc_71s_linux_boot` 24,453,209 cycles (変わらず)、`test_soc_hvlinux_aia` 15,319,190 cycles (変わらず)、`test_w2_litmus_2hart` pass (822,328 cycles)、`test_w2_rv64ui` 108 本 pass。どれも fell_back 0。worktree に写した `hv_dram_aia.hex` は 71 のゲストの古いもので (14,821,653 cycles になる)、手順 9 の 71g の Image から新しい Makefile の `make -C test/hv aia` で作り直して測った (`hvfw_aia.hex` はバイト単位で変わらない)。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
