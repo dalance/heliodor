@@ -1342,6 +1342,7 @@ gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlin
 | test_w2_linux_ioload_n4 | 40,506,129 |
 | test_w4_linux_n1 | 20,722,734 |
 | test_w4_linux_n2 | 28,651,740 |
+| test_w4_linux_n4 | 34,923,746 (参考値、ゲートではない、約 15 時間) |
 | test_w2_linux_axi_n1 (AXI の REORDER) | 25,884,904 |
 | test_w2_linux_uboot_n1 (OpenSBI → U-Boot 2026.10 → Linux、1 回だけ、ゲートではない) | 31,398,871 |
 | test_w2_hvlinux_n1 / test_w4_hvlinux_n1 | 15,319,190 (ゲストの CBO は 2,048 回) / 13,759,455 |
