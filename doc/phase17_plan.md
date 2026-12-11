@@ -75,6 +75,8 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 
 §9。
 
+【完了】(2026-12-12、ユーザ) 手順 1〜12 を終えた。Linux の起動は OpenSBI v1.9 `fw_dynamic` から V ありの Linux 7.1 (AIA) の 1 系統になり、5.15、PLIC の Linux、Linux の lockstep を外した。試験は `test_<core>_<target>_n<harts>` に改名した。節目のゲートは全て合格 (§9「手順 12 の結果」): linux N=1 24,352,729 / 20,722,734、N=2 32,042,121 / 28,651,740 (W2 / W4、native、spike の cosim (mismatch 0)、N=2 の Verilator が一致)、N=4 38,158,622、hvlinux 15,319,190 / 13,759,455。W4 の N=4 はゲートから外した。N=4 の Verilator は完了を止めない (結果は後で native と照らす)。
+
 ## 4. M1 AIA の設計
 
 ### 4.1 構成定数
