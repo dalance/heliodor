@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# Build a heliodor Linux boot image (firmware + kernel + DTB + /init) into the
+# Build a heliodor Linux boot image (OpenSBI + kernel + DTB + /init) into the
 # test/hex/*.hex files the boot tests load — using ONE pinned linux-gnu
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 515 | 71 | 71v | 71io | 71s | 71g | 71u
-#   KERNEL_SRC=/path/to/linux test/linux/build.sh 71v   # use an existing tree
+#   test/linux/build.sh <variant>            # variant: 71io | 71s | 71g | 71u
+#   KERNEL_SRC=/path/to/linux test/linux/build.sh 71s   # use an existing tree
 #
-# Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
-# (gitignored — fetch the matching kernel version there yourself; versions:
-#  515→v5.15, 71→v7.1, 71v→v7.1 + CONFIG_RISCV_ISA_V,
+# Without KERNEL_SRC the kernel source is expected at test/linux/src/v7.1/
+# (gitignored — fetch the kernel there yourself; variants:
 #  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine booted
-#  through OpenSBI like 71s: the 71v config without V plus
+#  through OpenSBI like 71s: the base config heliodor_kernel_71v.config plus
 #  configs/heliodor_kernel_71io.frag, the patches/71io-*.patch kernel patches
 #  and drivers/heliodor-dma.c, dmatest at boot, 71s→v7.1 on the AIA
-#  platform booted through OpenSBI: the 71v config plus
+#  platform booted through OpenSBI: the base config plus
 #  configs/heliodor_kernel_71s.frag, the patches/71s-*.patch kernel patches
 #  and drivers/heliodor-reri.c (see build_sbi_boot below), 71g→the 71s kernel
 #  with the guest /init (linux_init_71s.c built with -DGUEST) for the
@@ -25,7 +24,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <515|71|71v|71io|71s|71g|71u>}"
+variant="${1:?usage: build.sh <71io|71s|71g|71u>}"
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
@@ -185,11 +184,8 @@ if [ "$variant" = 71u ]; then build_71u; exit 0; fi
 
 # ---- per-variant parameters -------------------------------------------------
 # march note: binutils >= 2.38 requires `zicsr` to be explicit in -march for CSR
-# instructions, so the firmware/init use rv64imac_zicsr (rv64gcv already implies it).
+# instructions, so the init uses rv64imac_zicsr (rv64gcv already implies it).
 case "$variant" in
-  515) ksrc=v5.15; dts=heliodor.dts;     init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="";                          dtb_addr=0x80AB9000 ;;
-  71)  ksrc=v7.1;  dts=heliodor_71.dts;  init=linux_init.c;     imarch=rv64imac_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
-  71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64gcv
         base_snap=heliodor_kernel_71v.config ;;
   71g) ksrc=v7.1;  dts=../../hv/guest_aia.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr; icflags=-DGUEST
@@ -252,28 +248,16 @@ if [ "$kvar" = 71s ]; then
     cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
 fi
 
-# Config: a committed full snapshot (configs/heliodor_kernel_<variant>.config) if
-# present (e.g. 71v with V enabled), or a base snapshot of another variant plus
-# configs/heliodor_kernel_<variant>.frag, else defconfig + a fragment.
-snap="$here/configs/heliodor_kernel_${variant}.config"
+# Config: the committed base snapshot plus configs/heliodor_kernel_<kvar>.frag.
 mkdir -p "$bd/kbuild"
-if [ -f "$snap" ]; then
-  cp "$snap" "$bd/kbuild/.config"
-elif [ -n "${base_snap:-}" ]; then
-  cp "$here/configs/$base_snap" "$bd/kbuild/.config"
-  "$KERNEL_SRC/scripts/kconfig/merge_config.sh" -m -O "$bd/kbuild" "$bd/kbuild/.config" \
-    "$here/configs/heliodor_kernel_${kvar}.frag"
-else
-  make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" defconfig
-  [ -f "$here/configs/heliodor_kernel.frag" ] && \
-    "$KERNEL_SRC/scripts/kconfig/merge_config.sh" -O "$bd/kbuild" "$bd/kbuild/.config" "$here/configs/heliodor_kernel.frag"
-fi
+cp "$here/configs/$base_snap" "$bd/kbuild/.config"
+"$KERNEL_SRC/scripts/kconfig/merge_config.sh" -m -O "$bd/kbuild" "$bd/kbuild/.config" \
+  "$here/configs/heliodor_kernel_${kvar}.frag"
 # Point the embedded initramfs at our cpio.
 "$KERNEL_SRC/scripts/config" --file "$bd/kbuild/.config" \
   --set-str INITRAMFS_SOURCE "$bd/initramfs.list"
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" olddefconfig
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"${JOBS:-$(nproc)}" Image
-[ "$variant" != 71v ] || grep -q 'CONFIG_RISCV_ISA_V=y' "$bd/kbuild/.config" || echo "WARNING: CONFIG_RISCV_ISA_V not set"
 
 image="$bd/kbuild/arch/riscv/boot/Image"
 if [ "$kvar" = 71s ]; then
@@ -294,38 +278,3 @@ if [ "$variant" = 71io ]; then
   build_sbi_boot 71io "$image" heliodor_71io.dts:71io heliodor_71io_2hart.dts:71io_2hart
   exit 0
 fi
-# hart_lottery: System.map holds a virtual address on a VA-mapped kernel; the
-# firmware needs the physical address (PA = VA - PAGE_OFFSET + DRAM_BASE).
-hl="$(awk '/ hart_lottery$/{print $1}' "$bd/kbuild/System.map" | head -1)"
-case "$hl" in
-  ffffffff8*) hart_lottery="$(printf '0x%x' $(( 0x$hl - 0xffffffff80000000 + 0x80000000 )))" ;;
-  *)          hart_lottery="0x$hl" ;;
-esac
-echo "hart_lottery VA=$hl -> PA=$hart_lottery"
-
-# ---- 3. DTB ------------------------------------------------------------------
-dtc -I dts -O dtb -o "$bd/heliodor.dtb" "$here/dts/$dts"
-
-# ---- 4. firmware hex ---------------------------------------------------------
-"${CC}gcc" -nostdlib -nostartfiles -Ttext=0x0 -march=rv64imac_zicsr -mabi=lp64 \
-  -DDTB_ADDR=$dtb_addr -DHART_LOTTERY_PA=$hart_lottery $fwdef \
-  -o "$bd/fw.elf" "$here/fw/linux_boot_fw.S"
-"${CC}objcopy" -O binary "$bd/fw.elf" "$bd/fw.bin"
-python3 "$repo/test/c/bin2hex.py" "$bd/fw.bin" "$repo/test/hex/linux_boot_fw_$variant.hex"
-
-# ---- 5. combined kernel + DTB DRAM hex --------------------------------------
-python3 - "$image" "$bd/heliodor.dtb" "$dtb_addr" "$repo/test/hex/linux_dram_$variant.hex" <<'PY'
-import struct, sys
-image, dtb, dtb_addr, out = sys.argv[1], sys.argv[2], int(sys.argv[3], 16), sys.argv[4]
-img = open(image, "rb").read(); d = open(dtb, "rb").read()
-off = dtb_addr - 0x80000000
-buf = bytearray(off + len(d)); buf[:len(img)] = img; buf[off:off + len(d)] = d
-assert struct.unpack_from(">I", buf, off)[0] == 0xd00dfeed, "DTB magic mismatch"
-if len(buf) % 4:                       # pad up to a word boundary
-    buf += b"\x00" * (4 - len(buf) % 4)
-with open(out, "w") as f:
-    for i in range(0, len(buf), 4):
-        f.write("%08x\n" % struct.unpack_from("<I", buf, i)[0])
-print("wrote", out, len(buf) // 4, "words")
-PY
-echo "== done: test/hex/linux_boot_fw_$variant.hex + linux_dram_$variant.hex =="

@@ -1,20 +1,18 @@
 # `test/linux/` — Linux boot image build
 
 Regenerates the `test/hex/linux_*.hex` images the Linux boot tests load
-(`test_soc_linux_boot`, `_71`, `_71v`, `_71io`, `_71s`, and the SMP variants). The boot
+(`test_soc_71s_linux_boot`, `_71io`, `_71u`, and the SMP variants). The boot
 `.hex` are committed (they are test inputs); this directory holds the **sources**
 and a reproducible build that uses one pinned toolchain.
 
 ```
-fw/        linux_boot_fw.S/.ld   firmware (zeroes hart_lottery, sets up CSRs, jumps to kernel)
-init/      linux_init.c          userspace /init: sys_write + reboot(POWER_OFF)
-           linux_init_vec.c      V-boot /init: runs an RVV self-test, reboots only if correct
-           linux_init_dmatest.c  71io /init: checks the dmatest results in the kernel log
+fw/        opensbi_prestage.S    ROM pre-stage: sets up the harts and enters OpenSBI
+init/      linux_init_dmatest.c  71io /init: checks the dmatest results in the kernel log
            linux_init_71s.c      71s /init: V, SBI HSM, SBI PMU, RERI checks; -DGUEST: the hv guest's /init
 drivers/   heliodor-dma.c        dmaengine driver of the SoC DMA engine (copied into the tree)
 patches/   <variant>-*.patch     kernel patches build.sh applies for that variant
-dts/       heliodor*.dts         device trees (per kernel version / hart count / V)
-configs/   heliodor_kernel*.{frag,config}   kernel config fragments / snapshots
+dts/       heliodor*.dts         device trees (per variant / hart count)
+configs/   heliodor_kernel*.{frag,config}   base kernel config snapshot / per-variant fragments
 build.sh   one-toolchain build of a variant
 ```
 
@@ -22,13 +20,14 @@ build.sh   one-toolchain build of a variant
 
 ```bash
 toolchain/fetch.sh linux && source toolchain/env.sh   # pinned linux-gnu gcc (binutils 2.46)
-# put the matching kernel source at test/linux/src/<ver>/ (gitignored), then:
-test/linux/build.sh 71v        # variant: 515 | 71 | 71v | 71io | 71s | 71g | 71u
-veryl test --ignored --test test_soc_71v_linux_boot    # expect x3 == 0xAA
+# put the v7.1 kernel source at test/linux/src/v7.1/ (gitignored), then:
+test/linux/build.sh 71s        # variant: 71io | 71s | 71g | 71u
+veryl test --ignored --test test_soc_71s_linux_boot    # pass = SBI shutdown
 ```
 
-`build.sh` builds /init + initramfs, the kernel `Image`, the DTB, the firmware
-hex and the combined kernel+DTB DRAM hex into `test/hex/`.
+`build.sh` builds /init + initramfs, the kernel `Image`, the DTB, OpenSBI,
+the ROM pre-stage hex and the combined OpenSBI+kernel+DTB DRAM hex into
+`test/hex/`.
 
 ## Stable single-toolchain (the ld-version fix)
 
@@ -65,26 +64,20 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
 
 ## Key facts
 
-- **Prebuilt firmware**: only `linux_boot_fw_71.hex` and `_71v.hex`
-  are built from the current `linux_boot_fw.S` (`_71s.hex`, `_71io.hex` and
-  `_71u.hex` are the OpenSBI pre-stage). The other `linux_boot_fw*.hex` predate it;
-  `fw/patch_pmp_allow_all.sh` added its allow-all PMP entry to them, and
-  `fw/patch_hsm_mtime_wait.sh` derives `_4hart_mt` from `_4hart`.
-- **DRAM**: firmware @ `0x80000000`; DTB placed at `dtb_addr` (0x80AB9000 for
-  v5.15, 0x80300000 for 7.1/7.1v). DRAM size must match the DTS `reg` and the
-  harness array.
+- **Firmware ROM**: `linux_boot_fw_71s.hex`, `_71io.hex` and `_71u.hex` are
+  the OpenSBI pre-stage (`fw/opensbi_prestage.S`).
+- **DRAM**: OpenSBI @ `0x80000000`, the kernel @ `0x80200000`, the DTB @
+  `0x80600000`. DRAM size must match the DTS `reg` and the harness array.
 - **AIA (`71io`, `71s`)**: the 7.1 kernel already holds the IMSIC and APLIC
   drivers (`ARCH_RISCV` selects them). The tests run these images on the AIA
   SoC (`IRQ_ARCH` AIA) with Smrnmi (`RNMI_EN`), as in the SoC's default. The
   OpenSBI pre-stage clears `mstatus.MDT`, sets `mnstatus.NMIE` and puts the
   RNMI handlers at the ROM's vectors.
-- **hart_lottery** PA changes every kernel build — `build.sh` reads it from
-  `System.map` and passes `-DHART_LOTTERY_PA=` to the firmware (no manual edit).
 - **IKCONFIG**: keep `CONFIG_IKCONFIG=y` so a built `Image`'s `.config` is
   recoverable (`IKCFG_ST..IKCFG_ED`, gzip) — an earlier 1-hart config was lost
   because it wasn't enabled.
-- **V boot proves the VU end-to-end**: `linux_init_vec.c` reboots only if its
-  userspace RVV self-test is correct, so `x3 == 0xAA` means first-use trap → lazy
+- **V boot proves the VU end-to-end**: `linux_init_71s.c` powers off only if its
+  userspace RVV self-test is correct, so a pass means first-use trap → lazy
   enable → context save/restore across syscalls all work. This boot uncovered the
   `sstatus.VS` mask bug (fixed in `src/core/csr.veryl`).
 - **IOMMU + DMA (`71io`)**: a 7.1 kernel built from the 71v config without V
@@ -149,8 +142,7 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   hart, SBI PMU, RERI banks or V (`test/hv/guest_aia.dts`). `build.sh 71g`
   builds only the Image (`build/71g/kbuild/arch/riscv/boot/Image`);
   `make -C test/hv aia` embeds it with the hypervisor into
-  `test/hv/hv_dram_aia.hex`. The PLIC `test_soc_hvlinux` keeps the `71`
-  Image with `linux_init.c` (`make -C test/hv GUEST=... GUEST_DTB=...`).
+  `test/hv/hv_dram_aia.hex`.
 - **U-Boot (`71u`)**: not a gate (`test_soc_71u_linux_boot`). The `71s` boot with U-Boot
   (`UBOOT_TAG` in `build.sh`, `qemu-riscv64_smode_defconfig` plus
   `configs/heliodor_uboot_71u.frag`, cloned into `src/u-boot/`) in S-mode
