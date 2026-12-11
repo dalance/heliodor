@@ -284,7 +284,7 @@ if [ "$kvar" = 71s ]; then
     echo "== done: $image (make -C test/hv aia embeds it) =="
     exit 0
   fi
-  build_sbi_boot 71s "$image" heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart
+  build_sbi_boot 71s "$image" heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart heliodor_71s_4hart.dts:71s_4hart
   exit 0
 fi
 if [ "$variant" = 71io ]; then
