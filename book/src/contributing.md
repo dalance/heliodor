@@ -137,7 +137,7 @@ The tests range from seconds to hours, so pick them by what the change touches.
 | Anything that can alter the instructions that retire or their results (decode, execute, the CSRs, the MMU) | The 1-hart boot in lockstep, `test_w2_linux_boot_lockstep`, the spike co-simulation, `python3 test/gates/run_gc.py --core w2`, and a batch of random programs |
 | The memory system, the caches, coherence, interrupts, or anything shared by several harts | The 4-hart litmus tests, `test_litmus_4hart`, and the 2-hart and 4-hart boots, `test_soc_smp_linux_boot_2hart` and `test_soc_smp_linux_boot_4hart`. The 4-hart boot takes about three hours, but it has caught livelocks that no smaller test showed. |
 | The data-side MMU, the load path, or the hypervisor extension | The guest boot, `test_soc_hvlinux`. It is the only test that runs the two-stage MMU under load. |
-| The APLIC, the IMSIC files, the AIA CSRs, or the device decode of the SoC | The AIA boots, `test_soc_71a_smp_linux_boot_2hart` and `test_soc_hvlinux_aia`. The other boots run on the PLIC. |
+| The APLIC, the IMSIC files, the AIA CSRs, or the device decode of the SoC | The AIA boots, `test_soc_71s_smp_linux_boot_2hart` and `test_soc_hvlinux_aia`. The other boots run on the PLIC. |
 | The I/O path: the I/O slave port, the I/O slots of the memory controller, the DMA engine or the IOMMU | The IOMMU boots, `test_soc_71io_linux_boot` and `test_soc_71io_smp_linux_boot_2hart`, and the tests under DMA load, `test_litmus_4hart_ioload` and `test_soc_smp_linux_boot_4hart_ioload`. A change to the memory controller also needs these, as the other tests leave the I/O path idle. |
 | Anything that can differ between the 2-wide and 4-wide configurations | The 4-wide counterparts of the tests above (`test_w4_*`) |
 

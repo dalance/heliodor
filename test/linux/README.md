@@ -47,10 +47,11 @@ the pinned toolchain keeps `CONFIG_TOOLCHAIN_HAS_V=y` with the Kconfig
 unpatched, and the built V kernel boots on heliodor to `x3 == 0xAA`.)
 
 **One workaround remains, and it is NOT an ld issue:** `build.sh` gates
-`VDSO_GETRANDOM` off in `arch/riscv/Kconfig`. gcc lowers a struct copy in the
-getrandom vDSO (`getrandom.o`) to a `memcpy` call → an `R_RISCV_JUMP_SLOT memcpy`
-dynamic reloc, which the vDSO link rejects (`dynamic relocations are not
-supported`). `-mno-relax` does **not** fix this (it is a gcc-codegen issue, not
+`VDSO_GETRANDOM` off in `arch/riscv/Kconfig`. At `-Os`
+(`CONFIG_CC_OPTIMIZE_FOR_SIZE`) gcc turns the unaligned `__builtin_memcpy`
+accesses of `lib/vdso/getrandom.c` into `memcpy` and `memset` calls →
+`R_RISCV_JUMP_SLOT` dynamic relocs, which the vDSO link rejects (`dynamic
+relocations are not supported`). At `-O2` gcc inlines them. `-mno-relax` does **not** fix this (it is a gcc-codegen issue, not
 the old as/ld relax mismatch). Disabling the getrandom vDSO is harmless (the
 syscall fallback is used). `-mno-relax` is still needed on the freestanding
 `/init` (a `-nostartfiles` binary never inits `gp`).
@@ -129,7 +130,7 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   `patches/71s-reri.patch`, DT node `ras@3040000` on APLIC source 17) to
   count them; the tests' `SEC_EXP` checks that the firmware set mseccfg.MML
   and SSEED and that the kernel read entropy from `seed`.
-- **U-Boot (`71u`)**: a one-off image, not a gate. The `71s` boot with U-Boot
+- **U-Boot (`71u`)**: not a gate (`test_soc_71u_linux_boot`). The `71s` boot with U-Boot
   (`UBOOT_TAG` in `build.sh`, `qemu-riscv64_smode_defconfig` plus
   `configs/heliodor_uboot_71u.frag`, cloned into `src/u-boot/`) in S-mode
   between OpenSBI and the kernel. It reuses the `71s` kernel Image (run

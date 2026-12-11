@@ -111,7 +111,8 @@ benchmarks, 1.219 over the 17 floating-point benchmarks and 1.150 over all 29.
 
 ## Linux boots and litmus
 
-Cycles to the SBI shutdown (`x3 == 0xAA`) of the boots in
+Cycles to the SBI shutdown (`x3 == 0xAA`, or the power-off write of the
+OpenSBI boots) of the boots in
 [Running Linux](running-linux.md), and of the four-hart litmus run. Counts of the
 boots are reproducible to the cycle for a given source tree, but they move by tens
 of thousands of cycles whenever the memory system or the firmware changes by a few
@@ -127,10 +128,11 @@ at the default time base).
 | Linux 7.1 | 1 | 14,617,252 | 12,554,544 |
 | Linux 7.1 | 2 | 26,151,337 | 32,409,829 |
 | Linux 7.1 with vector | 1 | 15,904,089 | 13,530,206 |
-| Linux 7.1 on AIA | 1 | 15,024,978 | 12,825,694 |
-| Linux 7.1 on AIA | 2 | 26,576,393 | 32,604,449 |
 | Linux 7.1 with the IOMMU and `dmatest` | 1 | 22,448,648 | 18,532,323 |
 | Linux 7.1 with the IOMMU and `dmatest` | 2 | 29,716,715 | 35,952,954 |
+| Linux 7.1 on AIA through OpenSBI | 1 | 24,141,700 | 20,603,500 |
+| Linux 7.1 on AIA through OpenSBI | 2 | 31,843,540 | 28,617,293 |
+| Linux 7.1 on AIA through OpenSBI and U-Boot | 1 | 31,055,182 | |
 | Guest Linux under the hypervisor | 1 | 14,186,311 | 12,167,835 |
 | Guest Linux under the hypervisor, on AIA | 1 | 14,821,653 | 12,656,678 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |

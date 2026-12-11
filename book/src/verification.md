@@ -72,7 +72,7 @@ them to run for which change.
 | `test_soc_smp_linux_boot_2hart` | pass, 13,793,079 cycles | about 30 min | Errors that appear only with more than one hart |
 | `test_soc_smp_linux_boot_4hart` | pass, 18,883,732 cycles | about 3 h | Livelocks and races that no smaller test shows |
 | `test_soc_hvlinux` | pass, 14,186,311 cycles | about 10 min | Errors in the two-stage (hypervisor) MMU under load |
-| `test_soc_71a_smp_linux_boot_2hart` | pass, 26,576,393 cycles | about 1 h | Errors in the AIA interrupt path (the APLIC, the IMSIC files and their CSRs, inter-processor MSIs) under Linux 7.1 on two harts |
+| `test_soc_71s_smp_linux_boot_2hart` | pass, 31,843,540 cycles | about 1 h | Errors in the AIA interrupt path (the APLIC, the IMSIC files and their CSRs, inter-processor MSIs) and in what OpenSBI uses (PMP with Smepmp, HSM stop and start, the PMU counters, Zkr) under OpenSBI and Linux 7.1 on two harts |
 | `test_soc_hvlinux_aia` | pass, 14,821,653 cycles | about 10 min | Errors in a guest interrupt file, with the guest Linux taking its interrupts from it |
 | `test_soc_71io_linux_boot` | pass, 22,448,648 cycles | about 10 min | Errors in the IOMMU and the DMA engine under Linux 7.1: the `riscv-iommu` driver translates the DMA of `dmatest` |
 | `test_soc_71io_smp_linux_boot_2hart` | pass, 29,716,715 cycles | about 1 h | The same on two harts |
@@ -87,7 +87,7 @@ and the `ioload` tests put traffic on it.
 needs `test/hv/hv_dram_aia.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
 The 4-wide counterparts are `test_w4_litmus_4hart`, `test_w4_linux_boot`,
 `test_w4_smp_linux_boot_2hart`, `test_w4_smp_linux_boot_4hart`,
-`test_w4_hvlinux`, `test_w4_71a_smp_linux_boot_2hart`,
+`test_w4_hvlinux`, `test_w4_71s_smp_linux_boot_2hart`,
 `test_w4_hvlinux_aia`, `test_w4_71io_linux_boot` and
 `test_w4_71io_smp_linux_boot_2hart`.
 

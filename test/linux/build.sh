@@ -220,9 +220,10 @@ LIST
 # binutils >= 2.43 has RVV `as`, `ld -shared` for the vDSO, and ld >= 2.38 so
 # Kconfig TOOLCHAIN_HAS_V auto-detects — no elf/linux mix, no LD override, no
 # TOOLCHAIN_HAS_V LD-version patch (those were the old workarounds). The ONE
-# remaining edit is disabling the getrandom vDSO: gcc lowers a struct copy in
-# getrandom.o to `memcpy`, producing a JUMP_SLOT dynamic reloc the vDSO link
-# rejects. That is a gcc-codegen issue (unrelated to ld); gate it off.
+# remaining edit is disabling the getrandom vDSO: at -Os
+# (CC_OPTIMIZE_FOR_SIZE) gcc turns the unaligned __builtin_memcpy accesses of
+# lib/vdso/getrandom.c into calls to memcpy and memset, which the vDSO link
+# rejects as dynamic relocations. -O2 inlines them; gate the vDSO off instead.
 grep -q 'VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT && BROKEN' "$KERNEL_SRC/arch/riscv/Kconfig" || \
   sed -i 's/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT$/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO \&\& 64BIT \&\& BROKEN/' \
     "$KERNEL_SRC/arch/riscv/Kconfig"

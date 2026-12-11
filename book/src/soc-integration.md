@@ -555,9 +555,12 @@ Linux boot firmware in `test/linux/fw/linux_boot_fw.S` is a working reference.
 
 The `time` CSR reads the CLINT `mtime`; see
 [Time and interrupts](#time-and-interrupts). The device trees
-`test/linux/dts/heliodor_71a*.dts` describe the `AIA` platform to Linux 7.1: the
-IMSIC supervisor files (`riscv,imsics`, 255 identities, one guest index bit) and
-the APLIC supervisor domain (`riscv,aplic`).
+`test/linux/dts/heliodor_71s*.dts` describe the `AIA` platform to OpenSBI and
+Linux 7.1: the IMSIC machine and supervisor files (`riscv,imsics`; the
+supervisor files have 255 identities and one guest index bit) and the APLIC
+machine domain, which delegates every source to the supervisor domain
+(`riscv,aplic`). OpenSBI disables the machine-level nodes before it passes the
+device tree to Linux.
 
 ## Instantiating the SoC
 
