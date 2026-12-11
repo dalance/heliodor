@@ -10,6 +10,7 @@ fw/        linux_boot_fw.S/.ld   firmware (zeroes hart_lottery, sets up CSRs, ju
 init/      linux_init.c          userspace /init: sys_write + reboot(POWER_OFF)
            linux_init_vec.c      V-boot /init: runs an RVV self-test, reboots only if correct
            linux_init_dmatest.c  71io /init: checks the dmatest results in the kernel log
+           linux_init_71s.c      71s /init: V, SBI HSM, SBI PMU, RERI checks; -DGUEST: the hv guest's /init
 drivers/   heliodor-dma.c        dmaengine driver of the SoC DMA engine (copied into the tree)
 patches/   <variant>-*.patch     kernel patches build.sh applies for that variant
 dts/       heliodor*.dts         device trees (per kernel version / hart count / V)
@@ -22,7 +23,7 @@ build.sh   one-toolchain build of a variant
 ```bash
 toolchain/fetch.sh linux && source toolchain/env.sh   # pinned linux-gnu gcc (binutils 2.46)
 # put the matching kernel source at test/linux/src/<ver>/ (gitignored), then:
-test/linux/build.sh 71v        # variant: 515 | 71 | 71v | 71io | 71s
+test/linux/build.sh 71v        # variant: 515 | 71 | 71v | 71io | 71s | 71g | 71u
 veryl test --ignored --test test_soc_71v_linux_boot    # expect x3 == 0xAA
 ```
 
@@ -117,18 +118,29 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   level). The ROM holds only `fw/opensbi_prestage.S` (mnstatus.NMIE, the RNMI
   vectors, `fw_dynamic_info` naming the kernel in S, hart 0 as the boot hart
   and no boot banner). DRAM: OpenSBI at 0x80000000, the kernel at
-  0x80200000, the DTB at 0x80600000. The kernel is the `71v` config without V
+  0x80200000, the DTB at 0x80600000. The kernel is the `71v` config (with V)
   plus `configs/heliodor_kernel_71s.frag` (CPU hotplug, sysfs, the SBI PMU
   driver, the RERI driver). The DTB (`heliodor_71s*.dts`) adds the M-level APLIC and IMSIC
-  nodes, Smepmp, Sscofpmf and Zkr, a `riscv,pmu` node, and `syscon-poweroff`
+  nodes, V, Smepmp, Sscofpmf and Zkr, a `riscv,pmu` node, and `syscon-poweroff`
   and `syscon-reboot` nodes that write 1 and 3 to 0x81FFE008, the tests'
-  tohost. `/init` (`linux_init_71s.c`) takes cpu1 offline and back online
+  tohost. `/init` (`linux_init_71s.c`, built with `-march=rv64gcv`) first runs
+  a user-space vector self-test (vle32/vadd.vv/vse32, then vmul.vx after a
+  syscall), then takes cpu1 offline and back online
   (SBI HSM) and counts cycles, instructions and branch misses through
   `perf_event_open` (SBI PMU), then injects a CE and a UED into the RERI
   banks and waits for the `heliodor-reri` driver (`drivers/heliodor-reri.c`,
   `patches/71s-reri.patch`, DT node `ras@3040000` on APLIC source 17) to
   count them; the tests' `SEC_EXP` checks that the firmware set mseccfg.MML
-  and SSEED and that the kernel read entropy from `seed`.
+  and SSEED and that the kernel read entropy from `seed`. Any failed check
+  reboots, which fails the test at once.
+- **Hypervisor guest (`71g`)**: the kernel of `test_soc_hvlinux_aia`'s guest.
+  The `71s` kernel configuration and patches with `linux_init_71s.c` built
+  with `-DGUEST`, which only prints and powers off: the guest has no second
+  hart, SBI PMU, RERI banks or V (`test/hv/guest_aia.dts`). `build.sh 71g`
+  builds only the Image (`build/71g/kbuild/arch/riscv/boot/Image`);
+  `make -C test/hv aia` embeds it with the hypervisor into
+  `test/hv/hv_dram_aia.hex`. The PLIC `test_soc_hvlinux` keeps the `71`
+  Image with `linux_init.c` (`make -C test/hv GUEST=... GUEST_DTB=...`).
 - **U-Boot (`71u`)**: a one-off image, not a gate. The `71s` boot with U-Boot
   (`UBOOT_TAG` in `build.sh`, `qemu-riscv64_smode_defconfig` plus
   `configs/heliodor_uboot_71u.frag`, cloned into `src/u-boot/`) in S-mode
