@@ -1281,6 +1281,53 @@ N=1 の増分は 71s の手順 1 と同じく OpenSBI の起動 (DT の線形な
 
 確かめたこと: `veryl check` は警告 0 (rc 0)。`test_soc_71s_linux_boot` 24,453,209 cycles (変わらず)、`test_soc_hvlinux_aia` 15,319,190 cycles (変わらず)、`test_w2_litmus_2hart` pass (822,328 cycles)、`test_w2_rv64ui` 108 本 pass。どれも fell_back 0。worktree に写した `hv_dram_aia.hex` は 71 のゲストの古いもので (14,821,653 cycles になる)、手順 9 の 71g の Image から新しい Makefile の `make -C test/hv aia` で作り直して測った (`hvfw_aia.hex` はバイト単位で変わらない)。
 
+#### 手順 11 の結果 (2026-12-11)
+
+命名の規則 (2026-12-11 ユーザ決定): 試験は `test_<core>_<対象>[_<変種>]_n<hart 数>` (core は `w2` か `w4` を必ず書く、`n1` も書く。対象は `linux`、`hvlinux`、`litmus`、変種は `io`、`uboot`、`ioload`、`full`、`axi`)。cosim は `test_cosim_<core>_...` (`spike_` を外す)。image の系統からカーネルの版を外し、版は `test/linux/build.sh` の `KERNEL_TAG` (v7.1) にだけ書く。挙動は変えていない (RTL は無変更、hex はバイト単位で同じ)。
+
+試験 (W4 は w2 を w4 に置き換えたもの):
+
+| 前 | 後 |
+|---|---|
+| test_soc_71s_linux_boot / _smp_linux_boot_2hart / _4hart | test_w2_linux_n1 / _n2 / _n4 |
+| test_w4_71s_linux_boot / _smp_linux_boot_2hart / _4hart | test_w4_linux_n1 / _n2 / _n4 |
+| test_soc_71s_smp_linux_boot_4hart_ioload | test_w2_linux_ioload_n4 |
+| test_soc_71io_linux_boot / _smp_linux_boot_2hart | test_w2_linux_io_n1 / _n2 |
+| test_w4_71io_linux_boot / _smp_linux_boot_2hart | test_w4_linux_io_n1 / _n2 |
+| test_soc_71u_linux_boot | test_w2_linux_uboot_n1 |
+| (新規) | test_w2_linux_axi_n1 (linux N=1 を AXI の REORDER、seed 1 で、合否のみ) |
+| test_soc_hvlinux_aia / test_w4_hvlinux_aia | test_w2_hvlinux_n1 / test_w4_hvlinux_n1 |
+| test_w2_litmus_2hart / test_w4_litmus_2hart (既定の suite、short) | test_w2_litmus_n2 / test_w4_litmus_n2 |
+| test_w2_litmus_full_2hart / test_w4_litmus_full_2hart | test_w2_litmus_full_n2 / test_w4_litmus_full_n2 |
+| test_w2_litmus_4hart / test_w4_litmus_4hart | test_w2_litmus_n4 / test_w4_litmus_n4 |
+| test_litmus_2hart | 外した (test_w2_litmus_full_n2 と parameter も image も同じ) |
+| test_litmus_4hart | 外した (test_w2_litmus_n4 と同じ) |
+| test_litmus_8hart | test_w2_litmus_n8 |
+| test_litmus_4hart_ioload | test_w2_litmus_ioload_n4 |
+| test_cboot_w2 / _w4 | 外した (test_w2_linux_n1 / test_w4_linux_n1 と同じで、その名前は今は `--test` で単独に選べる) |
+| test_cosim_spike_w2_linux_boot_71s / _smp_linux_boot_71s_2hart | test_cosim_w2_linux_n1 / _n2 (W4 も同様) |
+| test_cosim_spike_w2_litmus_2hart_short / _2hart / _4hart | test_cosim_w2_litmus_n2 / _full_n2 / _n4 (W4 も同様) |
+| test_cosim_spike_w2_smp_{coh,ad,unc,tkt}_*hart | test_cosim_w2_smp_{coh,ad,unc,tkt}_*hart (対応する directed の名前に合わせ `spike_` だけ外す、W4 も同様) |
+| test_cosim_spike_rv64*、_bench_* | test_cosim_w2_rv64*、test_cosim_w2_bench_* |
+| test_cosim_spike_aia_imsic / _aia_guest | test_cosim_w2_aia_imsic / _aia_guest |
+| test_cosim_spike_rnmi_w2 / _w4、_reri_w2 / _w4 | test_cosim_w2_rnmi / test_cosim_w4_rnmi、test_cosim_w2_reri / test_cosim_w4_reri |
+
+W2 の試験で既定の core に頼っていたもの (linux、io、uboot、hvlinux、ioload、litmus n8) には `CORE: CORE_W2` を明示した (今の既定は W2 なので挙動は同じ)。試験の file は `tb/test_linux.veryl`、`test_linux_io.veryl`、`test_linux_uboot.veryl`、`test_hvlinux.veryl` に改名し、`tb/test_litmus.veryl` には n8 だけが残る。directed の `test_aia_*`、`test_rnmi_w2` 等、`test_gm_*`、`test_gc_*` は触っていない。
+
+hex (`test/hex/`): `linux_boot_fw_71s.hex` → `linux_rom.hex`、`linux_boot_fw_71io.hex` は同じ内容なので外して `linux_rom.hex` を共用、`linux_dram_71s{,_2hart,_4hart}.hex` → `linux_n{1,2,4}.hex`、`linux_dram_71io{,_2hart}.hex` → `linux_io_n{1,2}.hex`、`linux_boot_fw_71u.hex` → `linux_uboot_rom.hex`、`linux_dram_71u.hex` → `linux_uboot_n1.hex`。
+
+`test/hv/`: `hvfw_aia.hex` → `hvfw.hex`、`hv_dram_aia.hex` → `hv_dram.hex` (gitignore)、`guest_aia.dts` → `guest.dts`。Makefile は `all` が `hvfw.hex hv_dram.hex` を作り (`aia` target は無い)、`GUEST_AIA` → `GUEST` (既定 `../linux/build/guest/.../Image`)。`hv.c` と `hvfw.S` の `#ifdef AIA` を外して常に有効にした (作り直した `hvfw.hex` と hv の bin がバイト単位で同じことを確かめた)。
+
+`test/linux/`: `dts/heliodor_71s{,_2hart,_4hart}.dts` → `dts/linux_n{1,2,4}.dts`、`heliodor_71io{,_2hart}.dts` → `linux_io_n{1,2}.dts`、`init/linux_init_71s.c` → `init/init.c` (hv のゲストも `-DGUEST` で)、`linux_init_dmatest.c` → `init/init_io.c`、`configs/heliodor_kernel_71v.config` → `kernel_base.config`、`heliodor_kernel_71s.frag` → `kernel.frag`、`heliodor_kernel_71io.frag` → `kernel_io.frag`、`heliodor_uboot_71u.frag` → `uboot.frag`、`heliodor_opensbi_defconfig` → `opensbi_defconfig`、`patches/71s-reri.patch` → `linux-reri.patch`、`71io-dma.patch` → `linux-dma.patch`。`build.sh` の変種は `linux`、`io`、`guest`、`uboot` (build の dir も同じ名前)。patch、driver、fragment は変種ごとに明示した (linux と guest は reri、io は dma)。`KERNEL_TAG=v7.1` を入れた。`init.c` の出力の文字列 (`71s init: ...`) は image に入っているので変えていない (変えると source と image がずれる)。
+
+PMA の地図: `MAP_BOOT_AIA_RAS` → `MAP_LINUX` (linux、uboot、cosim の linux)、`MAP_BOOT_AIA_RAS_64M` → `MAP_LINUX_64M` (linux の ioload)、`MAP_BOOT_AIA_IOMMU` → `MAP_LINUX_IO` (io)、`MAP_BOOT_AIA` → `MAP_HV` (hvlinux だけ)。表の想定どおり。cosim の地図の名前 `boot_aia_ras` も `linux` にした。`ioload_pkg::BOOT_71S` → `ioload_pkg::LINUX`。
+
+Verilator のラッパー: `tb_soc_71s_smp_linux_boot_2hart_w2/_w4.sv` → `tb_w2_linux_n2.sv` / `tb_w4_linux_n2.sv`、`tb_litmus_4hart_w2/_w4.sv` → `tb_w2_litmus_n4.sv` / `tb_w4_litmus_n4.sv`、無印の `tb_litmus_4hart.sv` は外した、`tb_w2_linux_n4.sv` / `tb_w4_linux_n4.sv` を新規 (`-O1 -j 2`、build と実行はしていない)。
+
+gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlinux`。`cov_report.py` の set `boot` → `linux` (`test_cosim_w2_linux_n1`)。`run_cov.py` の boot は `tb_w2_linux_n2`。
+
+`boot_soc_harness`: `REPLAY_EN`、`IRQ_FILE`、`CK_EN`、`CK_FILE` と、それだけが使っていた `irq_replay` (`tb/irq_replay.veryl` ごと)、`rp_*`、SoC の `i_dbg_*` への接続 (既定 0)、hash mismatch の配線、monitor の chk の replay の bit (`MON_CHK_W` は 1 減る) を外した。`CK_PRINT` と `TRACE_*` は残した。riscv-tests の lockstep (`arch_soc_harness`) は変えていない。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
