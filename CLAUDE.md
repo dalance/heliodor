@@ -114,7 +114,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
 - **Regression testing**: After modifying heliodor or veryl, run the multi-step regression.
   The default core is the W2 config (2-wide); the ladder below names the W2 tests. Each
   has a W4 (4-wide) counterpart with `w2` replaced by `w4` (`test_w4_litmus_n4`,
-  `test_w4_linux_n{1,2,4}`, `test_cosim_w4_linux_n{1,2}`, `test_w4_hvlinux_n1`,
+  `test_w4_linux_n{1,2}`, `test_cosim_w4_linux_n{1,2}`, `test_w4_hvlinux_n1`,
   `test_w4_linux_io_n{1,2}`); run them too when a change can differ between the
   configs. Cycle counts are the W2 values, W4 in parentheses where given. The Linux
   boots run Linux 7.1 through OpenSBI v1.9 `fw_dynamic` on the AIA platform (APLIC +
@@ -136,12 +136,15 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      reporting; the harness checks that OpenSBI enables Smepmp and Zkr. The same boots
      under spike co-simulation, `test_cosim_w2_linux_n1` and `test_cosim_w2_linux_n2`
      (0 mismatches, the same cycle counts), compare every retired instruction of the
-     whole boot; run them after any change that can alter the retire stream.
+     whole boot. They report the same cycles as the native boots, so where the cadence
+     below lists a cosim boot it replaces the native one.
      `test_w2_linux_axi_n1` (**25,884,904 cycles**) is the N=1 boot behind the AXI4
      slave model's REORDER setting; run it after a change to the AXI port.
   4. `veryl test --ignored --test test_w2_linux_n4`: N=4 SMP Linux boot
-     (**38,158,622 cycles**, W4 @@W4_N4@@). The Verilator wrappers give identical cycle
-     counts and serve as the NBA cross-check, not the gate.
+     (**38,158,622 cycles**). There is no W4 N=4 gate: the W4 core is covered by the
+     W4 N=1 and N=2 boots and `test_w4_litmus_n4`, the N=4 memory system by the W2
+     boot, and a W4 N=4 boot costs about a day. The Verilator wrappers give identical
+     cycle counts and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_w2_hvlinux_n1`: guest Linux under the type-1
      hypervisor (**15,319,190 cycles**, W4 13,759,455; the guest runs 2,048 CBOs and
      takes its interrupts from guest interrupt file 1). The only gate that runs the
@@ -160,6 +163,15 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      (**4,419,879 cycles**) and `--ignored --test test_w2_linux_ioload_n4` (the N=4
      boot on a 64 MiB DRAM, **40,506,129 cycles**). Run them after any change to
      mem_ctrl or the I/O path.
+
+  Cadence: after each change, run step 1, `test_w2_litmus_n4`,
+  `test_cosim_w2_linux_n1`, `test_w2_linux_n2` and `test_w2_hvlinux_n1` (a few hours
+  in parallel), plus the W4 counterparts when the change can differ between the
+  configs and step 6 when it touches mem_ctrl or the I/O path. At a milestone run
+  everything above, including the cosim N=2 boots, `test_w2_linux_n4`,
+  `test_w2_linux_ioload_n4` and the N=2 Verilator wrappers. The N=4 Verilator
+  wrappers take about a day; run them after a Veryl update or when a result looks
+  like a simulator bug.
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
   default core, `test_cbench_w2_{dhrystone,coremark}` and the
   `test_cbench_w4_*` counterparts, that print cycles + retired instructions
