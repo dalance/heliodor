@@ -131,7 +131,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      forbidden-outcome hit is a memory-model bug; see `test/litmus/litmus.S` for the
      tohost encoding.
   3. `--ignored --test test_w2_linux_n1` (**24,352,729 cycles**, W4 20,722,734) and
-     `--ignored --test test_w2_linux_n2` (**32,042,121 cycles**, W4 @@W4_N2@@). `/init`
+     `--ignored --test test_w2_linux_n2` (**32,042,121 cycles**, W4 28,651,740). `/init`
      checks V in user space, CPU hotplug (SBI HSM), the SBI PMU and RERI error
      reporting; the harness checks that OpenSBI enables Smepmp and Zkr. The same boots
      under spike co-simulation, `test_cosim_w2_linux_n1` and `test_cosim_w2_linux_n2`

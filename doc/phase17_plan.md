@@ -1341,7 +1341,7 @@ gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlin
 | test_w2_linux_n4 | @@W2_N4@@ |
 | test_w2_linux_ioload_n4 | @@W2_IOLOAD_N4@@ |
 | test_w4_linux_n1 | 20,722,734 |
-| test_w4_linux_n2 | @@W4_N2@@ |
+| test_w4_linux_n2 | 28,651,740 |
 | test_w4_linux_n4 | @@W4_N4@@ |
 | test_w2_linux_axi_n1 (AXI の REORDER) | 25,884,904 |
 | test_w2_linux_uboot_n1 (OpenSBI → U-Boot 2026.10 → Linux、1 回だけ、ゲートではない) | 31,398,871 |
