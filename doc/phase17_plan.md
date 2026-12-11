@@ -1330,6 +1330,37 @@ gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlin
 
 確かめたこと: `veryl check` は警告 0 (rc 0)、`veryl build` は成功。`test_w2_linux_n1` 24,352,729 cycles (手順 10 の 24,453,209 は `9ed87f8c` で作り直す前の image のもの)、`test_w2_hvlinux_n1` 15,319,190 cycles (変わらず)、`test_w2_linux_axi_n1` pass (25,884,904 cycles)、`test_w2_litmus_n2` pass (822,328 cycles、`--test test_w2_litmus` で選ばれるのはこの 1 本)、`test_w2_rv64ui` 108 本 pass。どれも fell_back 0。
 
+#### 手順 12 の結果 (2026-12-11)
+
+全ゲートを新しい名前で回し、基準を取り直した。どれも fell_back 0。`@@...@@` は測定中の値で、後で埋める。
+
+| 試験 | cycles |
+|---|---|
+| test_w2_linux_n1 | 24,352,729 (spike の cosim `test_cosim_w2_linux_n1` は mismatch 0、同じ cycles) |
+| test_w2_linux_n2 | 32,042,121 (cosim の W2 N=2 は mismatch 0、同じ cycles) |
+| test_w2_linux_n4 | @@W2_N4@@ |
+| test_w2_linux_ioload_n4 | @@W2_IOLOAD_N4@@ |
+| test_w4_linux_n1 | 20,722,734 |
+| test_w4_linux_n2 | @@W4_N2@@ |
+| test_w4_linux_n4 | @@W4_N4@@ |
+| test_w2_linux_axi_n1 (AXI の REORDER) | 25,884,904 |
+| test_w2_linux_uboot_n1 (OpenSBI → U-Boot 2026.10 → Linux、1 回だけ、ゲートではない) | 31,398,871 |
+| test_w2_hvlinux_n1 / test_w4_hvlinux_n1 | 15,319,190 (ゲストの CBO は 2,048 回) / 13,759,455 |
+| test_w2_litmus_n4 / test_w4_litmus_n4 | 4,340,781 / 4,299,521 |
+| test_w2_litmus_ioload_n4 | 4,419,879 |
+| linux_io (IOMMU と dmatest、OpenSBI 経由) | W2 N=1 30,456,102、W2 N=2 28,685,839、W4 N=1 23,885,993、W4 N=2 23,320,120 |
+
+既定の suite は約 930 本 (ignore でないもの)。Verilator のラッパーは `sim/verilator/tb_w{2,4}_linux_n{2,4}.sv` と `tb_w{2,4}_litmus_n4.sv` で、N=4 は `-O1 -j 2`。cycle 数は native と同じで、NBA の照合でありゲートではない。
+
+決定:
+
+- N=4 の Verilator の実行は M5 の完了を止めない。native の N=4 との cycle 数の一致は後で確かめる (2026-12-11 ユーザ)。
+- `test/linux/init/init.c` の `/init` の出力の文字列 `71s init:` は旧名のまま残す。変えると image が変わるため。次にカーネルの版を上げるときに直す。
+- `boot_soc_harness` のイメージの確認 (`$assert`) は Verilator が受け付けないので `#[ifndef(VERILATOR)]` で外した (`8ba334dd`)。
+- U-Boot の image は V ありのカーネルで作り直した (`74dffad8`)。
+
+文書: book (`running-linux`、`verification`、`performance`、`soc-integration`、`contributing`、`getting-started`、`introduction`) を新しい試験、image、地図、ラッパーの名前に書き直し、5.15、PLIC の起動、golden lockstep の起動の記述を外した。`book/po/ja.po` は変わった 137 の msgid を訳し直した。CLAUDE.md の回帰の手順 (suite、litmus N=4、linux N=1/N=2 と spike の cosim、linux N=4、hvlinux、I/O) と Verilator の表、README を直した。`book/build.sh check` は警告なし、リンク切れ 0。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
