@@ -320,14 +320,15 @@ The reference tables are in `tb/tb_platform_pkg.veryl`:
 
 | Table | Content |
 |---|---|
-| `MAP_BOOT_AIA` | Boot ROM, 32 MiB of DRAM and the AIA devices: for Linux on the default SoC |
-| `MAP_BOOT` | The same with the PLIC devices only: for Linux with `IRQ_ARCH` set to `PLIC` |
+| `MAP_HV` | Boot ROM, 32 MiB of DRAM and the AIA devices: for the guest boot under the hypervisor |
+| `MAP_LINUX` | `MAP_HV` with the RERI banks: for the Linux boots on the default SoC |
+| `MAP_BOOT` | Boot ROM, 32 MiB of DRAM and the PLIC devices only |
 | `MAP_AIA` | No ROM, 4 MiB of DRAM and the AIA devices: for the bare-metal tests |
 | `MAP_ARCH` | The same with the PLIC devices only |
 | `MAP_EXT` | `MAP_ARCH` with a 1 GiB `EXT` region at `0x4000_0000` |
 | `MAP_AIA_DMA`, `MAP_AIA_IOMMU` | `MAP_AIA` with the DMA engine's pages, and also the IOMMU's page |
-| `MAP_BOOT_AIA_IOMMU` | `MAP_BOOT_AIA` with the DMA engine's and the IOMMU's pages: for the Linux image that uses them |
-| `MAP_BOOT_64M` | `MAP_BOOT` with 64 MiB of DRAM |
+| `MAP_LINUX_IO` | `MAP_HV` with the DMA engine's and the IOMMU's pages: for the Linux image that uses them |
+| `MAP_LINUX_64M` | `MAP_LINUX` with 64 MiB of DRAM |
 
 Copy one and change the sizes to match your memory, and add `EXT` regions for
 the devices behind the external MMIO port. The device windows (CLINT at
@@ -388,8 +389,7 @@ supervisor software and external interrupt bits only. With `GEILEN` 1 or more,
 
 With `PLIC`, the PLIC produces the machine and supervisor external interrupt of
 each hart, and the AIA CSRs do not exist (they raise an illegal-instruction
-exception). This is the platform that the Linux 5.15 device tree
-describes.
+exception).
 
 `MTIME_SRC` selects what advances `mtime`:
 
@@ -540,22 +540,25 @@ with the driver in `test/linux/drivers/heliodor-dma.c`; see
 
 Every hart comes out of reset in machine mode at `RESET_PC` with the machine
 CSRs at their reset values. Several of those values are restrictive, so firmware
-that hands control to supervisor mode has to set up the following first. The
-Linux boot firmware in `test/linux/fw/linux_boot_fw.S` is a working reference.
+that hands control to supervisor mode has to set up the following first.
+OpenSBI v1.9 (generic platform) does all of it from the device tree, with the
+short ROM pre-stage `test/linux/fw/opensbi_prestage.S` for Smrnmi (see
+[Running Linux](running-linux.md)). `test/hv/hvfw.S`, the firmware of the
+hypervisor boot, is a minimal hand-written example.
 
 | What | Why |
 |---|---|
-| PMP: at least one entry that covers the memory supervisor software uses | A supervisor or user access that matches no PMP entry faults, and `pmpcfg` resets to 0. The reference firmware writes `pmpaddr0 = -1` and `pmpcfg0 = 0x1f` (NAPOT, read, write, execute: the whole address space) on every hart, including a hart that is restarted later. Machine mode is not affected. |
+| PMP: at least one entry that covers the memory supervisor software uses | A supervisor or user access that matches no PMP entry faults, and `pmpcfg` resets to 0. Program it on every hart, including a hart that is restarted later. `hvfw.S` writes `pmpaddr0 = -1` and `pmpcfg0 = 0x1f` (NAPOT, read, write, execute: the whole address space). Machine mode is not affected. |
 | `mstateen0` | It resets to 0. Bit 63 (`SE0`) and bit 62 (`ENVCFG`) have to be set for supervisor mode to reach `senvcfg`, and for a hypervisor to reach `henvcfg`. With `AIA`, set bit 60 (`CSRIND`), bit 59 (`AIA`) and bit 58 (`IMSIC`) as well, so that supervisor mode reaches `siselect`/`sireg`, `stopi` and `stopei`; a hypervisor that gives a guest an interrupt file sets the same bits in `hstateen0`. |
-| APLIC delegation (`AIA`) | Every source starts in the machine domain, inactive. To hand the sources to a supervisor-mode operating system, write `sourcecfg[i] = 0x400` (`D` = 1) in the machine domain for each source `i`; the reference firmware, built with `-DAIA`, does this for sources 1 to 31 on hart 0. The MSI addresses need no setup. |
+| APLIC delegation (`AIA`) | Every source starts in the machine domain, inactive. To hand the sources to a supervisor-mode operating system, write `sourcecfg[i] = 0x400` (`D` = 1) in the machine domain for each source `i`; OpenSBI does this from the `riscv,delegation` property of the machine-domain node in the device tree. The MSI addresses need no setup. |
 | `menvcfg` | It resets to 0, which leaves `Sstc` (`STCE`, bit 63), `Svpbmt` (`PBMTE`, bit 62) and `Svadu` (`ADUE`, bit 61) off. `CBZE` (bit 7), `CBCFE` (bit 6) and `CBIE` (bits 5:4) enable `cbo.zero`, `cbo.clean` and `cbo.inval` below machine mode. Set only what the supervisor software uses: with `STCE` set, `mip.STIP` is driven by `stimecmp` and no longer by the firmware's SBI timer. |
 | `mcounteren` | Set the bits for the counters (`cycle`, `time`, `instret`) that supervisor software reads. |
 | Trap delegation | `medeleg` and `mideleg` select which traps go to supervisor mode. |
-| Smrnmi (`RNMI_EN`) | Clear `mstatus.MDT` (bit 42) and set `mnstatus.NMIE` (CSR `0x744`, bit 3) on every hart before anything can trap: until then no interrupt is taken and a trap into machine mode does not reach `mtvec`. Put an RNMI handler at `RNMI_IRQ_VEC` and one at `RNMI_EXC_VEC`; the reference firmware, built with `-DRNMI`, does all of this. |
+| Smrnmi (`RNMI_EN`) | Clear `mstatus.MDT` (bit 42) and set `mnstatus.NMIE` (CSR `0x744`, bit 3) on every hart before anything can trap: until then no interrupt is taken and a trap into machine mode does not reach `mtvec`. Put an RNMI handler at `RNMI_IRQ_VEC` and one at `RNMI_EXC_VEC`; the ROM pre-stage does all of this before it jumps to OpenSBI. |
 
 The `time` CSR reads the CLINT `mtime`; see
 [Time and interrupts](#time-and-interrupts). The device trees
-`test/linux/dts/heliodor_71s*.dts` describe the `AIA` platform to OpenSBI and
+`test/linux/dts/linux_n*.dts` describe the `AIA` platform to OpenSBI and
 Linux 7.1: the IMSIC machine and supervisor files (`riscv,imsics`; the
 supervisor files have 255 identities and one guest index bit) and the APLIC
 machine domain, which delegates every source to the supervisor domain
@@ -572,8 +575,8 @@ port, and the observation outputs left open:
 inst u_soc: heliodor_soc_smp #(
     N_HARTS    : 4                                ,
     CORE       : soc_pkg::CoreSel::W2             ,
-    PMA_N      : tb_platform_pkg::MAP_BOOT_AIA_N  ,
-    PMA_REGIONS: tb_platform_pkg::MAP_BOOT_AIA    ,
+    PMA_N      : tb_platform_pkg::MAP_LINUX_N     ,
+    PMA_REGIONS: tb_platform_pkg::MAP_LINUX       ,
 ) (
     clk                               ,
     rst                               ,
@@ -602,8 +605,9 @@ inst u_soc: heliodor_soc_smp #(
 
 `tb/boot_soc_harness.veryl` is a complete, working integration: the SoC with an
 AXI4 slave model holding DRAM and ROM and a slave model on the external MMIO
-port, used by the Linux boot tests. It takes `IRQ_ARCH` with `PLIC` as its
-default, because most of the prebuilt Linux images describe a PLIC. It builds
+port, used by the Linux boot tests. Its defaults for `IRQ_ARCH` (`PLIC`), the
+PMA table (`MAP_BOOT`) and `RNMI_EN` (off) are those of the bare-metal tests
+that use it; the Linux boots set `AIA`, their PMA table and `RNMI_EN`. It builds
 the SoC's default I/O path and can drive the I/O slave port with a scripted
 master (`IO_SCRIPT`) or with random background traffic (`IO_LOAD`, see
 [Verification](verification.md#long-tests)).

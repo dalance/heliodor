@@ -111,8 +111,8 @@ benchmarks, 1.219 over the 17 floating-point benchmarks and 1.150 over all 29.
 
 ## Linux boots and litmus
 
-Cycles to the SBI shutdown (`x3 == 0xAA`, or the power-off write of the
-OpenSBI boots) of the boots in
+Cycles to the SBI shutdown (the power-off write of OpenSBI, or `x3 == 0xAA` for
+the guest under the hypervisor) of the boots in
 [Running Linux](running-linux.md), and of the four-hart litmus run. Counts of the
 boots are reproducible to the cycle for a given source tree, but they move by tens
 of thousands of cycles whenever the memory system or the firmware changes by a few
@@ -122,33 +122,26 @@ at the default time base).
 
 | Test | Harts | 2-wide | 4-wide |
 |---|---|---|---|
-| Linux 5.15 | 1 | 10,244,783 | 8,742,097 |
-| Linux 5.15 | 2 | 13,793,079 | 12,171,147 |
-| Linux 5.15 | 4 | 18,883,732 | 16,862,517 |
-| Linux 7.1 | 1 | 14,617,252 | 12,554,544 |
-| Linux 7.1 | 2 | 26,151,337 | 32,409,829 |
-| Linux 7.1 with vector | 1 | 15,904,089 | 13,530,206 |
-| Linux 7.1 with the IOMMU and `dmatest` | 1 | 22,448,648 | 18,532,323 |
-| Linux 7.1 with the IOMMU and `dmatest` | 2 | 29,716,715 | 35,952,954 |
-| Linux 7.1 on AIA through OpenSBI | 1 | 24,141,700 | 20,603,500 |
-| Linux 7.1 on AIA through OpenSBI | 2 | 31,843,540 | 28,617,293 |
-| Linux 7.1 on AIA through OpenSBI and U-Boot | 1 | 31,055,182 | |
-| Guest Linux under the hypervisor | 1 | 14,186,311 | 12,167,835 |
-| Guest Linux under the hypervisor, on AIA | 1 | 14,821,653 | 12,656,678 |
+| Linux | 1 | 24,352,729 | 20,722,734 |
+| Linux | 2 | 32,042,121 | @@W4_N2@@ |
+| Linux | 4 | @@W2_N4@@ | @@W4_N4@@ |
+| Linux, AXI responses reordered | 1 | 25,884,904 | |
+| Linux with the IOMMU and `dmatest` | 1 | 30,456,102 | 23,885,993 |
+| Linux with the IOMMU and `dmatest` | 2 | 28,685,839 | 23,320,120 |
+| Linux through OpenSBI and U-Boot | 1 | 31,398,871 | |
+| Guest Linux under the hypervisor | 1 | 15,319,190 | 13,759,455 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
 | RVWMO litmus battery under DMA load | 4 | 4,419,879 | |
-| Linux 5.15 under DMA load | 4 | 20,691,749 | |
+| Linux under DMA load | 4 | @@W2_IOLOAD_N4@@ | |
 
-The 4-wide core is faster on the single-hart boots. On the 7.1 two-hart
-boots it takes more cycles than the 2-wide core. A boot is a poor measure of
-throughput, because kernel waits tied to `mtime` and the timing of the other hart
-move the count; the benchmarks above are the measure.
+All the Linux boots run Linux 7.1 through OpenSBI v1.9. A boot is a poor
+measure of throughput, because kernel waits tied to `mtime` and the timing of
+the other harts move the count; the benchmarks above are the measure.
 
 ### Simulation speed
 
 The Veryl simulator with the default `cc` backend runs the 2-wide core at roughly
-35,000 cycles per second on one hart and 4,200 on four harts, so the one-hart 5.15
-boot takes about 7 minutes and the four-hart boot about 75 minutes. The 4-wide
+35,000 cycles per second on one hart and 4,200 on four harts. The 4-wide
 core is slower. Speeds depend on the machine.
 
 ## Area

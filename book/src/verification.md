@@ -21,11 +21,13 @@ column says otherwise; [Performance](performance.md) has the full set.
 The testbench harnesses watch the core only through its observation ports (see
 [Architecture](architecture.md#observation-ports)). A test passes when
 
-- the program reports success: `tohost` is 1 for a bare-metal test, and `x3` is
-  `0xAA` at the SBI shutdown for a Linux boot;
+- the program reports success: `tohost` is 1 for a bare-metal test, a Linux
+  boot through OpenSBI writes 1 to its test register at the SBI shutdown, and
+  the guest boot under the hypervisor leaves `x3` at `0xAA`;
 - every invariant-checker flag (`o_chk`, from the `chk_*` modules) is zero and the
   AXI error flags are zero;
-- where the test runs in lockstep, every retire record agrees with the reference.
+- where the test runs in lockstep or under co-simulation, every retire record
+  agrees with the reference.
 
 The checkers and the retire records exist only when `HELIODOR_CHK` and
 `HELIODOR_OBS` are defined; `veryl test` defines both. Every instruction that
@@ -53,43 +55,39 @@ Most 2-wide arch tests also run in lockstep against golden traces: retire
 streams recorded from the previous generation of the core, which was verified
 independently. A test fails at the first record that differs.
 
-A full run is about 870 tests and takes well under an hour on a quiet machine. It
+A full run is about 930 tests and takes well under an hour on a quiet machine. It
 needs no cross toolchain, because the hex images are committed, but it does need
 the spike component to be buildable (see [Getting started](getting-started.md)).
 
 ## Long tests {#long-tests}
 
 These tests are marked `#[ignore]`, so `veryl test` skips them. Run each one with
-`veryl test --ignored --test <name>`. The `test_soc_*` tests run the default
-(2-wide) core. [Contributing](contributing.md#which-tests-to-run) says which of
-them to run for which change.
+`veryl test --ignored --test <name>`. Their names give the core (`w2` or `w4`),
+the target and the number of harts. [Contributing](contributing.md#which-tests-to-run)
+says which of them to run for which change.
 
-| Test | Expected | Time | What it catches |
-|---|---|---|---|
-| `test_litmus_4hart` | pass, 4,340,781 cycles | about 40 min | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
-| `test_soc_linux_boot` | pass, 10,244,783 cycles | about 7 min | Errors in a real operating-system boot on one hart |
-| `test_w2_linux_boot_lockstep` | pass, 10,244,837 cycles | about 7 min | Any difference in the retired instructions of a whole 1-hart boot, against the golden trace |
-| `test_soc_smp_linux_boot_2hart` | pass, 13,793,079 cycles | about 30 min | Errors that appear only with more than one hart |
-| `test_soc_smp_linux_boot_4hart` | pass, 18,883,732 cycles | about 3 h | Livelocks and races that no smaller test shows |
-| `test_soc_hvlinux` | pass, 14,186,311 cycles | about 10 min | Errors in the two-stage (hypervisor) MMU under load |
-| `test_soc_71s_smp_linux_boot_2hart` | pass, 31,843,540 cycles | about 1 h | Errors in the AIA interrupt path (the APLIC, the IMSIC files and their CSRs, inter-processor MSIs) and in what OpenSBI uses (PMP with Smepmp, HSM stop and start, the PMU counters, Zkr) under OpenSBI and Linux 7.1 on two harts |
-| `test_soc_hvlinux_aia` | pass, 14,821,653 cycles | about 10 min | Errors in a guest interrupt file, with the guest Linux taking its interrupts from it |
-| `test_soc_71io_linux_boot` | pass, 22,448,648 cycles | about 10 min | Errors in the IOMMU and the DMA engine under Linux 7.1: the `riscv-iommu` driver translates the DMA of `dmatest` |
-| `test_soc_71io_smp_linux_boot_2hart` | pass, 29,716,715 cycles | about 1 h | The same on two harts |
-| `test_litmus_4hart_ioload` | pass, 4,419,879 cycles | about 30 min | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
-| `test_soc_smp_linux_boot_4hart_ioload` | pass, 20,691,749 cycles | about 3 h | The four-hart boot with the same DMA load |
+| Test | Expected | What it catches |
+|---|---|---|
+| `test_w2_litmus_n4` | pass, 4,340,781 cycles | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
+| `test_w2_linux_n1` | pass, 24,352,729 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, and RERI error reporting |
+| `test_cosim_w2_linux_n1` | pass, the same cycles, no difference | Any difference in the retired instructions of the whole boot, against spike |
+| `test_w2_linux_n2` | pass, 32,042,121 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start |
+| `test_cosim_w2_linux_n2` | pass, the same cycles, no difference | The same comparison with spike on two harts |
+| `test_w2_linux_n4` | pass, @@W2_N4@@ cycles | Livelocks and races that no smaller test shows |
+| `test_w2_hvlinux_n1` | pass, 15,319,190 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
+| `test_w2_linux_axi_n1` | pass, 25,884,904 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
+| `test_w2_linux_io_n1` | pass, 30,456,102 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
+| `test_w2_linux_io_n2` | pass, 28,685,839 cycles | The same on two harts |
+| `test_w2_litmus_ioload_n4` | pass, 4,419,879 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
+| `test_w2_linux_ioload_n4` | pass, @@W2_IOLOAD_N4@@ cycles | The four-hart boot with the same DMA load |
 
-The boots above other than the AIA and `71io` ones build the SoC with the PLIC,
-because their images describe a PLIC and the golden trace comes from a core
-without AIA. All of them build the SoC's default I/O path; only the `71io` boots
-and the `ioload` tests put traffic on it.
-`test_soc_hvlinux` needs `test/hv/hv_dram.hex`, and `test_soc_hvlinux_aia`
-needs `test/hv/hv_dram_aia.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
-The 4-wide counterparts are `test_w4_litmus_4hart`, `test_w4_linux_boot`,
-`test_w4_smp_linux_boot_2hart`, `test_w4_smp_linux_boot_4hart`,
-`test_w4_hvlinux`, `test_w4_71s_smp_linux_boot_2hart`,
-`test_w4_hvlinux_aia`, `test_w4_71io_linux_boot` and
-`test_w4_71io_smp_linux_boot_2hart`.
+All of them build the SoC's default I/O path; only the `io` boots and the
+`ioload` tests put traffic on it. `test_w2_hvlinux_n1` needs
+`test/hv/hv_dram.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
+The 4-wide counterparts replace `w2` by `w4`: `test_w4_litmus_n4`,
+`test_w4_linux_n1`, `test_w4_linux_n2`, `test_w4_linux_n4`,
+`test_cosim_w4_linux_n1`, `test_cosim_w4_linux_n2`, `test_w4_hvlinux_n1`,
+`test_w4_linux_io_n1` and `test_w4_linux_io_n2`.
 
 The `ioload` tests drive the I/O slave port with `tb/io_load_master.veryl`.
 After filling a 64 KiB write region that the software never touches (above the
@@ -185,8 +183,8 @@ with fences, address dependencies and acquire/release, store buffering, coherenc
 an LR/SC lock test, and IRIW on four harts. Each test runs thousands of iterations
 framed by a barrier, with random jitter so that the harts overlap at varying
 offsets. The program writes a histogram and `tohost`: 1 means no forbidden outcome
-was seen. The two-hart battery is part of `veryl test`
-(`test_w2_litmus_2hart`); the four-hart one is a [long test](#long-tests).
+was seen. A short two-hart battery is part of `veryl test`
+(`test_w2_litmus_n2`); the four-hart one is a [long test](#long-tests).
 
 `test/glt/run_glt.py` runs the official RISC-V litmus tests
 (`litmus-tests-riscv`) against the herd7 model with `riscv.cat`. It converts the
@@ -203,11 +201,11 @@ python3 test/glt/run_glt.py run --core w2 --harts 2             # the default se
 
 ## Linux and hypervisor boots {#linux-and-hypervisor-boots}
 
-The boots are the largest tests: unmodified Linux 5.15 and 7.1 on one, two and
-four harts, a 7.1 kernel built with vector support whose `/init` runs a vector
-self-test, a 7.1 kernel on the AIA interrupt controllers, a 7.1 kernel that runs
-`dmatest` on the DMA engine through the IOMMU, and a guest Linux under
-the bundled hypervisor, with and without a guest interrupt file. They are described in
+The boots are the largest tests: unmodified Linux 7.1 through OpenSBI on one,
+two and four harts, on the AIA interrupt controllers, with a kernel built with
+vector support whose `/init` runs a vector self-test; a kernel with the
+drivers of the DMA engine and the IOMMU, running `dmatest` through the IOMMU; and a guest Linux under the bundled hypervisor, taking its interrupts
+from a guest interrupt file. They are described in
 [Running Linux](running-linux.md). A boot runs thousands of instructions through
 every part of the system, so it finds the bugs that the directed tests do not.
 
@@ -219,7 +217,9 @@ with the spike instruction-set simulator. This is online: a Veryl component
 each interrupt the core takes, and reports the first difference. With several
 harts it runs one spike hart per core over a shared memory and feeds the values of
 reads that may observe another hart from the core, since the retire order is not
-the coherence order.
+the coherence order. The one-hart and two-hart Linux boots run under
+co-simulation as well (`test_cosim_w2_linux_n1` and `test_cosim_w2_linux_n2`),
+from the first instruction of the boot ROM to the shutdown.
 
 spike is not fetched by default. `toolchain/fetch.sh spike` builds the pinned
 version, and `veryl build` and `veryl test` need it because `Veryl.toml` declares
@@ -229,7 +229,8 @@ the component (set `SPIKE_HOME` to use a spike build elsewhere).
 toolchain/fetch.sh spike
 python3 test/gates/run_gc.py --core w2                         # the riscv-tests and directed lists
 python3 test/gates/run_act.py --core w2 --cosim                # every ACT4 test
-veryl test --ignored --test test_cosim_spike_rv64ui_add   # one cosim testbench
+veryl test --ignored --test test_cosim_w2_rv64ui_add        # one cosim testbench
+veryl test --ignored --test test_cosim_w2_linux_n1          # the one-hart Linux boot
 ```
 
 The `tb/rvfi_adapter.veryl` module presents the same records as RISC-V Formal

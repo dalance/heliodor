@@ -133,16 +133,16 @@ useful cross-check of the Veryl simulator.
 
 ```bash
 veryl build
-verilator --binary --top-module tb_soc_linux_boot_w2 -f heliodor.f \
-          sim/verilator/tb_soc_linux_boot_w2.sv \
+verilator --binary --top-module tb_w2_linux_n2 -f heliodor.f \
+          sim/verilator/tb_w2_linux_n2.sv \
           +define+HELIODOR_CHK+HELIODOR_OBS \
           --timing -Wno-fatal -O3 -j 4 \
-          --Mdir sim/verilator/build_n1_w2 -o tb_soc_linux_boot_w2
-sim/verilator/build_n1_w2/tb_soc_linux_boot_w2
+          --Mdir sim/verilator/build_w2_linux_n2 -o tb_w2_linux_n2
+sim/verilator/build_w2_linux_n2/tb_w2_linux_n2
 ```
 
-The build takes about a minute, and the run (the 5.15 boot on one hart) takes
-about 35 minutes and ends with `W2 N=1 LINUX BOOT PASSED on Verilator`.
+The run boots Linux on two harts and ends with
+`W2 LINUX(N=2) BOOT PASSED on Verilator (SBI shutdown store)`.
 
 The two defines are required. The harnesses detect the end of a test from the
 core's retire records, and the records, like the invariant checkers, exist only in
