@@ -45,6 +45,6 @@ dump-hv: hv.elf
 	$(OBJDUMP) -d $<
 
 clean:
-	rm -f *.elf *.bin *.hex
+	rm -f *.elf *.bin *.dtb hv_dram.hex
 
 .PHONY: all clean dump-hv
