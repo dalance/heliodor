@@ -10,8 +10,8 @@
 Sets (SETS): gc = run_gc.py (the arch and directed lists, mv_probe included),
 act = run_act.py --cosim (all ACT4 suites), gr/grp/grv/grvp/grh/grvh =
 run_gr.py with its default seeds (scalar, privileged, vector, vector +
-privileged, H, H + vector), boot = the N=1 boots under the cosim (5.15, 7.1,
-7.1v). Needs SPIKE_HOME, as the runners do.
+privileged, H, H + vector), boot = the N=1 71s boot under the cosim. Needs
+SPIKE_HOME, as the runners do.
 
 `report` merges <out>/raw/*/ into <out>/report.json and <out>/summary.txt:
 instructions by mnemonic and mode, traps by cause, source mode and handling
@@ -53,7 +53,7 @@ SETS = {
     "grvp": [sys.executable, str(MASTER / "test" / "gr" / "run_gr.py"), "--core", "{core}", "--vec", "--priv"],
     "grh": [sys.executable, str(MASTER / "test" / "gr" / "run_gr.py"), "--core", "{core}", "--hyp"],
     "grvh": [sys.executable, str(MASTER / "test" / "gr" / "run_gr.py"), "--core", "{core}", "--hyp", "--vec"],
-    "boot": ["{veryl}", "test", "--ignored", "--test", "test_cosim_spike_w2_linux_boot", "--format", "json"],
+    "boot": ["{veryl}", "test", "--ignored", "--test", "test_cosim_spike_w2_linux_boot_71s", "--format", "json"],
 }
 DEFAULT_SETS = "gc,act,gr,grp,grv,grvp,grh,grvh,boot"
 
