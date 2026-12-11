@@ -65,14 +65,44 @@ setup は MEN、WEN が 0.47 ns、REN 0.27 ns、ADDR、DIN、BM は負 (typ)。
 - `vexec` → `vrf_wd` (VU の `i_exec` → `o_vd_data`): 構造上の false path。合成前の RTL では `o_vd_data` は `i_exec` に依存せず、合成後のネットリストにだけ依存が現れる (techmap か abc の前後、段は未特定)。STA は through `vexec` を除いて測り直した。SDC には入れていない。
 - D-cache の経路が通る `hpm_ev[4]`: 偽の依存ではない。`hpm_ev[4]` は `perf.dc.accept` (`heliodor_core.veryl`) で、D-cache の各ポートの受け付け `a_v` の OR である (`dcache.veryl` の `o_perf.accept`)。`a_v` は RFO の判定とストアの経路でも使われ、合成で共有された OR のノードにこの名前が付いただけである。カウンタ側は csr で登録してから数えるので、そちらへの経路は無い。
 
-### 3.4 元の commit からの差分
+### 3.4 経路の分類 (P0、orfs7 の集計)
+
+slack < +2 ns (データ経路が約 28 ns 超) の終点は、2 つの円錐にまとまる。他のユニットはここに入らない。
+
+**VU の円錐** (始点は全て `u_vu/h_instr`、VU のヘッド命令):
+
+| 終点 | 本数 | 最悪 slack | 論理 / buffer |
+|---|---|---|---|
+| `u_vrf/vrf` | 3,469 | −1.77 | 98 段 15.3 ns / 131 段 16.0 ns |
+| `u_vum/o_exc_tval`、`va_q` | 47 | −0.23 | 123 段 17.9 ns / 75 段 11.9 ns |
+| `u_vu/va_mu_q` | 1 | +1.88 | |
+
+1 サイクルの仕事は、ヘッド命令のデコード → 要素の演算と 11 段の `o_vd_data` の mux → VRF の書き込み (または `u_vum` のアドレスと例外値) である。VRF の経路には、配置の修正で入った fanout 1〜2 の buffer が約 50 µm の範囲に 52 段 (3.55 ns) 連続して入っている。配線の距離では説明できないので、ツールの挙動として別に見る。
+
+**LSU の円錐** (始点はほぼ全て `u_csr` の `debug_mode` の FF):
+
+経由は `u_csr` → `xlate_ctx` 相当の結線 → `mem_pipe` → DTLB → `mem_pipe` → PMP → D-cache の受け付け (`a_v`) → タグ比較 → `u_dc/u_data` のバンク。SB や atomic へは、タグ比較の後で分かれる。
+
+| 終点 | 本数 | 最悪 slack |
+|---|---|---|
+| D-cache のバンク (`wb_d` 164、`pwa` 57、`fwd_d` 69、`fwd_q` 110、`wb_m` 277、他) | 684 | −1.77 |
+| SB (`e_data` 4,096、`e_line` 272、`e_strb` 512、`e_wrap` 8、`tail_q`) | 4,889 | +0.56 |
+| atomic (`bo_cnt_q`、`bo_exp_q`、`o_wdata`、`res_q`、`out_q`、`ph_q`) | 249 | +1.41 |
+| 2 本の walker (`w_wr_q`、`w_clean_q`) | 3 | +1.55 |
+| 出力 `o_probe_ack` (始点 `u_sb/e_line`)、`o_dmem_wstrb` (始点 MSHR) | 65 | +0.08 |
+
+論理は 54〜83 段 (14〜18 ns)、buffer は 49〜60 段 (11〜16 ns)。1 サイクルの仕事は、特権と仮想化の状態から有効な翻訳の文脈を作り、DTLB を引き、PMP と PMA を検査し、D-cache が受け付け、タグを比較し、RFO を判定して、データバンクへ書く (または SB のエントリを更新する) ところまでである。`mem_pipe` の m1 (翻訳) と m2 (要求) が同じサイクルにあること (Phase 16 P5a の VIPT) と、ストアの書き込みの判定がタグ比較と同じサイクルにあることの 2 つが重なっている。
+
+この 2 つの円錐の外の分布 (データ経路が 10〜25 ns の終点) は heliodor2 に集計を依頼している。P1 の目標を選ぶにはそれが要る。
+
+### 3.5 元の commit からの差分
 
 `de2e9560` から master までのコアの変更は Phase 17 の M1〜M5 である。P0 の手順 3 で、分類した経路に触れるかを確かめる。
 
 - 1 サイクルの経路に入りうるもの: ALU の Zbkb、Zbkx、Zknh (`d7f8aa34`)、`pmp_check` の Smepmp (`f2016cc0`、D-cache の背骨の PMP)、L1D の SECDED と毒 (`1c2757b0`、`ECC_EN` 0 では畳まれる)、AIA の CSR と IMSIC のファイル、Smrnmi、Smdbltrp (trap と CSR)、ライン補充のバスエラー (`146eeb61`)。
 - コアの外 (今回の範囲外): AIA、I/O 経路、IOMMU、RERI、L2 の ECC。
 
-### 3.5 その他
+### 3.6 その他
 
 - 段ごとのレイテンシ自体は普通か浅い (ALU 1、MUL 2、FMA 3、LD_LAT 3、I-cache 1)。長いのは段の数ではなく、1 サイクルに入っている仕事である。
 - Vivado (`core_w2`、10 ns の制約、合成後) では Phase 16 §14 の後の最悪が 10.14 ns (bypass → FMA の第 1 段)。FPGA の LUT の段数と配線は ASIC の FO4 と比べられないので、Vivado は回帰の早い確認にだけ使う。
@@ -91,7 +121,7 @@ setup は MEN、WEN が 0.47 ns、REN 0.27 ns、ADDR、DIN、BM は負 (typ)。
 
 配置後まで流すと 1 日以上かかり、その間は進めない。そこで heliodor2 が持っている既存の ORFS の結果 (master `de2e9560`、Phase 17 M1 の前) から始める (2026-12-12、ユーザ)。その後の変更は主に Phase 17 の周辺機構 (AIA、I/O、RAS) で、コアのパイプラインの段の構成はほぼ変わっていない。そのため、どこを組み直すかを決めるにはこの結果で足りる。
 
-1. heliodor2 から既存の結果を受け取る (§3.1〜§3.3 は受け取り済み)。残りは、slack < +2 ns の終点のユニット別の集計と、最悪 16 本の経路の中身。
+1. heliodor2 から既存の結果を受け取る (§3.1〜§3.4 は受け取り済み)。残りは、2 つの円錐の外の終点の分布 (データ経路が 10〜25 ns のもの)。
 2. 負の終点を、始点と終点のユニット、1 サイクルに入っている仕事 (例: 「デコード + mux 11 段 + VRF 書き込み」)、論理の FO4、配線の FO4 で分類する。
 3. 結果の commit と現行 master の差分のうち、分類した経路に触れるもの (Phase 17 の CSR、PMP、Smepmp、RAS の検査など) を確認し、新しく長くなった経路が無いか RTL と Vivado で見る。
 4. 構造上の false path (上の `vexec` → `vrf_wd` など) を FF 挿入テストで確かめ、本物と分ける。
