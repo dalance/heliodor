@@ -169,6 +169,7 @@ module {mod} {{
         clk,
         rec: {{{rec}}},
         irq: {{{irq}}},
+        msi: h.msi_obs,
     );
     initial {{
         rst.assert(clk);
@@ -233,6 +234,7 @@ module {mod} {{
         rec2: h.retire[2],
         rec3: h.retire[3],
         irq : h.irq_evt[0],
+        msi : 1'b0,
     );
     initial {{
         rst.assert(clk);

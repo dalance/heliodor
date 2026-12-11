@@ -312,6 +312,8 @@ const STEP_NO_MISALIGNED: u64 = 2;
 /// Width of retire_pkg::IrqEvent {valid, nmi, cause<6>, epc<64>, order<64>},
 /// valid on top.
 const IRQ_W: u32 = 136;
+/// soc_pkg::MsiObs.
+const MSI_W: u32 = 52;
 
 /// An interrupt the DUT took.
 #[derive(Clone, Copy)]
@@ -436,6 +438,10 @@ struct Engine {
     dram_size: u64,
     /// The AIA map: stores to an IMSIC window are MSIs to spike's files.
     aia: bool,
+    /// The msi port carries the MSIs the DUT's files receive, from stores
+    /// and from the APLIC alike; stores then pend nothing themselves.
+    msi_tap: bool,
+    msis: u64,
     /// Coverage: traps by source mode, level and cause; mode changes.
     cov: std::collections::BTreeMap<String, u64>,
     /// Functional coverage keys (HELIODOR_COV_DIR).
@@ -478,7 +484,7 @@ impl Engine {
         let map = p.map.clone().unwrap_or("arch".into());
         let (regions, reset_pc) = platform::memory_map(&map)?;
         self.dram_size = regions[0].size;
-        self.aia = map == "aia";
+        self.aia = map == "aia" || map == "boot_aia_ras";
         let hr: Vec<HcRegion> = regions
             .iter()
             .map(|g| HcRegion { base: g.base, size: g.size, kind: g.device as u64 })
@@ -557,8 +563,8 @@ impl Engine {
         self.fcov = cov::Cov::new(&stem.unwrap_or_default());
         self.vlen = vlenb * 8;
         if let Some(rom) = p.rom_hex.clone() {
-            if map != "boot" {
-                bail!("ROM_HEX needs MAP = \"boot\"");
+            if map != "boot" && map != "boot_aia_ras" {
+                bail!("ROM_HEX needs MAP = \"boot\" or \"boot_aia_ras\"");
             }
             self.load_hex(ctx, &rom, 1, regions[1].size)?;
         }
@@ -641,6 +647,22 @@ impl Engine {
         }
         let id = (wdata >> (8 * (pa & 7))) as u32;
         unsafe { hc_msi(self.spike.0, hart as u32, s_file, guest as u32, id) };
+    }
+
+    /// An MSI the DUT's file received this cycle (soc_pkg::MsiObs), pended in
+    /// spike's file after the cycle's records: the DUT's file registers it,
+    /// so no record of this cycle can have seen it.
+    fn msi_obs(&mut self, w: &[u64]) {
+        if bits(w, MSI_W - 1, 1) == 0 {
+            return;
+        }
+        let hart = bits(w, 39, 12);
+        if hart as usize >= self.harts.len() {
+            return;
+        }
+        let (s_file, guest, id) = (bits(w, 38, 1), bits(w, 32, 6), bits(w, 0, 32));
+        unsafe { hc_msi(self.spike.0, hart as u32, s_file as u32, guest as u32, id as u32) };
+        self.msis += 1;
     }
 
     /// `vs`: the handler runs with V = 1, so the interrupt went to VS. A VS
@@ -927,7 +949,7 @@ impl Engine {
         let pre = if self.fcov.on() { Some(self.cov_pre(t, insn)) } else { None };
         let mut s = HcStep::default();
         unsafe { hc_step(h, t, -1, &dm, &mut s, self.step_flags(r)) };
-        if self.aia && !dtrap && r.get(field!("mem_wmask")) != 0 {
+        if self.aia && !self.msi_tap && !dtrap && r.get(field!("mem_wmask")) != 0 {
             self.msi(paddr, r.get(field!("mem_wdata")));
         }
         if let Some(p) = pre {
@@ -1282,13 +1304,14 @@ impl Engine {
             String::new()
         };
         ctx.log(&format!(
-            "spike cosim: {} records and {} interrupts compared ({} source, {} CSR, {} vector, {} device values){}{}",
+            "spike cosim: {} records and {} interrupts compared ({} source, {} CSR, {} vector, {} device values, {} MSIs){}{}",
             self.compared,
             self.irqs,
             self.src_checked,
             self.csr_checked,
             self.vec_checked,
             self.dev_checked,
+            self.msis,
             smp,
             if self.at_tohost { ", stopped at the tohost store" } else { "" }
         ));
@@ -1327,13 +1350,17 @@ struct SpikeCosim {
     rec3: InputPort,
     /// retire_pkg::IrqEvent.
     irq: InputPort,
+    /// soc_pkg::MsiObs, or a 1-bit zero where the harness has no IMSIC
+    /// (stores to an IMSIC window of the AIA map are then the MSIs).
+    msi: InputPort,
     /// `$readmemh` image (32-bit words) loaded at PA 0x8000_0000.
     #[param(name = "HEX_FILE")]
     hex_file: Option<String>,
-    /// Firmware ROM image at PA 0 (MAP = "boot").
+    /// Firmware ROM image at PA 0 (MAP = "boot" or "boot_aia_ras").
     #[param(name = "ROM_HEX")]
     rom_hex: Option<String>,
-    /// Harness memory map: "arch" (default), "boot", "aia" or "ras".
+    /// Harness memory map: "arch" (default), "boot", "aia", "ras" or
+    /// "boot_aia_ras".
     #[param(name = "MAP")]
     map: Option<String>,
     /// UDB architecture configuration spike is built from.
@@ -1367,6 +1394,7 @@ impl SpikeCosim {
             rnmi: self.rnmi,
         };
         self.eng.init(ctx, &p, 1)?;
+        self.eng.msi_tap = msi_tap(self.msi)?;
         let w = self.rec0.width();
         if w != rec_width() {
             bail!("rec0 is {w} bits, RetireRec layout here is {}", rec_width());
@@ -1390,7 +1418,11 @@ impl SpikeCosim {
         recs.sort_by_key(|r| r.get(field!("order")));
         let mut iw = [0u64; 3];
         ctx.read_words(self.irq, &mut iw);
-        self.eng.hart_cycle(ctx, 0, irq_event(&iw, 0), &recs);
+        if self.eng.hart_cycle(ctx, 0, irq_event(&iw, 0), &recs) && self.eng.msi_tap {
+            let mut mw = [0u64; 1];
+            ctx.read_words(self.msi, &mut mw);
+            self.eng.msi_obs(&mw);
+        }
         Ok(())
     }
 
@@ -1412,13 +1444,16 @@ struct SpikeCosimSmp {
     /// Every hart's retire_pkg::IrqEvent, concatenated, hart 0 in the low
     /// bits. Its width sets the hart count.
     irq: InputPort,
+    /// See SpikeCosim's msi.
+    msi: InputPort,
     /// `$readmemh` image (32-bit words) loaded at PA 0x8000_0000.
     #[param(name = "HEX_FILE")]
     hex_file: Option<String>,
-    /// Firmware ROM image at PA 0 (MAP = "boot").
+    /// Firmware ROM image at PA 0 (MAP = "boot" or "boot_aia_ras").
     #[param(name = "ROM_HEX")]
     rom_hex: Option<String>,
-    /// Harness memory map: "arch" (default), "boot", "aia" or "ras".
+    /// Harness memory map: "arch" (default), "boot", "aia", "ras" or
+    /// "boot_aia_ras".
     #[param(name = "MAP")]
     map: Option<String>,
     /// UDB architecture configuration spike is built from.
@@ -1465,6 +1500,7 @@ impl SpikeCosimSmp {
             rnmi: self.rnmi,
         };
         self.eng.init(ctx, &p, harts as usize)?;
+        self.eng.msi_tap = msi_tap(self.msi)?;
         self.buf = vec![0; w.div_ceil(64) as usize];
         self.ibuf = vec![0; iw.div_ceil(64) as usize];
         Ok(())
@@ -1487,8 +1523,13 @@ impl SpikeCosimSmp {
             }
             recs.sort_by_key(|r| r.get(field!("order")));
             if !self.eng.hart_cycle(ctx, t, irq_event(&self.ibuf, t * IRQ_W), &recs) {
-                break;
+                return Ok(());
             }
+        }
+        if self.eng.msi_tap {
+            let mut mw = [0u64; 1];
+            ctx.read_words(self.msi, &mut mw);
+            self.eng.msi_obs(&mw);
         }
         Ok(())
     }
@@ -1496,6 +1537,15 @@ impl SpikeCosimSmp {
     fn on_finish(&mut self, ctx: &mut SimCtx) -> Result<()> {
         self.eng.finish(ctx);
         Ok(())
+    }
+}
+
+/// Whether the msi port carries soc_pkg::MsiObs (true) or is tied off.
+fn msi_tap(p: InputPort) -> Result<bool> {
+    match p.width() {
+        MSI_W => Ok(true),
+        1 => Ok(false),
+        w => bail!("msi is {w} bits, not the {MSI_W}-bit MsiObs or a 1-bit tie-off"),
     }
 }
 

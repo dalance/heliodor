@@ -311,6 +311,12 @@ void* hc_new(const hc_cfg_t* c, const hc_region_t* r, size_t n) {
       // them; dropped, the access is the illegal instruction it is on the DUT.
       for (auto it = st->csrmap.begin(); it != st->csrmap.end();)
         it = it->second ? std::next(it) : st->csrmap.erase(it);
+      // spike defines all 64 PMP entries' CSRs; heliodor implements only
+      // those of its entries (16), as the privileged spec allows, and the
+      // others are illegal. pmpcfg k (even) holds entries 4k to 4k + 7.
+      for (unsigned e = unsigned(c->pmp_regions); e < 64; e++) st->csrmap.erase(CSR_PMPADDR0 + e);
+      for (unsigned k = 0; k < 16; k += 2)
+        if (4 * k >= c->pmp_regions) st->csrmap.erase(CSR_PMPCFG0 + k);
       st->mstatus->write((st->mstatus->read() & ~c->mstatus_reset_mask) | c->mstatus_reset_val);
       if (st->stimecmp) st->stimecmp->write(c->stimecmp_reset);
       if (st->vstimecmp) st->vstimecmp->write(c->stimecmp_reset);
