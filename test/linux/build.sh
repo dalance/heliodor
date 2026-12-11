@@ -10,13 +10,13 @@
 # Without KERNEL_SRC the kernel source is expected at test/linux/src/<variant>/
 # (gitignored — fetch the matching kernel version there yourself; versions:
 #  515→v5.15, 71→v7.1, 71v→v7.1 + CONFIG_RISCV_ISA_V,
-#  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine: the 71v
-#  config without V plus configs/heliodor_kernel_71io.frag, the
-#  patches/71io-*.patch kernel patches and drivers/heliodor-dma.c, dmatest at
-#  boot, and 1-hart and 2-hart DRAM images, 71s→v7.1 on the AIA
+#  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine booted
+#  through OpenSBI like 71s: the 71v config without V plus
+#  configs/heliodor_kernel_71io.frag, the patches/71io-*.patch kernel patches
+#  and drivers/heliodor-dma.c, dmatest at boot, 71s→v7.1 on the AIA
 #  platform booted through OpenSBI: the 71v config without V plus
 #  configs/heliodor_kernel_71s.frag, the patches/71s-*.patch kernel patches
-#  and drivers/heliodor-reri.c (see build_71s below), 71u→the 71s kernel
+#  and drivers/heliodor-reri.c (see build_sbi_boot below), 71u→the 71s kernel
 #  booted through OpenSBI and U-Boot (see build_71u below)). JOBS caps the
 #  make jobs (default nproc).
 set -euo pipefail
@@ -28,7 +28,7 @@ variant="${1:?usage: build.sh <515|71|71v|71io|71s|71u>}"
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
 
-# ---- 71s: OpenSBI fw_dynamic + ROM pre-stage ---------------------------------
+# ---- 71s, 71io: OpenSBI fw_dynamic + ROM pre-stage ---------------------------
 # Called after the kernel build with its Image. DRAM: OpenSBI at 0x80000000,
 # the kernel at 0x80200000 (its text_offset), the DTB at 0x80600000, past the
 # kernel's image_size; OpenSBI grows the DTB in place. The ROM holds only
@@ -36,7 +36,8 @@ command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source too
 OPENSBI_TAG=v1.9
 # Clones OpenSBI at OPENSBI_TAG if needed, applies patches/opensbi-*.patch
 # (idempotent) and builds fw_dynamic at 0x80000000 into <dir>/opensbi with
-# configs/heliodor_opensbi_defconfig (only the drivers the 71s DTB needs).
+# configs/heliodor_opensbi_defconfig (only the drivers the 71s and 71io DTBs
+# need).
 build_opensbi() {
   local osrc="${OPENSBI_SRC:-$here/src/opensbi}"
   [ -d "$osrc" ] || git clone --depth 1 --branch "$OPENSBI_TAG" \
@@ -59,16 +60,18 @@ build_opensbi() {
     PLATFORM_DEFCONFIG="$defconfig" \
     FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=0x80000000 -j"${JOBS:-$(nproc)}"
 }
-build_71s() {
-  local bd="$here/build/71s"
+# build_sbi_boot <variant> <Image> <dts>:<name>...: one DRAM hex per DTB
+# (test/hex/linux_dram_<name>.hex) and the pre-stage ROM hex
+# (test/hex/linux_boot_fw_<variant>.hex).
+build_sbi_boot() {
+  local v="$1" image="$2"
+  shift 2
+  local bd="$here/build/$v"
   local fw_addr=0x80000000 kernel_addr=0x80200000 dtb_addr=0x80600000
   build_opensbi "$bd"
   local sbi="$bd/opensbi/platform/generic/firmware/fw_dynamic.bin"
 
-  local image="$1"
-
-  for e in heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart; do
-    [ -f "$here/dts/${e%%:*}" ] || continue
+  for e in "$@"; do
     dtc -I dts -O dtb -o "$bd/${e#*:}.dtb" "$here/dts/${e%%:*}"
     python3 - "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/${e#*:}.dtb" "$dtb_addr" \
       "$repo/test/hex/linux_dram_${e#*:}.hex" <<'PY'
@@ -96,8 +99,8 @@ PY
     -DDTB_ADDR=$dtb_addr -DFW_ADDR=$fw_addr -DKERNEL_ADDR=$kernel_addr \
     -o "$bd/prestage.elf" "$here/fw/opensbi_prestage.S"
   "${CC}objcopy" -O binary "$bd/prestage.elf" "$bd/prestage.bin"
-  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_71s.hex"
-  echo "== done: test/hex/linux_boot_fw_71s.hex + linux_dram_71s*.hex =="
+  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_$v.hex"
+  echo "== done: test/hex/linux_boot_fw_$v.hex + linux_dram_$v*.hex =="
 }
 
 # ---- 71u: OpenSBI fw_dynamic -> U-Boot (S-mode) -> the 71s kernel -----------
@@ -187,8 +190,8 @@ case "$variant" in
   71v) ksrc=v7.1;  dts=heliodor_71v.dts; init=linux_init_vec.c; imarch=rv64gcv;        fwdef="-DRVA23_MENVCFG -DRVA23_ADUE"; dtb_addr=0x80300000 ;;
   71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr
         base_snap=heliodor_kernel_71v.config ;;
-  71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr; fwdef="-DRVA23_MENVCFG -DRVA23_ADUE -DAIA -DDMA_M_PAGE=0x10011000 -DRNMI"; dtb_addr=0x80300000
-        base_snap=heliodor_kernel_71v.config; extra_dts="heliodor_71io_2hart.dts:71io_2hart" ;;
+  71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr
+        base_snap=heliodor_kernel_71v.config ;;
   *)   echo "unknown variant '$variant'"; exit 1 ;;
 esac
 
@@ -269,7 +272,14 @@ if [ "$variant" = 71s ]; then
   for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI HVC_RISCV_SBI; do
     grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
   done
-  build_71s "$image"
+  build_sbi_boot 71s "$image" heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart
+  exit 0
+fi
+if [ "$variant" = 71io ]; then
+  for c in IOMMU_SUPPORT RISCV_IOMMU HELIODOR_DMA DMATEST HVC_RISCV_SBI; do
+    grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
+  done
+  build_sbi_boot 71io "$image" heliodor_71io.dts:71io heliodor_71io_2hart.dts:71io_2hart
   exit 0
 fi
 # hart_lottery: System.map holds a virtual address on a VA-mapped kernel; the
@@ -292,10 +302,7 @@ dtc -I dts -O dtb -o "$bd/heliodor.dtb" "$here/dts/$dts"
 python3 "$repo/test/c/bin2hex.py" "$bd/fw.bin" "$repo/test/hex/linux_boot_fw_$variant.hex"
 
 # ---- 5. combined kernel + DTB DRAM hex --------------------------------------
-# One per DTB: the variant's own, then any extra_dts "<dts>:<name>" (same
-# kernel and firmware, another hart count).
-dram_hex() {
-python3 - "$image" "$1" "$dtb_addr" "$2" <<'PY'
+python3 - "$image" "$bd/heliodor.dtb" "$dtb_addr" "$repo/test/hex/linux_dram_$variant.hex" <<'PY'
 import struct, sys
 image, dtb, dtb_addr, out = sys.argv[1], sys.argv[2], int(sys.argv[3], 16), sys.argv[4]
 img = open(image, "rb").read(); d = open(dtb, "rb").read()
@@ -309,10 +316,4 @@ with open(out, "w") as f:
         f.write("%08x\n" % struct.unpack_from("<I", buf, i)[0])
 print("wrote", out, len(buf) // 4, "words")
 PY
-}
-dram_hex "$bd/heliodor.dtb" "$repo/test/hex/linux_dram_$variant.hex"
-for e in ${extra_dts:-}; do
-  dtc -I dts -O dtb -o "$bd/${e#*:}.dtb" "$here/dts/${e%%:*}"
-  dram_hex "$bd/${e#*:}.dtb" "$repo/test/hex/linux_dram_${e#*:}.hex"
-done
 echo "== done: test/hex/linux_boot_fw_$variant.hex + linux_dram_$variant.hex =="

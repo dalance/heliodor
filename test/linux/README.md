@@ -63,20 +63,19 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
 
 ## Key facts
 
-- **Prebuilt firmware**: only `linux_boot_fw_71.hex`, `_71v.hex` and `_71io.hex`
-  are built from the current `linux_boot_fw.S` (`_71s.hex` is the OpenSBI
-  pre-stage). The other `linux_boot_fw*.hex` predate it;
+- **Prebuilt firmware**: only `linux_boot_fw_71.hex` and `_71v.hex`
+  are built from the current `linux_boot_fw.S` (`_71s.hex`, `_71io.hex` and
+  `_71u.hex` are the OpenSBI pre-stage). The other `linux_boot_fw*.hex` predate it;
   `fw/patch_pmp_allow_all.sh` added its allow-all PMP entry to them, and
   `fw/patch_hsm_mtime_wait.sh` derives `_4hart_mt` from `_4hart`.
 - **DRAM**: firmware @ `0x80000000`; DTB placed at `dtb_addr` (0x80AB9000 for
   v5.15, 0x80300000 for 7.1/7.1v). DRAM size must match the DTS `reg` and the
   harness array.
 - **AIA (`71io`, `71s`)**: the 7.1 kernel already holds the IMSIC and APLIC
-  drivers (`ARCH_RISCV` selects them). `linux_boot_fw_71io.hex` is the
-  firmware built with `-DAIA -DRNMI`. The tests run these images on the AIA
-  SoC (`IRQ_ARCH` AIA) with Smrnmi (`RNMI_EN`), as in the SoC's default.
-  `-DRNMI` makes every hart clear `mstatus.MDT` and set `mnstatus.NMIE` first,
-  and puts the RNMI handlers at the ROM's vectors.
+  drivers (`ARCH_RISCV` selects them). The tests run these images on the AIA
+  SoC (`IRQ_ARCH` AIA) with Smrnmi (`RNMI_EN`), as in the SoC's default. The
+  OpenSBI pre-stage clears `mstatus.MDT`, sets `mnstatus.NMIE` and puts the
+  RNMI handlers at the ROM's vectors.
 - **hart_lottery** PA changes every kernel build — `build.sh` reads it from
   `System.map` and passes `-DHART_LOTTERY_PA=` to the firmware (no manual edit).
 - **IKCONFIG**: keep `CONFIG_IKCONFIG=y` so a built `Image`'s `.config` is
@@ -89,16 +88,25 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
 - **IOMMU + DMA (`71io`)**: a 7.1 kernel built from the 71v config without V
   plus `configs/heliodor_kernel_71io.frag` (riscv-iommu, dmatest, the
   `heliodor,dma` driver from `drivers/heliodor-dma.c`, strict IOMMU
-  invalidation, dmatest parameters on the forced command line).
+  invalidation, the SBI console `hvc0`, the command line from the DT).
   `patches/71io-dma.patch` adds the driver's Kconfig/Makefile entries, moves
   dmatest's initcall (below) and turns on `IOMMU_DMA` for RISC-V when `RISCV_IOMMU` is set: 7.1 enables
   it only on ARM64, x86 and s390, and without it the DMA API gets an identity
   domain, so the IOMMU would never translate. Mainline (7.4) is the same: on
   RISC-V the IOMMU translates only for VFIO and iommufd, so this image runs a
   configuration that mainline does not offer. The DTBs
-  (`heliodor_71io*.dts`) add the IOMMU and the engine (`iommus` IDs 0 and 1,
-  one per channel's device_id); the firmware is `-DAIA -DDMA_M_PAGE`, a PMP
-  entry hiding the engine's M page from S. One build writes
+  (`heliodor_71io*.dts`) are the `71s` ones without Smepmp, Sscofpmf, Zkr,
+  the PMU node and RERI, plus the IOMMU and the engine (`iommus` IDs 0 and 1,
+  one per channel's device_id), and the dmatest parameters on `bootargs`. The
+  image boots through OpenSBI like `71s` (same pre-stage, OpenSBI build and
+  DRAM layout, `build_sbi_boot` in `build.sh`). The engine's M page
+  (0x10011000, each channel's device_id and PASID, which keep their reset
+  values) is hidden from S by an OpenSBI domain in the DT: the
+  `opensbi,domain,config` node under `/chosen` holds the domain `linux` (every
+  hart, `opensbi-domain` in each cpu node) with a no-access region over the
+  page and a full-access region over the rest, and `system-reset-allowed` for
+  the SRST shutdown. OpenSBI turns the regions into PMP entries and removes
+  the node before passing the DT on. One build writes `linux_boot_fw_71io.hex`,
   `linux_dram_71io.hex` and `linux_dram_71io_2hart.hex`. dmatest runs from its
   initcall (`dmatest.run=1 dmatest.wait=1`); the patch moves it to
   `late_initcall_sync`, since in 7.1 it runs before the deferred probes (the
@@ -107,7 +115,8 @@ syscall fallback is used). `-mno-relax` is still needed on the freestanding
   both channels have reported (`wait=1` returns early when the threads have
   not been scheduled yet, as on one hart), then powers off only if the log
   shows the IOMMU probed, the engine in an IOMMU DMA domain and a 0-failure
-  summary from both channels.
+  summary from both channels, and reboots (a failure code at tohost)
+  otherwise.
 - **OpenSBI (`71s`)**: 7.1 on the AIA platform with OpenSBI (`OPENSBI_TAG` in
   `build.sh`, generic platform, `fw_dynamic`, cloned into `src/opensbi/`) in
   place of `linux_boot_fw.S`. OpenSBI is built with
