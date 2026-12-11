@@ -1,7 +1,7 @@
 # Heliodor
 
 RV64GC RISC-V processor core written in [Veryl](https://veryl-lang.org/). Boots
-mainline Linux 5.15 (1/2/4-hart SMP) to SBI shutdown. See `README.md` for the
+mainline Linux 7.1 (1/2/4-hart SMP) through OpenSBI to SBI shutdown. See `README.md` for the
 status and `book/` (the user book, `book/build.sh`) for the architecture,
 configuration, SoC integration, verification and performance; this file covers
 the development workflow.
@@ -112,57 +112,66 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   second backend (e.g. `--backend cranelift` or `--backend interpret`): two
   independent backends agreeing is strong evidence the RTL, not the sim, is at fault.
 - **Regression testing**: After modifying heliodor or veryl, run the multi-step regression.
-  The default core is the W2 config (2-wide); each ladder test below runs it. W4 (4-wide)
-  has explicit counterparts (`test_w4_litmus_4hart`, `test_w4_smp_linux_boot_2hart`,
-  `test_w4_hvlinux`, `test_w4_linux_boot`); run them too when a change can differ
-  between the configs. Cycle counts are the W2 values; wall times are from this
-  shared box and vary with its load.
-  1. `veryl test`: fast tests **+ the arch suite** (~830 tests, tens of minutes).
+  The default core is the W2 config (2-wide); the ladder below names the W2 tests. Each
+  has a W4 (4-wide) counterpart with `w2` replaced by `w4` (`test_w4_litmus_n4`,
+  `test_w4_linux_n{1,2}`, `test_cosim_w4_linux_n{1,2}`, `test_w4_hvlinux_n1`,
+  `test_w4_linux_io_n{1,2}`); run them too when a change can differ between the
+  configs. Cycle counts are the W2 values, W4 in parentheses where given. The Linux
+  boots run Linux 7.1 through OpenSBI v1.9 `fw_dynamic` on the AIA platform (APLIC +
+  IMSICs) and pass on OpenSBI's `syscon-poweroff` store; see `book/src/running-linux.md`.
+  Test names are `test_<core>_<target>[_<variant>]_n<harts>`.
+  1. `veryl test`: fast tests **+ the arch suite** (~930 tests, tens of minutes).
      The riscv-tests arch suites run on the default core as the `test_w2_*` modules
      (`tb/test_w2_rv64*.veryl`, with W4 copies in `tb/test_w4_*`), most of them in
      golden lockstep. It also runs the CBO visibility tests (`test_*_cbo_vis_*`),
-     which check the DRAM behind the AXI port after cbo.clean/flush/inval. Fix any
-     failures before proceeding.
-  2. `veryl test --ignored --test test_litmus_4hart`: RVWMO litmus battery at N=4
-     (IRIW + 4-way barrier/bus stress; **4,340,781 cycles**). The N=2 battery
-     (`test_w2_litmus_2hart`) already runs in step 1. Any forbidden-outcome hit is a
-     memory-model bug; see `test/litmus/litmus.S` for the tohost encoding.
-  3. `veryl test --ignored --test test_soc_smp_linux_boot_2hart` — N=2 SMP Linux boot
-     (**13,793,079 cycles**, ~30 min). N=1 single-hart is `--ignored --test
-     test_soc_linux_boot` (**10,244,783 cycles**, ~7 min). The N=1 boot in golden
-     lockstep (retire-count mtime, trace hash checked against the old-core golden) is
-     `--ignored --test test_w2_linux_boot_lockstep` (10,244,837 cycles, ~7 min); run it
-     after any change that can alter the retire stream.
-  4. `veryl test --ignored --test test_soc_smp_linux_boot_4hart`: N=4 SMP Linux boot
-     (**18,883,732 cycles**, ~75 min at ~4.2k cy/s). W4 is `test_w4_smp_linux_boot_4hart` (16,862,517
-     cycles). The Verilator wrappers give identical cycle counts
-     and serve as the NBA cross-check, not the gate.
-  5. `veryl test --ignored --test test_soc_hvlinux`: guest Linux under the type-1
-     hypervisor (**14,186,311 cycles**, ~10 min; the guest runs 2,048 CBOs, the
-     5.15 boots none and 7.1 2,048). The only gate that runs the
+     which check the DRAM behind the AXI port after cbo.clean/flush/inval, and the
+     short N=2 litmus battery (`test_w2_litmus_n2`). Fix any failures before proceeding.
+  2. `veryl test --ignored --test test_w2_litmus_n4`: RVWMO litmus battery at N=4
+     (IRIW + 4-way barrier/bus stress; **4,340,781 cycles**, W4 4,299,521). Any
+     forbidden-outcome hit is a memory-model bug; see `test/litmus/litmus.S` for the
+     tohost encoding.
+  3. `--ignored --test test_w2_linux_n1` (**24,352,729 cycles**, W4 20,722,734) and
+     `--ignored --test test_w2_linux_n2` (**32,042,121 cycles**, W4 28,651,740). `/init`
+     checks V in user space, CPU hotplug (SBI HSM), the SBI PMU and RERI error
+     reporting; the harness checks that OpenSBI enables Smepmp and Zkr. The same boots
+     under spike co-simulation, `test_cosim_w2_linux_n1` and `test_cosim_w2_linux_n2`
+     (0 mismatches, the same cycle counts), compare every retired instruction of the
+     whole boot. They report the same cycles as the native boots, so where the cadence
+     below lists a cosim boot it replaces the native one.
+     `test_w2_linux_axi_n1` (**25,884,904 cycles**) is the N=1 boot behind the AXI4
+     slave model's REORDER setting; run it after a change to the AXI port.
+  4. `veryl test --ignored --test test_w2_linux_n4`: N=4 SMP Linux boot
+     (**38,158,622 cycles**). There is no W4 N=4 gate: the W4 core is covered by the
+     W4 N=1 and N=2 boots and `test_w4_litmus_n4`, the N=4 memory system by the W2
+     boot, and a W4 N=4 boot costs about a day. The Verilator wrappers give identical
+     cycle counts and serve as the NBA cross-check, not the gate.
+  5. `veryl test --ignored --test test_w2_hvlinux_n1`: guest Linux under the type-1
+     hypervisor (**15,319,190 cycles**, W4 13,759,455; the guest runs 2,048 CBOs and
+     takes its interrupts from guest interrupt file 1). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
-     and still deadlock here. Needs `test/hv/hv_dram.hex` (gitignored; see the
-     Verilator table for its `make -C test/hv` line).
-  6. AIA, the default interrupt architecture of the SoC, and the standard boot
-     flow: `--ignored --test test_soc_71s_smp_linux_boot_2hart` (OpenSBI v1.9
-     `fw_dynamic`, then Linux 7.1 on the APLIC and IMSICs, **31,843,540 cycles**;
-     `/init` checks CPU hotplug, the SBI PMU and RERI error reporting, and the
-     harness checks that OpenSBI enables Smepmp and Zkr) and `--ignored --test
-     test_soc_hvlinux_aia` (the guest's IMSIC on a guest interrupt file,
-     **14,821,653 cycles**; `make -C test/hv aia GUEST=Image` first). The gates above stay on the PLIC: their
-     images describe a PLIC, and the lockstep golden has no AIA.
-  7. The I/O path (IO_SLOTS 4, IO_SLV, DMA_EN, IOMMU_EN), on by default in the SoC
+     and still deadlock here. Needs `test/hv/hv_dram.hex` (gitignored):
+     `test/linux/build.sh guest && make -C test/hv`.
+  6. The I/O path (IO_SLOTS 4, IO_SLV, DMA_EN, IOMMU_EN), on by default in the SoC
      and in `boot_soc_harness`; the gates above build it but leave it idle.
-     `--ignored --test test_soc_71io_linux_boot` (Linux 7.1 with the IOMMU and
-     dmatest on the DMA engine, **22,448,648 cycles**) and `--ignored --test
-     test_soc_71io_smp_linux_boot_2hart` (N=2, **29,716,715 cycles**); W4 is
-     `test_w4_71io_*`. Under DMA load (`tb/io_load_master.veryl` on the I/O slave
-     port: random reads of the software's memory, random writes to a region it
-     never uses, checked against a shadow and read back at the end):
-     `--ignored --test test_litmus_4hart_ioload` (**4,419,879 cycles**) and `--ignored
-     --test test_soc_smp_linux_boot_4hart_ioload` (5.15 N=4 on a 64 MiB DRAM,
-     **20,691,749 cycles**). Run them after any change to mem_ctrl or the I/O path.
+     `--ignored --test test_w2_linux_io_n1` (Linux with the IOMMU and dmatest on the
+     DMA engine, **30,456,102 cycles**, W4 23,885,993) and `--ignored --test
+     test_w2_linux_io_n2` (**28,685,839 cycles**, W4 23,320,120). Under DMA load
+     (`tb/io_load_master.veryl` on the I/O slave port: random reads of the software's
+     memory, random writes to a region it never uses, checked against a shadow and
+     read back at the end): `--ignored --test test_w2_litmus_ioload_n4`
+     (**4,419,879 cycles**) and `--ignored --test test_w2_linux_ioload_n4` (the N=4
+     boot on a 64 MiB DRAM, **40,506,129 cycles**). Run them after any change to
+     mem_ctrl or the I/O path.
+
+  Cadence: after each change, run step 1, `test_w2_litmus_n4`,
+  `test_cosim_w2_linux_n1`, `test_w2_linux_n2` and `test_w2_hvlinux_n1` (a few hours
+  in parallel), plus the W4 counterparts when the change can differ between the
+  configs and step 6 when it touches mem_ctrl or the I/O path. At a milestone run
+  everything above, including the cosim N=2 boots, `test_w2_linux_n4`,
+  `test_w2_linux_ioload_n4` and the N=2 Verilator wrappers. The N=4 Verilator
+  wrappers take about a day; run them after a Veryl update or when a result looks
+  like a simulator bug.
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
   default core, `test_cbench_w2_{dhrystone,coremark}` and the
   `test_cbench_w4_*` counterparts, that print cycles + retired instructions
@@ -234,29 +243,23 @@ Native Veryl `#[test]` modules use `$tb::clock_gen`/`reset_gen` and cannot run
 on Verilator, so thin SV wrappers in `sim/verilator/` instantiate the harness
 modules `veryl build` emits to `tb/*.sv`:
 
-All wrappers drive `heliodor_boot_soc_harness` except `tb_soc_linux_boot*.sv`,
-which use `heliodor_test_soc_linux_boot_harness` (itself a thin layer over it).
-The unsuffixed wrappers use the default core (W2); the `_w2`/`_w4` variants pin
-`CORE`.
+All wrappers drive `heliodor_boot_soc_harness` and pin `CORE` (`tb_w2_*` or `tb_w4_*`).
 
 | Wrapper                                   | Config | Notes |
 |-------------------------------------------|--------|-------|
-| `tb_soc_linux_boot{,_w2,_w4}.sv`          | N=1    | 5.15 boot |
-| `tb_soc_smp_linux_boot_2hart{,_w2,_w4}.sv`| N=2    | 5.15 SMP boot |
-| `tb_soc_smp_linux_boot_4hart{,_w2,_w4}.sv`| N=4    | 5.15 SMP boot; ladder step 4 (`-O1 -j 2`) |
-| `tb_soc_smp_linux_boot_8hart.sv`          | N=8    | not verified on the current core |
-| `tb_litmus_4hart{,_w2,_w4}.sv`            | N=4    | RVWMO litmus |
-| `tb_soc_hvlinux{,_w2,_w4}.sv`             | V=1    | type-1 hypervisor + guest Linux; `make -C test/hv GUEST=Image GUEST_DTB=guest.dtb` first |
+| `tb_w{2,4}_linux_n2.sv`                   | N=2    | `linux` boot |
+| `tb_w{2,4}_linux_n4.sv`                   | N=4    | `linux` boot; ladder step 4 (`-O1 -j 2`) |
+| `tb_w{2,4}_litmus_n4.sv`                  | N=4    | RVWMO litmus (`-O1 -j 2`) |
 
 Build + run (from the project root, so the harness `$readmemh` paths resolve):
 
 ```bash
 veryl build                                         # emit tb/*.sv + heliodor.f
-verilator --binary --top-module tb_soc_smp_linux_boot_2hart -f heliodor.f \
-          sim/verilator/tb_soc_smp_linux_boot_2hart.sv +define+HELIODOR_CHK+HELIODOR_OBS \
+verilator --binary --top-module tb_w2_linux_n2 -f heliodor.f \
+          sim/verilator/tb_w2_linux_n2.sv +define+HELIODOR_CHK+HELIODOR_OBS \
           --timing -Wno-fatal -O3 \
-          --Mdir sim/verilator/build_n2 -o tb_soc_smp_linux_boot_2hart
-sim/verilator/build_n2/tb_soc_smp_linux_boot_2hart  # prints "... PASSED ..." on x3==0xAA
+          --Mdir sim/verilator/build_w2_linux_n2 -o tb_w2_linux_n2
+sim/verilator/build_w2_linux_n2/tb_w2_linux_n2      # prints "... BOOT PASSED ..." on the shutdown store
 ```
 
 The `+define+HELIODOR_CHK+HELIODOR_OBS` is required: the harnesses read the retire

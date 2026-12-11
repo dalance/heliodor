@@ -1330,6 +1330,39 @@ gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlin
 
 確かめたこと: `veryl check` は警告 0 (rc 0)、`veryl build` は成功。`test_w2_linux_n1` 24,352,729 cycles (手順 10 の 24,453,209 は `9ed87f8c` で作り直す前の image のもの)、`test_w2_hvlinux_n1` 15,319,190 cycles (変わらず)、`test_w2_linux_axi_n1` pass (25,884,904 cycles)、`test_w2_litmus_n2` pass (822,328 cycles、`--test test_w2_litmus` で選ばれるのはこの 1 本)、`test_w2_rv64ui` 108 本 pass。どれも fell_back 0。
 
+#### 手順 12 の結果 (2026-12-11)
+
+全ゲートを新しい名前で回し、基準を取り直した。どれも fell_back 0。
+
+| 試験 | cycles |
+|---|---|
+| test_w2_linux_n1 | 24,352,729 (spike の cosim `test_cosim_w2_linux_n1` は mismatch 0、同じ cycles) |
+| test_w2_linux_n2 | 32,042,121 (cosim の W2 N=2 は mismatch 0、同じ cycles) |
+| test_w2_linux_n4 | 38,158,622 |
+| test_w2_linux_ioload_n4 | 40,506,129 |
+| test_w4_linux_n1 | 20,722,734 |
+| test_w4_linux_n2 | 28,651,740 |
+| test_w2_linux_axi_n1 (AXI の REORDER) | 25,884,904 |
+| test_w2_linux_uboot_n1 (OpenSBI → U-Boot 2026.10 → Linux、1 回だけ、ゲートではない) | 31,398,871 |
+| test_w2_hvlinux_n1 / test_w4_hvlinux_n1 | 15,319,190 (ゲストの CBO は 2,048 回) / 13,759,455 |
+| test_w2_litmus_n4 / test_w4_litmus_n4 | 4,340,781 / 4,299,521 |
+| test_w2_litmus_ioload_n4 | 4,419,879 |
+| linux_io (IOMMU と dmatest、OpenSBI 経由) | W2 N=1 30,456,102、W2 N=2 28,685,839、W4 N=1 23,885,993、W4 N=2 23,320,120 |
+
+既定の suite は約 930 本 (ignore でないもの)。Verilator のラッパーは `sim/verilator/tb_w{2,4}_linux_n{2,4}.sv` と `tb_w{2,4}_litmus_n4.sv` で、N=4 は `-O1 -j 2`。cycle 数は native と同じで、NBA の照合でありゲートではない。
+
+決定:
+
+- N=4 の Verilator の実行は M5 の完了を止めない。native の N=4 との cycle 数の一致は後で確かめる (2026-12-11 ユーザ)。
+- `test/linux/init/init.c` の `/init` の出力の文字列 `71s init:` は旧名のまま残す。変えると image が変わるため。次にカーネルの版を上げるときに直す。
+- `boot_soc_harness` のイメージの確認 (`$assert`) は Verilator が受け付けないので `#[ifndef(VERILATOR)]` で外した (`8ba334dd`)。
+- U-Boot の image は V ありのカーネルで作り直した (`74dffad8`)。
+- W4 の N=4 (`test_w4_linux_n4`) はゲートから外す。W4 のコアは W4 の N=1・N=2 と `test_w4_litmus_n4` で、N=4 のメモリ系は W2 の N=4 で見る。W4 と多 hart の相互作用は N=2 で出る (過去の W4 7.1 N=2 の livelock)。今回は 1 本が 30 時間を超える (W4 は同じ cycles で W2 の約 3 倍遅い)。試験は残す (2026-12-12 ユーザ)。
+- 回帰の頻度を見直した。手順ごとは suite、`test_w2_litmus_n4`、`test_cosim_w2_linux_n1`、`test_w2_linux_n2`、`test_w2_hvlinux_n1` (並列で数時間) に、W4 で違いうる変更なら W4 の同じ組、mem_ctrl や I/O の変更なら I/O の段を足す。節目は全部 (cosim の N=2、`test_w2_linux_n4`、`test_w2_linux_ioload_n4`、N=2 の Verilator を含む)。cosim は native と同じ cycles を出すので、cosim を回す所では native を省く。N=4 の Verilator (1 日かかる) は Veryl の更新時と sim のバグを疑うときだけ (2026-12-12 ユーザ)。
+- 今回の所要時間 (全 CPU を HT の兄弟まで埋めた状態): suite 約 3.3 時間 (4 CPU)、W2 の N=1 36 分 / N=2 2.5 時間 / N=4 12.7 時間 (ioload と並走)、W4 の N=1 2.1 時間 / N=2 6.8 時間、cosim は W2 の N=1 46 分 / N=2 3.2 時間、W4 の N=1 1.9 時間 / N=2 8.0 時間、Verilator の N=2 は build 1.5 時間と実行 10〜12 時間。
+
+文書: book (`running-linux`、`verification`、`performance`、`soc-integration`、`contributing`、`getting-started`、`introduction`) を新しい試験、image、地図、ラッパーの名前に書き直し、5.15、PLIC の起動、golden lockstep の起動の記述を外した。`book/po/ja.po` は変わった 137 の msgid を訳し直した。CLAUDE.md の回帰の手順 (suite、litmus N=4、linux N=1/N=2 と spike の cosim、linux N=4、hvlinux、I/O) と Verilator の表、README を直した。`book/build.sh check` は警告なし、リンク切れ 0。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
