@@ -23,10 +23,10 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 
 - 元の commit は master `de2e9560` (2026-12-06、Phase 16 完了の後、Phase 17 M1 の前)。W2、VLEN 128、L1D 8-way 32 KiB、STLB 2 個。top は L2 を含まない `syn_core`。
 - 配線後 (`6_finish`)、制約 30 ns、corner は typ (1.20 V、25 °C、マクロも typ)。クロックは propagated で latency 約 4.6 ns、setup skew 2.30 ns。
-- WNS −3.14 ns (最小周期 33.14 ns)、TNS −2453.82 ns。最悪の −3.14 ns は `vexec` → `vrf_wd` の構造上の false path (§3.3)。
+- WNS −3.14 ns (最小周期 33.14 ns)、TNS −2453.82 ns。最悪の −3.14 ns は `vexec` → VRF の経路 (§3.3)。
 - 経路はどれも論理 70〜120 段に buffer 50〜130 段が加わった形で、遅延の 4〜5 割が buffer である。原因は fanout の大きい信号と、11 mm 角のダイを渡る中継。VU の中には、約 50 µm の範囲で fanout 1〜2 の buffer が 52 段連なって 3.4 ns を占める箇所がある。
 
-ユニット別の最悪 (30 ns の制約、`vexec` を除く):
+ユニット別の最悪 (30 ns の制約。heliodor2 の集計は `vexec` を通る経路を除いている):
 
 | 終点 | slack (ns) | 始点と中身 |
 |---|---|---|
@@ -62,7 +62,7 @@ setup は MEN、WEN が 0.47 ns、REN 0.27 ns、ADDR、DIN、BM は負 (typ)。
 
 ### 3.3 false path と確認済みのこと
 
-- `vexec` → `vrf_wd` (VU の `i_exec` → `o_vd_data`): 構造上の false path。合成前の RTL では `o_vd_data` は `i_exec` に依存せず、合成後のネットリストにだけ依存が現れる (techmap か abc の前後、段は未特定)。STA は through `vexec` を除いて測り直した。SDC には入れていない。
+- `vexec` → VRF: 本物の経路として扱う (2026-12-12 に判定を改めた)。`o_vd_data` は `i_exec` に依存しないが、終点の `u_vrf/vrf` には書き込みの有効信号から届き、それは `i_exec` に依存する (`at_head` → `va_run` → `va_step` → `o_vd_wen` → VRF の書き込み)。`vexec` 自体は VU のヘッド (`vh`) から `u_vua` の `grp_ok` を通って VU に戻る信号で、1 サイクルの中で VU と adapter を往復している。ネットリストで `vrf_wd` の名前を通るのは、有効信号の mux がデータ側に畳まれたためと考える。したがって最悪は −3.14 ns (33.14 ns) である。
 - D-cache の経路が通る `hpm_ev[4]`: 偽の依存ではない。`hpm_ev[4]` は `perf.dc.accept` (`heliodor_core.veryl`) で、D-cache の各ポートの受け付け `a_v` の OR である (`dcache.veryl` の `o_perf.accept`)。`a_v` は RFO の判定とストアの経路でも使われ、合成で共有された OR のノードにこの名前が付いただけである。カウンタ側は csr で登録してから数えるので、そちらへの経路は無い。
 
 ### 3.4 経路の分類 (P0、orfs7 の集計)
@@ -77,7 +77,7 @@ slack < +2 ns (データ経路が約 28 ns 超) の終点は、2 つの円錐に
 | `u_vum/o_exc_tval`、`va_q` | 47 | −0.23 | 123 段 17.9 ns / 75 段 11.9 ns |
 | `u_vu/va_mu_q` | 1 | +1.88 | |
 
-1 サイクルの仕事は、ヘッド命令のデコード → 要素の演算と 11 段の `o_vd_data` の mux → VRF の書き込み (または `u_vum` のアドレスと例外値) である。VRF の経路には、配置の修正で入った fanout 1〜2 の buffer が約 50 µm の範囲に 52 段 (3.55 ns) 連続して入っている。配線の距離では説明できないので、ツールの挙動として別に見る。
+1 サイクルの仕事は、ヘッド命令のデコード → 要素の演算と 11 段の `o_vd_data` の mux → VRF の書き込み (または `u_vum` のアドレスと例外値) である。これと並んで、ヘッドから `u_vua` を往復して実行の可否を決め、書き込みの有効信号を作る経路 (`vexec`、−3.14 ns) がある。VRF の経路には、配置の修正で入った fanout 1〜2 の buffer が約 50 µm の範囲に 52 段 (3.55 ns) 連続して入っている。配線の距離では説明できないので、ツールの挙動として別に見る。
 
 **LSU の円錐** (始点はほぼ全て `u_csr` の `debug_mode` の FF):
 
@@ -124,7 +124,7 @@ slack < +2 ns (データ経路が約 28 ns 超) の終点は、2 つの円錐に
 1. heliodor2 から既存の結果を受け取る (§3.1〜§3.4 は受け取り済み)。残りは、2 つの円錐の外の終点の分布 (データ経路が 10〜25 ns のもの)。
 2. 負の終点を、始点と終点のユニット、1 サイクルに入っている仕事 (例: 「デコード + mux 11 段 + VRF 書き込み」)、論理の FO4、配線の FO4 で分類する。
 3. 結果の commit と現行 master の差分のうち、分類した経路に触れるもの (Phase 17 の CSR、PMP、Smepmp、RAS の検査など) を確認し、新しく長くなった経路が無いか RTL と Vivado で見る。
-4. 構造上の false path (上の `vexec` → `vrf_wd` など) を FF 挿入テストで確かめ、本物と分ける。
+4. false path と見える経路は、RTL の依存 (データと有効信号の両方) と FF 挿入テストで確かめ、本物と分ける。
 
 このセッションは並行して、各ユニットの段の構成 (段ごとの仕事とレイテンシ) を一覧にし、P0 の分類と突き合わせる。
 
