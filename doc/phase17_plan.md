@@ -1328,6 +1328,8 @@ gates: `fire_matrix.txt` の gate の label `boot` → `linux`、`hv` → `hvlin
 
 `boot_soc_harness`: `REPLAY_EN`、`IRQ_FILE`、`CK_EN`、`CK_FILE` と、それだけが使っていた `irq_replay` (`tb/irq_replay.veryl` ごと)、`rp_*`、SoC の `i_dbg_*` への接続 (既定 0)、hash mismatch の配線、monitor の chk の replay の bit (`MON_CHK_W` は 1 減る) を外した。`CK_PRINT` と `TRACE_*` は残した。riscv-tests の lockstep (`arch_soc_harness`) は変えていない。
 
+確かめたこと: `veryl check` は警告 0 (rc 0)、`veryl build` は成功。`test_w2_linux_n1` 24,352,729 cycles (手順 10 の 24,453,209 は `9ed87f8c` で作り直す前の image のもの)、`test_w2_hvlinux_n1` 15,319,190 cycles (変わらず)、`test_w2_linux_axi_n1` pass (25,884,904 cycles)、`test_w2_litmus_n2` pass (822,328 cycles、`--test test_w2_litmus` で選ばれるのはこの 1 本)、`test_w2_rv64ui` 108 本 pass。どれも fell_back 0。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。
