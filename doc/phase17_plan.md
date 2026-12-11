@@ -1081,6 +1081,7 @@ timing と Phase 18 への申し送り:
      - Verilator の照合: 5.15 のラッパーを外すと SMP の起動の NBA 照合が無くなるので、71s の N=2 と N=4 のラッパーを作る。
      - `boot_soc_harness` の既定のイメージ (5.15、PLIC、`RNMI_EN` 0) に頼る試験 (`test_soc_linux_boot_harness`、`test_cboot_w2/_w4`、`test_axi_gm` の gm_lockstep) を、明示の指定に直すか外す。
      - `fire_matrix.txt` で 5.15 の起動だけで発火するイベント (28 件以上) が、71s の起動で発火するかを確かめる。
+     `boot_soc_harness` の既定値 (2026-12-11、ユーザ): 手順 10 で既定のイメージ (`FW_HEX`、`DRAM_HEX`) を空にし、ROM を使うのにイメージの指定が無い試験は elaboration で止める。`IRQ_ARCH` PLIC、PMA の `MAP_BOOT`、`RNMI_EN` 0 の既定は、イメージを使わない試験 (litmus など約 50 本) の基盤として残す。既定を SoC と同じ AIA に揃えるなら手順 11 の改名と一緒に行う。
      手順 10 で決めたとおり、golden lockstep (5.15 N=1) は手順 8 の 71s の spike cosim に置き換え、71v は 71s に統合する (V ありのカーネルと vector の自己試験を `/init` に入れる)。
   6. 手順 10: 5.15 の段 (試験、golden lockstep の image、PLIC と `RNMI_EN` 0 に固定した試験、5.15 の重複した試験)、71 の系統を外し、71v を 71s に統合する (V ありのカーネルと vector の自己試験を `/init` に入れる)。
   7. 手順 11 (2026-12-10、ユーザ): 命名の整理。手順 10 の後、基準と文書を書く前に行い、最終の名前で 1 回だけ書く。対象: イメージと系統 (`71s`、`71io`、`71u` から、カーネルの版を名前から外す)、試験 (`test_soc_*`、`test_w2_*`、`test_w4_*` の混在と語順を 1 つの規則に揃える)、hex、DTS、`/init`、kernel の fragment、harness と地図と定数 (`boot_soc_harness`、`test_soc_linux_boot_harness`、`MAP_BOOT_AIA_RAS` など、5.15 の段のためだけの parameter)、Verilator のラッパー、`test/gates` のリストと生成器。最初に命名規則の案 (対応表) を作ってユーザが決め、置き換えは機械的に行い、動きは変えない。既定の試験と名前を変えた長い試験のサイクル数が手順 10 と一致することで確かめる (手順 12 の全ゲートと兼ねる)。
