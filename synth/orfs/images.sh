@@ -4,7 +4,8 @@
 #   synth/orfs/images.sh <target>
 #
 # Reads the run that synth/orfs/run.sh left in the same staging directory and
-# writes book/src/img/floorplan{,.ja}.svg and layout{,_macro,_cells}.png.
+# writes book/src/img/floorplan{,.ja}.svg and layout{,_macro,_cells}.png. The
+# blending of the layout figures needs numpy and Pillow on the host.
 set -euo pipefail
 
 target=${1:?target}
@@ -30,4 +31,5 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$stage:$stage" -e HOME="$stage" \
                   print mx / u, my / u, (c[1] + 0.5) * t / u, (c[2] + 0.5) * t / u }' $stage/floorplan.txt)
         python3 $stage/gds_image.py $res/6_final.gds platforms/ihp-sg13g2/sg13g2.lyp $stage \$at"
 python3 "$here/floorplan.py" "$stage/floorplan.txt" "$root/book/src/img"
+python3 "$here/layout.py" "$stage"
 cp "$stage"/layout{,_macro,_cells}.png "$root/book/src/img/"
