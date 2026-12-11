@@ -484,7 +484,7 @@ impl Engine {
         let map = p.map.clone().unwrap_or("arch".into());
         let (regions, reset_pc) = platform::memory_map(&map)?;
         self.dram_size = regions[0].size;
-        self.aia = map == "aia" || map == "boot_aia_ras";
+        self.aia = map == "aia" || map == "linux";
         let hr: Vec<HcRegion> = regions
             .iter()
             .map(|g| HcRegion { base: g.base, size: g.size, kind: g.device as u64 })
@@ -563,8 +563,8 @@ impl Engine {
         self.fcov = cov::Cov::new(&stem.unwrap_or_default());
         self.vlen = vlenb * 8;
         if let Some(rom) = p.rom_hex.clone() {
-            if map != "boot_aia_ras" {
-                bail!("ROM_HEX needs MAP = \"boot_aia_ras\"");
+            if map != "linux" {
+                bail!("ROM_HEX needs MAP = \"linux\"");
             }
             self.load_hex(ctx, &rom, 1, regions[1].size)?;
         }
@@ -1356,10 +1356,10 @@ struct SpikeCosim {
     /// `$readmemh` image (32-bit words) loaded at PA 0x8000_0000.
     #[param(name = "HEX_FILE")]
     hex_file: Option<String>,
-    /// Firmware ROM image at PA 0 (MAP = "boot_aia_ras").
+    /// Firmware ROM image at PA 0 (MAP = "linux").
     #[param(name = "ROM_HEX")]
     rom_hex: Option<String>,
-    /// Harness memory map: "arch" (default), "aia", "ras" or "boot_aia_ras".
+    /// Harness memory map: "arch" (default), "aia", "ras" or "linux".
     #[param(name = "MAP")]
     map: Option<String>,
     /// UDB architecture configuration spike is built from.
@@ -1448,10 +1448,10 @@ struct SpikeCosimSmp {
     /// `$readmemh` image (32-bit words) loaded at PA 0x8000_0000.
     #[param(name = "HEX_FILE")]
     hex_file: Option<String>,
-    /// Firmware ROM image at PA 0 (MAP = "boot_aia_ras").
+    /// Firmware ROM image at PA 0 (MAP = "linux").
     #[param(name = "ROM_HEX")]
     rom_hex: Option<String>,
-    /// Harness memory map: "arch" (default), "aia", "ras" or "boot_aia_ras".
+    /// Harness memory map: "arch" (default), "aia", "ras" or "linux".
     #[param(name = "MAP")]
     map: Option<String>,
     /// UDB architecture configuration spike is built from.

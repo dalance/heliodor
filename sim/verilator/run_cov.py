@@ -8,8 +8,8 @@
 
 Run from a tree where `veryl build` has emitted heliodor.f (--sv-root, default
 the project root). `build` compiles tb_cov_arch_w2.sv (arch harness, one
-binary for every image) or tb_soc_71s_smp_linux_boot_2hart_w2.sv (the N=2
-71s boot) with --coverage-line --coverage-toggle into
+binary for every image) or tb_w2_linux_n2.sv (the `linux`
+N=2 boot) with --coverage-line --coverage-toggle into
 sim/verilator/build_cov_<top>/.
 
 `arch` runs every single-hart entry of the gate lists (default: the arch and
@@ -46,7 +46,7 @@ import run_gc  # noqa: E402
 
 HERE = MASTER / "sim" / "verilator"
 OUT = MASTER / ".build" / "cov_rtl"
-TOPS = {"arch": "tb_cov_arch_w2", "boot": "tb_soc_71s_smp_linux_boot_2hart_w2"}
+TOPS = {"arch": "tb_cov_arch_w2", "boot": "tb_w2_linux_n2"}
 
 
 def build(a):

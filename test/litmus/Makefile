@@ -1,7 +1,7 @@
 # P9.0 RVWMO litmus-test program. Builds two hex images from litmus.S:
-#   litmus_n2.hex  (-DNH=2)  tests 0..9          (run by test_litmus_2hart)
-#   litmus_n4.hex  (-DNH=4)  tests 0..9 + IRIW   (run by test_litmus_4hart)
-#   litmus_n2_short.hex (-DNH=2, ITER_SHORT) the default-suite image of the new core
+#   litmus_n2.hex  (-DNH=2)  tests 0..9          (run by test_w2_litmus_full_n2)
+#   litmus_n4.hex  (-DNH=4)  tests 0..9 + IRIW   (run by test_w2_litmus_n4)
+#   litmus_n2_short.hex (-DNH=2, ITER_SHORT) the default-suite image (test_w2_litmus_n2)
 # Iteration count is baked in at build time: make ITER=2000
 CC      = riscv64-unknown-elf-gcc
 OBJCOPY = riscv64-unknown-elf-objcopy

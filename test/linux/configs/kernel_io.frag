@@ -1,13 +1,13 @@
-# Heliodor 7.1 IOMMU + DMA boot: merged on top of heliodor_kernel_71v.config.
-# The 71io variant boots through OpenSBI on the AIA platform with the RISC-V
+# Heliodor `io` boot (IOMMU + DMA): merged on top of kernel_base.config.
+# The io variant boots through OpenSBI on the AIA platform with the RISC-V
 # IOMMU in front of the SoC DMA engine; dmatest runs at boot through the
-# heliodor-dma driver and /init (linux_init_dmatest.c) checks its results.
+# heliodor-dma driver and /init (init_io.c) checks its results.
 
 # The AIA images run without V.
 # CONFIG_RISCV_ISA_V is not set
 
 # RISC-V IOMMU (platform driver, wire-signaled interrupts). IOMMU_DMA is
-# enabled for RISC-V by patches/71io-dma.patch, so the DMA API maps
+# enabled for RISC-V by patches/linux-dma.patch, so the DMA API maps
 # through a translated domain; strict mode invalidates the IOTLB on every unmap.
 CONFIG_IOMMU_SUPPORT=y
 CONFIG_RISCV_IOMMU=y

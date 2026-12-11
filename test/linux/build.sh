@@ -4,32 +4,37 @@
 # toolchain (no elf-CC/linux-LD mix, no Kconfig workarounds; see README).
 #
 #   toolchain/fetch.sh linux && source toolchain/env.sh
-#   test/linux/build.sh <variant>            # variant: 71io | 71s | 71g | 71u
-#   KERNEL_SRC=/path/to/linux test/linux/build.sh 71s   # use an existing tree
+#   test/linux/build.sh <variant>            # variant: linux | io | guest | uboot
+#   KERNEL_SRC=/path/to/linux test/linux/build.sh linux   # use an existing tree
 #
-# Without KERNEL_SRC the kernel source is expected at test/linux/src/v7.1/
-# (gitignored — fetch the kernel there yourself; variants:
-#  71io→v7.1 on the AIA platform with the IOMMU and the DMA engine booted
-#  through OpenSBI like 71s: the base config heliodor_kernel_71v.config plus
-#  configs/heliodor_kernel_71io.frag, the patches/71io-*.patch kernel patches
-#  and drivers/heliodor-dma.c, dmatest at boot, 71s→v7.1 on the AIA
-#  platform booted through OpenSBI: the base config plus
-#  configs/heliodor_kernel_71s.frag, the patches/71s-*.patch kernel patches
-#  and drivers/heliodor-reri.c (see build_sbi_boot below), 71g→the 71s kernel
-#  with the guest /init (linux_init_71s.c built with -DGUEST) for the
-#  hypervisor guest: only the Image, which `make -C test/hv aia` embeds,
-#  71u→the 71s kernel booted through OpenSBI and U-Boot (see build_71u
-#  below)). JOBS caps the make jobs (default nproc).
+# Without KERNEL_SRC the kernel source is expected at test/linux/src/$KERNEL_TAG/
+# (gitignored — fetch the kernel there yourself). Variants:
+#  linux→the kernel on the AIA platform booted through OpenSBI: the base config
+#  configs/kernel_base.config plus configs/kernel.frag, patches/linux-reri.patch
+#  and drivers/heliodor-reri.c (see build_sbi_boot below); writes
+#  test/hex/linux_rom.hex and linux_n{1,2,4}.hex.
+#  io→the kernel with the IOMMU and the DMA engine, booted through OpenSBI like
+#  linux: the base config plus configs/kernel_io.frag, patches/linux-dma.patch
+#  and drivers/heliodor-dma.c, dmatest at boot; writes linux_rom.hex (the same
+#  pre-stage) and linux_io_n{1,2}.hex.
+#  guest→the linux kernel with the guest /init (init.c built with -DGUEST) for
+#  the hypervisor guest: only the Image, which `make -C test/hv` embeds.
+#  uboot→the linux kernel booted through OpenSBI and U-Boot (see build_uboot
+#  below); writes linux_uboot_rom.hex and linux_uboot_n1.hex.
+# JOBS caps the make jobs (default nproc).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-variant="${1:?usage: build.sh <71io|71s|71g|71u>}"
+variant="${1:?usage: build.sh <linux|io|guest|uboot>}"
+
+# The kernel release the images are built from.
+KERNEL_TAG=v7.1
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
 
-# ---- 71s, 71io: OpenSBI fw_dynamic + ROM pre-stage ---------------------------
+# ---- linux, io: OpenSBI fw_dynamic + ROM pre-stage --------------------------
 # Called after the kernel build with its Image. DRAM: OpenSBI at 0x80000000,
 # the kernel at 0x80200000 (its text_offset), the DTB at 0x80600000, past the
 # kernel's image_size; OpenSBI grows the DTB in place. The ROM holds only
@@ -37,8 +42,7 @@ command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source too
 OPENSBI_TAG=v1.9
 # Clones OpenSBI at OPENSBI_TAG if needed, applies patches/opensbi-*.patch
 # (idempotent) and builds fw_dynamic at 0x80000000 into <dir>/opensbi with
-# configs/heliodor_opensbi_defconfig (only the drivers the 71s and 71io DTBs
-# need).
+# configs/opensbi_defconfig (only the drivers the linux and io DTBs need).
 build_opensbi() {
   local osrc="${OPENSBI_SRC:-$here/src/opensbi}"
   [ -d "$osrc" ] || git clone --depth 1 --branch "$OPENSBI_TAG" \
@@ -54,7 +58,7 @@ build_opensbi() {
   # PLATFORM_DEFCONFIG is a path under platform/generic/configs/.
   local defconfig
   defconfig="$(python3 -c 'import os, sys; print(os.path.relpath(*sys.argv[1:]))' \
-    "$here/configs/heliodor_opensbi_defconfig" "$osrc/platform/generic/configs")"
+    "$here/configs/opensbi_defconfig" "$osrc/platform/generic/configs")"
   rm -rf "$1/opensbi"
   mkdir -p "$1"
   make -C "$osrc" O="$1/opensbi" CROSS_COMPILE="$CC" PLATFORM=generic \
@@ -62,8 +66,8 @@ build_opensbi() {
     FW_DYNAMIC=y FW_JUMP=n FW_PAYLOAD=n FW_TEXT_START=0x80000000 -j"${JOBS:-$(nproc)}"
 }
 # build_sbi_boot <variant> <Image> <dts>:<name>...: one DRAM hex per DTB
-# (test/hex/linux_dram_<name>.hex) and the pre-stage ROM hex
-# (test/hex/linux_boot_fw_<variant>.hex).
+# (test/hex/<name>.hex) and the pre-stage ROM hex (test/hex/linux_rom.hex,
+# the same for every variant).
 build_sbi_boot() {
   local v="$1" image="$2"
   shift 2
@@ -75,7 +79,7 @@ build_sbi_boot() {
   for e in "$@"; do
     dtc -I dts -O dtb -o "$bd/${e#*:}.dtb" "$here/dts/${e%%:*}"
     python3 - "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/${e#*:}.dtb" "$dtb_addr" \
-      "$repo/test/hex/linux_dram_${e#*:}.hex" <<'PY'
+      "$repo/test/hex/${e#*:}.hex" <<'PY'
 import struct, sys
 a = sys.argv[1:]
 parts = [(open(a[i], "rb").read(), int(a[i + 1], 16)) for i in (0, 2, 4)]
@@ -100,25 +104,25 @@ PY
     -DDTB_ADDR=$dtb_addr -DFW_ADDR=$fw_addr -DKERNEL_ADDR=$kernel_addr \
     -o "$bd/prestage.elf" "$here/fw/opensbi_prestage.S"
   "${CC}objcopy" -O binary "$bd/prestage.elf" "$bd/prestage.bin"
-  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_$v.hex"
-  echo "== done: test/hex/linux_boot_fw_$v.hex + linux_dram_$v*.hex =="
+  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_rom.hex"
+  echo "== done: test/hex/linux_rom.hex and the DRAM images ${*#*:} =="
 }
 
-# ---- 71u: OpenSBI fw_dynamic -> U-Boot (S-mode) -> the 71s kernel -----------
-# A one-off image, not a gate: the 71s boot with U-Boot between OpenSBI and
-# Linux. Takes the kernel Image of `build.sh 71s` (build that first) and the
-# 71s DTB unchanged; U-Boot (UBOOT_TAG, qemu-riscv64_smode_defconfig plus
-# configs/heliodor_uboot_71u.frag, cloned into src/u-boot/) gets the DTB from
+# ---- uboot: OpenSBI fw_dynamic -> U-Boot (S-mode) -> the linux kernel -------
+# A one-off image, not a gate: the linux N=1 boot with U-Boot between OpenSBI
+# and Linux. Takes the kernel Image of `build.sh linux` (build that first) and
+# the linux_n1 DTB unchanged; U-Boot (UBOOT_TAG, qemu-riscv64_smode_defconfig plus
+# configs/uboot.frag, cloned into src/u-boot/) gets the DTB from
 # OpenSBI and runs `booti` on the Image already in DRAM. DRAM: OpenSBI at
 # 0x80000000, the kernel at 0x80200000 (its text_offset, where booti leaves
 # it), the DTB at 0x80600000, U-Boot at 0x80800000 with its early stack and
 # malloc below; U-Boot relocates itself to the top of the memory node.
 UBOOT_TAG=v2026.10
-build_71u() {
-  local bd="$here/build/71u" usrc="${UBOOT_SRC:-$here/src/u-boot}"
+build_uboot() {
+  local bd="$here/build/uboot" usrc="${UBOOT_SRC:-$here/src/u-boot}"
   local fw_addr=0x80000000 kernel_addr=0x80200000 dtb_addr=0x80600000 uboot_addr=0x80800000
-  local image="$here/build/71s/kbuild/arch/riscv/boot/Image"
-  [ -f "$image" ] || { echo "no 71s kernel at $image: run build.sh 71s first"; exit 1; }
+  local image="$here/build/linux/kbuild/arch/riscv/boot/Image"
+  [ -f "$image" ] || { echo "no linux kernel at $image: run build.sh linux first"; exit 1; }
   build_opensbi "$bd"
   local sbi="$bd/opensbi/platform/generic/firmware/fw_dynamic.bin"
 
@@ -126,22 +130,22 @@ build_71u() {
     https://github.com/u-boot/u-boot.git "$usrc"
   [ "$(git -C "$usrc" describe --tags --exact-match 2>/dev/null)" = "$UBOOT_TAG" ] || \
     { echo "U-Boot at $usrc is not $UBOOT_TAG"; exit 1; }
-  local ub="$bd/u-boot" frag="$here/configs/heliodor_uboot_71u.frag"
+  local ub="$bd/u-boot" frag="$here/configs/uboot.frag"
   make -C "$usrc" O="$ub" CROSS_COMPILE="$CC" qemu-riscv64_smode_defconfig
   ( cd "$usrc" && scripts/kconfig/merge_config.sh -m -O "$ub" "$ub/.config" "$frag" )
   make -C "$usrc" O="$ub" CROSS_COMPILE="$CC" olddefconfig
   grep -q "^CONFIG_TEXT_BASE=$uboot_addr$" "$ub/.config" || { echo "U-Boot TEXT_BASE is not $uboot_addr"; exit 1; }
   make -C "$usrc" O="$ub" CROSS_COMPILE="$CC" -j"${JOBS:-$(nproc)}"
 
-  dtc -I dts -O dtb -o "$bd/71u.dtb" "$here/dts/heliodor_71s.dts"
-  python3 - "$repo/test/hex/linux_dram_71u.hex" "$ub/System.map" "$ub/.config" \
-    "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/71u.dtb" "$dtb_addr" "$ub/u-boot.bin" "$uboot_addr" <<'PY'
+  dtc -I dts -O dtb -o "$bd/linux_n1.dtb" "$here/dts/linux_n1.dts"
+  python3 - "$repo/test/hex/linux_uboot_n1.hex" "$ub/System.map" "$ub/.config" \
+    "$sbi" "$fw_addr" "$image" "$kernel_addr" "$bd/linux_n1.dtb" "$dtb_addr" "$ub/u-boot.bin" "$uboot_addr" <<'PY'
 import re, struct, sys
 out, smap, cfg = sys.argv[1:4]
 a = sys.argv[4:]
 parts = [(open(a[i], "rb").read(), int(a[i + 1], 16)) for i in range(0, len(a), 2)]
 sbi, kimg, dtb, ub = parts
-# The memory node of the 71s DTB; the page above it holds tohost.
+# The memory node of the linux_n1 DTB; the page above it holds tohost.
 mem_end = 0x80000000 + 0x1FFE000
 syms = {}
 for l in open(smap):
@@ -177,31 +181,32 @@ PY
     -DDTB_ADDR=$dtb_addr -DFW_ADDR=$fw_addr -DKERNEL_ADDR=$uboot_addr \
     -o "$bd/prestage.elf" "$here/fw/opensbi_prestage.S"
   "${CC}objcopy" -O binary "$bd/prestage.elf" "$bd/prestage.bin"
-  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_boot_fw_71u.hex"
-  echo "== done: test/hex/linux_boot_fw_71u.hex + linux_dram_71u.hex =="
+  python3 "$repo/test/c/bin2hex.py" "$bd/prestage.bin" "$repo/test/hex/linux_uboot_rom.hex"
+  echo "== done: test/hex/linux_uboot_rom.hex + linux_uboot_n1.hex =="
 }
-if [ "$variant" = 71u ]; then build_71u; exit 0; fi
+if [ "$variant" = uboot ]; then build_uboot; exit 0; fi
 
 # ---- per-variant parameters -------------------------------------------------
 # march note: binutils >= 2.38 requires `zicsr` to be explicit in -march for CSR
 # instructions, so the init uses rv64imac_zicsr (rv64gcv already implies it).
+# kpatch, kdrv and kfrag are the variant's kernel patch, out-of-tree driver
+# (copied to <kernel>/drivers/<kdrv>) and config fragment: guest builds the
+# linux kernel.
 case "$variant" in
-  71s) ksrc=v7.1;  dts=heliodor_71s.dts; init=linux_init_71s.c; imarch=rv64gcv
-        base_snap=heliodor_kernel_71v.config ;;
-  71g) ksrc=v7.1;  dts=../../hv/guest_aia.dts; init=linux_init_71s.c; imarch=rv64imac_zicsr; icflags=-DGUEST
-        base_snap=heliodor_kernel_71v.config; kvar=71s ;;
-  71io) ksrc=v7.1; dts=heliodor_71io.dts; init=linux_init_dmatest.c; imarch=rv64imafdc_zicsr
-        base_snap=heliodor_kernel_71v.config ;;
-  *)   echo "unknown variant '$variant'"; exit 1 ;;
+  linux) init=init.c; imarch=rv64gcv
+         kpatch=linux-reri.patch; kdrv=misc/heliodor-reri.c; kfrag=kernel.frag ;;
+  guest) init=init.c; imarch=rv64imac_zicsr; icflags=-DGUEST
+         kpatch=linux-reri.patch; kdrv=misc/heliodor-reri.c; kfrag=kernel.frag ;;
+  io)    init=init_io.c; imarch=rv64imafdc_zicsr
+         kpatch=linux-dma.patch; kdrv=dma/heliodor-dma.c; kfrag=kernel_io.frag ;;
+  *)     echo "unknown variant '$variant'"; exit 1 ;;
 esac
 
-# kvar names the patches, drivers and fragment: 71g builds the 71s kernel.
-kvar="${kvar:-$variant}"
-KERNEL_SRC="${KERNEL_SRC:-$here/src/$ksrc}"
+KERNEL_SRC="${KERNEL_SRC:-$here/src/$KERNEL_TAG}"
 [ -d "$KERNEL_SRC" ] || { echo "kernel source not found at $KERNEL_SRC (set KERNEL_SRC=...)"; exit 1; }
 
 bd="$here/build/$variant"; mkdir -p "$bd"
-echo "== variant $variant  kernel=$KERNEL_SRC  dts=$dts  init=$init =="
+echo "== variant $variant  kernel=$KERNEL_SRC  init=$init =="
 
 # ---- 1. userspace /init + initramfs cpio ------------------------------------
 # -mno-relax is REQUIRED for the -nostartfiles init: gp is uninitialised, so
@@ -233,26 +238,19 @@ grep -q 'VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT && BROKEN' "$KERNEL_SRC/ar
   sed -i 's/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT$/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO \&\& 64BIT \&\& BROKEN/' \
     "$KERNEL_SRC/arch/riscv/Kconfig"
 
-# Kernel patches and out-of-tree sources of the variant (idempotent).
-for p in "$here"/patches/"$kvar"-*.patch; do
-  [ -f "$p" ] || continue
-  if ! patch -d "$KERNEL_SRC" -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1; then
-    patch -d "$KERNEL_SRC" -p1 -N -s < "$p"
-  fi
-done
-if [ "$variant" = 71io ]; then
-  cp "$here/drivers/heliodor-dma.c" "$KERNEL_SRC/drivers/dma/heliodor-dma.c"
+# The variant's kernel patch and out-of-tree driver (idempotent).
+p="$here/patches/$kpatch"
+if ! patch -d "$KERNEL_SRC" -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1; then
+  patch -d "$KERNEL_SRC" -p1 -N -s < "$p"
 fi
-if [ "$kvar" = 71s ]; then
-  cmp -s "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c" || \
-    cp "$here/drivers/heliodor-reri.c" "$KERNEL_SRC/drivers/misc/heliodor-reri.c"
-fi
+cmp -s "$here/drivers/${kdrv#*/}" "$KERNEL_SRC/drivers/$kdrv" || \
+  cp "$here/drivers/${kdrv#*/}" "$KERNEL_SRC/drivers/$kdrv"
 
-# Config: the committed base snapshot plus configs/heliodor_kernel_<kvar>.frag.
+# Config: the committed base snapshot plus the variant's fragment.
 mkdir -p "$bd/kbuild"
-cp "$here/configs/$base_snap" "$bd/kbuild/.config"
+cp "$here/configs/kernel_base.config" "$bd/kbuild/.config"
 "$KERNEL_SRC/scripts/kconfig/merge_config.sh" -m -O "$bd/kbuild" "$bd/kbuild/.config" \
-  "$here/configs/heliodor_kernel_${kvar}.frag"
+  "$here/configs/$kfrag"
 # Point the embedded initramfs at our cpio.
 "$KERNEL_SRC/scripts/config" --file "$bd/kbuild/.config" \
   --set-str INITRAMFS_SOURCE "$bd/initramfs.list"
@@ -260,21 +258,21 @@ make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" olddefconfig
 make -C "$KERNEL_SRC" ARCH=riscv CROSS_COMPILE="$CC" O="$bd/kbuild" -j"${JOBS:-$(nproc)}" Image
 
 image="$bd/kbuild/arch/riscv/boot/Image"
-if [ "$kvar" = 71s ]; then
+if [ "$variant" = linux ] || [ "$variant" = guest ]; then
   for c in HOTPLUG_CPU SYSFS PERF_EVENTS RISCV_PMU_SBI HELIODOR_RERI HVC_RISCV_SBI RISCV_ISA_V; do
     grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
   done
-  if [ "$variant" = 71g ]; then
-    echo "== done: $image (make -C test/hv aia embeds it) =="
+  if [ "$variant" = guest ]; then
+    echo "== done: $image (make -C test/hv embeds it) =="
     exit 0
   fi
-  build_sbi_boot 71s "$image" heliodor_71s.dts:71s heliodor_71s_2hart.dts:71s_2hart heliodor_71s_4hart.dts:71s_4hart
+  build_sbi_boot linux "$image" linux_n1.dts:linux_n1 linux_n2.dts:linux_n2 linux_n4.dts:linux_n4
   exit 0
 fi
-if [ "$variant" = 71io ]; then
+if [ "$variant" = io ]; then
   for c in IOMMU_SUPPORT RISCV_IOMMU HELIODOR_DMA DMATEST HVC_RISCV_SBI; do
     grep -q "^CONFIG_$c=y" "$bd/kbuild/.config" || { echo "CONFIG_$c not set"; exit 1; }
   done
-  build_sbi_boot 71io "$image" heliodor_71io.dts:71io heliodor_71io_2hart.dts:71io_2hart
+  build_sbi_boot io "$image" linux_io_n1.dts:linux_io_n1 linux_io_n2.dts:linux_io_n2
   exit 0
 fi

@@ -10,7 +10,7 @@
 Sets (SETS): gc = run_gc.py (the arch and directed lists, mv_probe included),
 act = run_act.py --cosim (all ACT4 suites), gr/grp/grv/grvp/grh/grvh =
 run_gr.py with its default seeds (scalar, privileged, vector, vector +
-privileged, H, H + vector), boot = the N=1 71s boot under the cosim. Needs
+privileged, H, H + vector), linux = the `linux` N=1 boot under the cosim. Needs
 SPIKE_HOME, as the runners do.
 
 `report` merges <out>/raw/*/ into <out>/report.json and <out>/summary.txt:
@@ -53,9 +53,9 @@ SETS = {
     "grvp": [sys.executable, str(MASTER / "test" / "gr" / "run_gr.py"), "--core", "{core}", "--vec", "--priv"],
     "grh": [sys.executable, str(MASTER / "test" / "gr" / "run_gr.py"), "--core", "{core}", "--hyp"],
     "grvh": [sys.executable, str(MASTER / "test" / "gr" / "run_gr.py"), "--core", "{core}", "--hyp", "--vec"],
-    "boot": ["{veryl}", "test", "--ignored", "--test", "test_cosim_spike_w2_linux_boot_71s", "--format", "json"],
+    "linux": ["{veryl}", "test", "--ignored", "--test", "test_cosim_w2_linux_n1", "--format", "json"],
 }
-DEFAULT_SETS = "gc,act,gr,grp,grv,grvp,grh,grvh,boot"
+DEFAULT_SETS = "gc,act,gr,grp,grv,grvp,grh,grvh,linux"
 
 # Implemented instructions the GR tables leave out (they list what the
 # generator emits): stalls, Debug Mode and sp writes. objdump -M no-aliases

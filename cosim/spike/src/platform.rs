@@ -245,9 +245,9 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             (v, DRAM_BASE)
         }
         // 32 MiB of DRAM, the firmware ROM at 0, the RERI banks, the APLIC S
-        // domain and the IMSIC windows (MAP_BOOT_AIA_RAS); the APLIC M domain
+        // domain and the IMSIC windows (MAP_LINUX); the APLIC M domain
         // sits in the PLIC window.
-        "boot_aia_ras" => {
+        "linux" => {
             let mut v = vec![mem(DRAM_BASE, 32 << 20), mem(0, 0x4000)];
             v.extend(devices);
             v.extend([
@@ -258,6 +258,6 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             ]);
             (v, 0)
         }
-        _ => bail!("unknown MAP {name:?} (arch, aia, ras or boot_aia_ras)"),
+        _ => bail!("unknown MAP {name:?} (arch, aia, ras or linux)"),
     })
 }

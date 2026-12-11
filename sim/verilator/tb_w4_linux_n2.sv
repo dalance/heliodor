@@ -1,7 +1,8 @@
-// SystemVerilog wrapper to run the N=2 SMP SoC Linux 7.1 AIA OpenSBI (71s) boot on the
-// core (CORE = W2) on an external SV simulator. Drives heliodor_boot_soc_harness
-// as test_soc_71s_smp_linux_boot_2hart does; polls o_pass (SBI shutdown store to
-// TOHOST_PA, PASS_ANY) and o_fail (any hart checker or failure).
+// SystemVerilog wrapper to run the `linux` N=2 boot (OpenSBI on the AIA
+// platform) on the W4 core on an external SV simulator. Drives
+// heliodor_boot_soc_harness as test_w4_linux_n2 does; polls o_pass (SBI
+// shutdown store to TOHOST_PA, PASS_ANY) and o_fail (any hart checker or
+// failure).
 // See CLAUDE.md "Running Tests on Verilator" for the build/run commands.
 // AXI_SEL picks the tb AXI4 slave timing (0 FIXED, 1 SLOW, 2 BACKPRESSURE,
 // 3 REORDER) and AXI_SEED its seed; set them at build time with -G, e.g.
@@ -9,7 +10,7 @@
 
 `timescale 1ns/1ps
 
-module tb_soc_71s_smp_linux_boot_2hart_w2 #(
+module tb_w4_linux_n2 #(
     parameter int unsigned AXI_SEL  = 0,
     parameter int unsigned AXI_SEED = 1
 );
@@ -28,10 +29,10 @@ module tb_soc_71s_smp_linux_boot_2hart_w2 #(
 
     heliodor_boot_soc_harness #(
         .N_HARTS (32'd2),
-        .FW_HEX  ("test/hex/linux_boot_fw_71s.hex"),
-        .DRAM_HEX("test/hex/linux_dram_71s_2hart.hex"),
-        .PMA_N      (heliodor_tb_platform_pkg::MAP_BOOT_AIA_RAS_N),
-        .PMA_REGIONS(heliodor_tb_platform_pkg::MAP_BOOT_AIA_RAS),
+        .FW_HEX  ("test/hex/linux_rom.hex"),
+        .DRAM_HEX("test/hex/linux_n2.hex"),
+        .PMA_N      (heliodor_tb_platform_pkg::MAP_LINUX_N),
+        .PMA_REGIONS(heliodor_tb_platform_pkg::MAP_LINUX),
         .IRQ_ARCH   (heliodor_soc_pkg::IrqArch_AIA),
         .RNMI_EN    (1'b1),
         .PASS_BY_X3 (1'b0),
@@ -41,7 +42,7 @@ module tb_soc_71s_smp_linux_boot_2hart_w2 #(
         .PROBE_LOG2 (32'd20),
         .AXI_CFG (AXI_CFG),
         .AXI_SEED(AXI_SEED),
-        .CORE    (heliodor_soc_pkg::CoreSel_W2)
+        .CORE    (heliodor_soc_pkg::CoreSel_W4)
     ) dut (
         .clk      (clk),
         .rst      (rst),
@@ -68,13 +69,13 @@ module tb_soc_71s_smp_linux_boot_2hart_w2 #(
             @(posedge clk);
             if (pass || fail) break;
             if (i % 5_000_000 == 0)
-                $display("  [W2 71s N=2] cy=%0d instret=%0d x3=%h", cycles, instret, x3);
+                $display("  [W4 linux N=2] cy=%0d instret=%0d x3=%h", cycles, instret, x3);
         end
-        $display("[tb_soc_71s_smp_linux_boot_2hart_w2] axi_sel=%0d seed=%0d pass=%0b fail=%0b x3=%h cy=%0d instret=%0d", AXI_SEL, AXI_SEED, pass, fail, x3, cycles, instret);
+        $display("[tb_w4_linux_n2] axi_sel=%0d seed=%0d pass=%0b fail=%0b x3=%h cy=%0d instret=%0d", AXI_SEL, AXI_SEED, pass, fail, x3, cycles, instret);
         if (pass)
-            $display("W2 71s SMP(N=2) LINUX BOOT PASSED on Verilator (SBI shutdown store)");
+            $display("W4 LINUX(N=2) BOOT PASSED on Verilator (SBI shutdown store)");
         else
-            $display("W2 71s SMP(N=2) did NOT pass within %0d cy (fail=%0b)", MAX_CY, fail);
+            $display("W4 LINUX(N=2) did NOT pass within %0d cy (fail=%0b)", MAX_CY, fail);
         $finish;
     end
 endmodule

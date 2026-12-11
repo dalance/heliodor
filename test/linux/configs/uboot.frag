@@ -1,4 +1,4 @@
-# U-Boot for the 71u boot (OpenSBI fw_dynamic -> U-Boot in S-mode -> Linux 7.1):
+# U-Boot for the uboot boot (OpenSBI fw_dynamic -> U-Boot in S-mode -> Linux):
 # merged on top of qemu-riscv64_smode_defconfig. U-Boot takes its control DTB
 # from OpenSBI (a1) and boots the kernel Image already in DRAM with booti;
 # everything that probes or scans devices the SoC does not have is off.

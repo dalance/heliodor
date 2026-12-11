@@ -1,8 +1,8 @@
-# Heliodor 7.1 boot through OpenSBI: merged on top of heliodor_kernel_71v.config.
-# /init (linux_init_71s.c) checks the SBI services only a standard firmware
+# Heliodor `linux` boot through OpenSBI: merged on top of kernel_base.config.
+# /init (init.c) checks the SBI services only a standard firmware
 # provides: HSM hart stop and start through CPU hotplug, and the SBI PMU
 # through perf_event_open. It also injects errors into the RERI banks, which
-# the heliodor-reri driver (patches/71s-reri.patch) handles in S-mode, and runs
+# the heliodor-reri driver (patches/linux-reri.patch) handles in S-mode, and runs
 # a user-space vector self-test (V comes from the base config).
 
 # The vector unaligned-access probe runs in a kthread whose function is __init:
