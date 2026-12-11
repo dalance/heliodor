@@ -1217,6 +1217,43 @@ D の実装 (編集のみ、カーネルの build と起動はまだ):
 - メモリの配置 (DRAM の hex を作るときに assert する): OpenSBI 0x80000000 (277,880 バイト)、カーネル 0x80200000 (Image 2,147,328 バイト、image_size 0x243000、booti は text_offset の位置にあるのでそのまま使う)、DTB 0x80600000 (3,137 バイト、OpenSBI がその場で広げる)、U-Boot 0x80800000〜0x8084ee18 (u-boot.bin 323,096 バイト)。U-Boot の relocation 前の stack は 0x80800000 から下で、その下に early malloc (0x4000) と gd を取る。assert は、カーネルの image_size が DTB の手前で終わること、DTB + 64 KiB が early malloc の 64 KiB 下に収まること、U-Boot が TEXT_BASE に link されていること、U-Boot の image が memory node の上 8 MiB (relocation の行き先) に掛からないこと、各部分が重ならず memory node (0x1FFE000) に収まること。malloc は 2 MiB (既定の 8 MiB は 32 MiB の DRAM には大きい)。initramfs はカーネルに埋め込み。DRAM の hex は 2,177,926 語。
 - 試験: `tb/test_soc_linux_boot_71u.veryl` の `test_soc_71u_linux_boot` (N=1、`#[ignore]`、71s の N=1 と同じ harness、地図 `MAP_BOOT_AIA_RAS`、`SEC_EXP`)。cycle の上限は 100M で仮のもの (U-Boot の分を測ってから決める)。まだ走らせていない。
 
+#### 手順 7 の設計と結果: 71io を OpenSBI に移す (2026-12-11)
+
+branch `phase17/io7` (`e9121e8d` から、worktree `.wt/io7`)。RTL は変えていない。
+
+旧ファームウェア (`linux_boot_fw.S` の `-DAIA -DDMA_M_PAGE -DRNMI`) が 71io のためにしていたこと:
+
+- PMP の entry 0 (NAPOT 4 KiB、権限なし、lock なし) で DMA エンジンの M のページ (0x10011000) を S と U から隠し、entry 1 で残りの全空間を許す。M のページ (チャネルごとの device_id と PASID) にファームウェアは何も書かない。device_id はリセット値のチャネル番号、PASID は 0 のまま使う。IOMMU も DMA エンジンも M-mode の設定は要らない (IOMMU は S のドライバが全て設定する)。
+- 他は 71a と同じ AIA の初期化 (mstateen0、menvcfg、APLIC の委譲、NMIE、hart_lottery の消去、自作の SBI)。どれも OpenSBI と前段が代わりに行う (71s と同じ)。
+
+したがってファームウェアの特別な処理は M のページを隠すことだけで、OpenSBI のドメインの DT の記述で置き換えられる。自作のコードは足していない。
+
+構成:
+
+- DTB (`heliodor_71io*.dts`): 71s の DTB の M の割込み制御器 (APLIC の M ドメインと IMSIC の M ファイル)、`syscon-poweroff` と `syscon-reboot` を足した。71s の Smepmp、Sscofpmf、Zkr、PMU の節、RERI は足していない (71io で確かめるのは I/O の経路なので)。`/chosen` に `opensbi,domain,config` を置き、その下に:
+  - `opensbi,domain,memregion` を 2 つ: M のページ (`base` 0x10011000、`order` 12、`mmio`) と全空間 (`base` 0、`order` 64)。
+  - `opensbi,domain,instance` の `linux`: `possible-harts` は全ての cpu、`regions = <&dma_mpage 0x0>, <&allmem 0x3f>` (M のページは M も S/U も権限 0、残りは全て許す)、`boot-hart` は cpu0、`system-reset-allowed` (無いと SRST の shutdown が拒まれる)。
+  - 各 cpu の節に `opensbi-domain = <&linux_domain>`。boot hart のドメインなので、`next-addr`、`next-mode`、`next-arg1` は書かずに `fw_dynamic_info` の値 (0x80200000、S) と DTB の番地がそのまま使われる。
+  - OpenSBI はドメインの領域を順序 (小さい順) に並べ、root から M 専用の領域 (ファームウェア、ACLINT、APLIC と IMSIC の M) を引き継いで PMP に書く。権限 0 の領域は pmpcfg 0x18 (NAPOT、RWX なし、lock なし) になる。Linux に渡す前に `opensbi-domain` の property と `opensbi,domain,config` の節を消す。
+- `/init` (`linux_init_dmatest.c`): 確かめる内容は同じ。失敗のときに眠り続けて cycle の上限で落ちる代わりに reboot し、syscon-reboot が tohost に 3 を書いてすぐに失敗で終わる。
+- カーネル: `heliodor_kernel_71io.frag` に `HVC_RISCV_SBI`、`CMDLINE ""`、`CMDLINE_FORCE` なしを足し、dmatest の引数を DT の `bootargs` (`console=hvc0` も) に移した。71io は `SYSFS` を立てていないので `LEGACY_PTYS` はそのまま。
+- `build.sh`: 71s の OpenSBI の段を `build_sbi_boot <variant> <Image> <dts>:<name>...` に一般化し、71s と 71io で共用した。71io は `IOMMU_SUPPORT`、`RISCV_IOMMU`、`HELIODOR_DMA`、`DMATEST`、`HVC_RISCV_SBI` が `=y` でなければ止める。前段の hex (`linux_boot_fw_71io.hex`) は 71s のものとバイト単位で同じ。DRAM の配置も 71s と同じ (OpenSBI 0x80000000、カーネル 0x80200000、DTB 0x80600000)。旧ファームウェアの経路の `extra_dts` は 71io だけが使っていたので外した。`linux_boot_fw.S` の `-DDMA_M_PAGE` は使う系統が無くなったが、ファームウェアごと手順 10 で外す。
+- 試験 (`tb/test_soc_linux_boot_71io.veryl` の 4 つ、名前は変えていない): `PASS_BY_X3` 0、`TOHOST_PA` 0x81FFE008、N=2 は `PASS_ANY`。地図は `MAP_BOOT_AIA_IOMMU` のまま (M の APLIC と IMSIC を既に含む)。
+- `boot_soc_harness` に `PMP_HIDE_PA` を足した (既定 0、他の試験の出力は変わらない)。retire した CSR の書き込みから各 PMP entry の最後の pmpaddr と pmpcfg の byte を追い、`PMP_HIDE_PA` の NAPOT 4 KiB の符号 ((PA >> 2) | 0x1ff) と cfg 0x18 を持つ entry が無ければ合格にしない。71io の 4 つの試験で 0x10011000。ドメインの記述を誤って M のページが S に見えると、この確認で落ちる (dmatest は M のページに触れないので、起動だけでは分からない)。
+
+結果 (全て合格、fell_back 0、dmatest は両チャネル 16 tests 0 failures、`dmatest-init: PASS`、M のページは PMP の entry 8):
+
+| boot | 旧ファームウェア | OpenSBI |
+|---|---|---|
+| W2 N=1 | 22,448,648 | 30,456,102 (+35.7 %、instret 33,225,906) |
+| W2 N=2 | 29,716,715 | 28,685,839 (−3.5 %) |
+| W4 N=1 | 18,532,323 | 23,885,993 (+28.9 %) |
+| W4 N=2 | (記録なし) | 23,320,120 |
+
+N=1 の増分は 71s の手順 1 と同じく OpenSBI の起動 (DT の線形な走査) とカーネルの差。N=2 が速いのは 71a と同じ理由 (旧ファームウェアの HSM の待ちのループが無い)。`veryl check` は警告 0。手順ごとのゲート (suite、lockstep、hvlinux_aia、N=2) は、手順 5 から 9 の branch をまとめた後に 1 回回す (2026-12-11、ユーザ)。
+
+カーネルの build: 共有の `test/linux/src/v7.1` には 71io の patch と driver が入っていないので、worktree の `test/linux/src/v7.1` に `git clone --shared` した木で build した (共有の木は変えていない)。
+
 ## 10. 未決
 
 無し (2026-12-05 に §4.5、§4.7、§4.4 の GEILEN、§6 の DMA エンジンを決定)。

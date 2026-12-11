@@ -6,7 +6,8 @@
  * polls the kernel log until every channel has reported its summary, then
  * powers off only if the IOMMU probed, the DMA engine is attached to an
  * IOMMU DMA domain, and every summary has tests run and 0 failures.
- * Otherwise it sleeps forever, and the boot test fails on its cycle limit.
+ * Otherwise it reboots: the DTB's syscon-reboot then writes a failure code
+ * to the harness's tohost.
  */
 
 #define SYS_write   64
@@ -19,6 +20,7 @@
 #define LINUX_REBOOT_MAGIC1        0xfee1dead
 #define LINUX_REBOOT_MAGIC2        672274793
 #define LINUX_REBOOT_CMD_POWER_OFF 0x4321fedc
+#define LINUX_REBOOT_CMD_RESTART   0x01234567
 
 /* Both channels of the DMA engine run one dmatest thread each. */
 #define DMATEST_CHANNELS 2
@@ -152,8 +154,10 @@ void _start(void) {
 
     if (!ok) {
         puts1("dmatest-init: FAIL\n");
+        syscall4(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                 LINUX_REBOOT_CMD_RESTART, 0);
         for (;;)
-            sleep_ms(1000);
+            ;
     }
 
     puts1("dmatest-init: PASS\n");

@@ -1,23 +1,53 @@
 /dts-v1/;
 
-/* Heliodor DTS for Linux 7.1 with the IOMMU and the DMA engine (2-hart):
- * the AIA platform (the APLIC S domain and the IMSIC S files) with the RISC-V
- * IOMMU (0x03010000, wire interrupts on APLIC
+/* Heliodor DTS for Linux 7.1 with the IOMMU and the DMA engine booted
+ * through OpenSBI (2-hart): the AIA platform (the APLIC S domain and the
+ * IMSIC S files) with the RISC-V IOMMU (0x03010000, wire interrupts on APLIC
  * sources 14-16) and the SoC DMA engine's S page (0x10010000, one wire
  * interrupt per channel on sources 12 and 13). Channel c's requests carry
  * device_id c, so the engine has two IOMMU IDs. Both reach memory through
- * the coherent I/O path. The firmware's PMP hides the engine's M page
- * (0x10011000) from S. */
+ * the coherent I/O path.
+ * The M-level interrupt controllers, poweroff and reboot are those of
+ * heliodor_71s.dts. Every hart runs in the OpenSBI domain "linux", which
+ * has no access to the engine's M page (0x10011000, each channel's
+ * device_id and PASID): OpenSBI turns the domain's regions into PMP
+ * entries, so S and U fault on that page.
+ * memory = 32MB - 8KB; the poweroff word sits in the top 8KB. */
 
 / {
 	#address-cells = <2>;
 	#size-cells = <2>;
 	compatible = "heliodor,rv64";
-	model = "Heliodor RV64GC (2-hart)";
+	model = "Heliodor RV64GC (2-hart, OpenSBI, IOMMU)";
 
 	chosen {
-		bootargs = "earlycon=sbi no4lvl nokaslr";
+		bootargs = "earlycon=sbi console=hvc0 no4lvl nokaslr dmatest.run=1 dmatest.wait=1 dmatest.iterations=16 dmatest.test_buf_size=2048 dmatest.threads_per_chan=1";
 		stdout-path = "/soc/serial@10000000";
+
+		opensbi-domains {
+			compatible = "opensbi,domain,config";
+
+			dma_mpage: dma-mpage {
+				compatible = "opensbi,domain,memregion";
+				base = <0x0 0x10011000>;
+				order = <12>;
+				mmio;
+			};
+
+			allmem: allmem {
+				compatible = "opensbi,domain,memregion";
+				base = <0x0 0x0>;
+				order = <64>;
+			};
+
+			linux_domain: linux {
+				compatible = "opensbi,domain,instance";
+				possible-harts = <&cpu0>, <&cpu1>;
+				regions = <&dma_mpage 0x0>, <&allmem 0x3f>;
+				boot-hart = <&cpu0>;
+				system-reset-allowed;
+			};
+		};
 	};
 
 	cpus {
@@ -25,10 +55,11 @@
 		#size-cells = <0>;
 		timebase-frequency = <10000000>;
 
-			cpu@0 {
+			cpu0: cpu@0 {
 				device_type = "cpu";
 				compatible = "riscv";
 				reg = <0>;
+				opensbi-domain = <&linux_domain>;
 				riscv,isa = "rv64imafdc_zicbom_zicboz_zicntr_zihintpause_zihpm_zba_zbb_zbs_zawrs_smaia_ssaia_sstc_svadu_svinval_svnapot_svpbmt";
 				riscv,isa-base = "rv64i";
 				riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
@@ -48,10 +79,11 @@
 				};
 			};
 
-			cpu@1 {
+			cpu1: cpu@1 {
 				device_type = "cpu";
 				compatible = "riscv";
 				reg = <1>;
+				opensbi-domain = <&linux_domain>;
 				riscv,isa = "rv64imafdc_zicbom_zicboz_zicntr_zihintpause_zihpm_zba_zbb_zbs_zawrs_smaia_ssaia_sstc_svadu_svinval_svnapot_svpbmt";
 				riscv,isa-base = "rv64i";
 				riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
@@ -77,6 +109,25 @@
 		reg = <0x0 0x80000000 0x0 0x1FFE000>;
 	};
 
+	exit_syscon: syscon@81ffe000 {
+		compatible = "syscon";
+		reg = <0x0 0x81ffe000 0x0 0x1000>;
+	};
+
+	poweroff {
+		compatible = "syscon-poweroff";
+		regmap = <&exit_syscon>;
+		offset = <0x8>;
+		value = <0x1>;
+	};
+
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&exit_syscon>;
+		offset = <0x8>;
+		value = <0x3>;
+	};
+
 	soc {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -90,6 +141,16 @@
 			                      <&cpu1_intc 3>, <&cpu1_intc 7>;
 		};
 
+		imsics_m: interrupt-controller@24000000 {
+			compatible = "riscv,imsics";
+			reg = <0x0 0x24000000 0x0 0x2000>;
+			#interrupt-cells = <0>;
+			interrupt-controller;
+			msi-controller;
+			interrupts-extended = <&cpu0_intc 11>, <&cpu1_intc 11>;
+			riscv,num-ids = <255>;
+		};
+
 		imsics: interrupt-controller@28000000 {
 			compatible = "riscv,imsics";
 			reg = <0x0 0x28000000 0x0 0x4000>;
@@ -99,6 +160,17 @@
 			interrupts-extended = <&cpu0_intc 9>, <&cpu1_intc 9>;
 			riscv,num-ids = <255>;
 			riscv,guest-index-bits = <1>;
+		};
+
+		aplic_m: interrupt-controller@c000000 {
+			compatible = "riscv,aplic";
+			reg = <0x0 0xc000000 0x0 0x4000>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			msi-parent = <&imsics_m>;
+			riscv,num-sources = <31>;
+			riscv,children = <&aplic>;
+			riscv,delegation = <&aplic 1 31>;
 		};
 
 		aplic: interrupt-controller@d000000 {

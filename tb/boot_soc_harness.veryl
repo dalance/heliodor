@@ -33,6 +33,10 @@
 // SEC_EXP: the run passes only if retired CSR writes set mseccfg.MML and
 // SSEED (the firmware enabled Smepmp and Zkr for S) and an S-mode seed
 // access returned entropy, so a firmware or kernel that skips either fails.
+// PMP_HIDE_PA: the run passes only if, after the last retired PMP CSR
+// writes, some PMP entry is a NAPOT 4 KiB entry over PMP_HIDE_PA with no
+// permissions and no lock (pmpcfg byte 0x18), as firmware sets up to hide a
+// machine page from S and U.
 // RERI_EN gives the SoC its RERI error banks (the SoC's default).
 // ECC_EN gives it check bits on the core and L2 SRAM arrays (the SoC's
 // default). With ECC_INJ_PA, a store of a | sel to ECC_INJ_PA injects an
@@ -88,6 +92,7 @@ module boot_soc_harness #(
     param RNMI_EN    : bit                                = 1'b0                           ,
     param PASS_ANY   : bit                                = 1'b0                           ,
     param SEC_EXP    : bit                                = 1'b0                           ,
+    param PMP_HIDE_PA: bit <64>                           = 64'd0                          ,
     param RNMI_PA    : bit <64>                           = 64'd0                          ,
     param CRIT_EXP   : bit                                = 1'b0                           ,
     param IOMMU_EN   : bit                                = 1'b1                           ,
@@ -278,6 +283,35 @@ module boot_soc_harness #(
                 }
                 if retire[i].valid && !retire[i].trap && retire[i].csr_valid && retire[i].csr_addr == 12'h015 && retire[i].priv == 2'd1 && !retire[i].virt && retire[i].rd_wdata[31:30] == 2'b10 {
                     sec_seed = 1'b1;
+                }
+            }
+        }
+    }
+
+    // Bit j: pmpaddr j holds the NAPOT 4 KiB encoding of PMP_HIDE_PA (hide_a),
+    // pmpcfg byte j is 0x18 (hide_c).
+    var hide_a: logic<16>;
+    var hide_c: logic<16>;
+    always_ff {
+        if_reset {
+            hide_a = 16'd0;
+            hide_c = 16'd0;
+        } else if PMP_HIDE_PA != 64'd0 {
+            for i in 0..N_HARTS * RL {
+                if retire[i].valid && !retire[i].trap && retire[i].csr_valid {
+                    for j in 0..16 {
+                        if retire[i].csr_addr == 12'h3b0 + j {
+                            hide_a[j] = retire[i].csr_wdata == ((PMP_HIDE_PA >> 2) | 64'h1ff);
+                        }
+                    }
+                    for j in 0..8 {
+                        if retire[i].csr_addr == 12'h3a0 {
+                            hide_c[j] = retire[i].csr_wdata[j step 8] == 8'h18;
+                        }
+                        if retire[i].csr_addr == 12'h3a2 {
+                            hide_c[j + 8] = retire[i].csr_wdata[j step 8] == 8'h18;
+                        }
+                    }
                 }
             }
         }
@@ -1128,7 +1162,7 @@ module boot_soc_harness #(
         );
     }
 
-    assign o_pass    = pass0 && !any_fail && (!CRIT_EXP || crit_err[0]) && (!AXI_ERR_EXP || axi_err[1:0] == 2'b11) && mm_err == MMIO_ERR_EXP && (!DMI_EN || seq_done) && (!(IO_SCRIPT || IO_LOAD) || io_done) && (!SEC_EXP || (sec_mml && sec_sseed && sec_seed));
+    assign o_pass    = pass0 && !any_fail && (!CRIT_EXP || crit_err[0]) && (!AXI_ERR_EXP || axi_err[1:0] == 2'b11) && mm_err == MMIO_ERR_EXP && (!DMI_EN || seq_done) && (!(IO_SCRIPT || IO_LOAD) || io_done) && (!SEC_EXP || (sec_mml && sec_sseed && sec_seed)) && (PMP_HIDE_PA == 64'd0 || (hide_a & hide_c) != 16'd0);
     // The load master's read back comes after hart 0 is done.
     assign o_fail    = any_fail || (IO_LOAD && io_bad) || (!CRIT_EXP && crit_err != 0);
     assign o_x3      = h_x3[0];
@@ -1173,6 +1207,9 @@ module boot_soc_harness #(
             }
             if SEC_EXP {
                 $display("boot: mseccfg.MML=%b SSEED=%b S-mode seed=%b", sec_mml, sec_sseed, sec_seed);
+            }
+            if PMP_HIDE_PA != 64'd0 {
+                $display("boot: PMP hide pmpaddr=%b pmpcfg=%b", hide_a, hide_c);
             }
             if PASS_ANY {
                 for h in 0..N_HARTS {

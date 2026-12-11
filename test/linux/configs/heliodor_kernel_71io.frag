@@ -1,7 +1,7 @@
 # Heliodor 7.1 IOMMU + DMA boot: merged on top of heliodor_kernel_71v.config.
-# The 71io variant runs on the AIA platform with the RISC-V IOMMU in front of
-# the SoC DMA engine; dmatest runs at boot through the heliodor-dma driver and
-# /init (linux_init_dmatest.c) checks its results.
+# The 71io variant boots through OpenSBI on the AIA platform with the RISC-V
+# IOMMU in front of the SoC DMA engine; dmatest runs at boot through the
+# heliodor-dma driver and /init (linux_init_dmatest.c) checks its results.
 
 # The AIA images run without V.
 # CONFIG_RISCV_ISA_V is not set
@@ -19,8 +19,14 @@ CONFIG_HELIODOR_DMA=y
 CONFIG_DMATEST=y
 
 # dmatest starts from its initcall (moved to late_initcall_sync by the patch,
-# after the deferred probes of the IOMMU and the engine); wait=1 holds back
-# /init when the threads already run, and /init polls the log for the
-# summaries in any case. Each of the two channels runs one thread of 16
-# copies of up to 2 KiB.
-CONFIG_CMDLINE="earlycon=sbi no4lvl nokaslr dmatest.run=1 dmatest.wait=1 dmatest.iterations=16 dmatest.test_buf_size=2048 dmatest.threads_per_chan=1"
+# after the deferred probes of the IOMMU and the engine). Its parameters are on
+# the DT bootargs: wait=1 holds back /init when the threads already run, and
+# /init polls the log for the summaries in any case. Each of the two channels
+# runs one thread of 16 copies of up to 2 KiB.
+
+# /init reports through the SBI debug console (hvc0): the UART has no tty driver.
+CONFIG_HVC_RISCV_SBI=y
+
+# The command line comes from the DT bootargs, as a standard boot passes it.
+CONFIG_CMDLINE=""
+# CONFIG_CMDLINE_FORCE is not set
