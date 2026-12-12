@@ -230,6 +230,8 @@ pub module csr #(
     // PMP (Smpmp): the 16 entries as the PMP matchers read them, and
     // mseccfg.MML and MMWP (Smepmp).
     o_pmp          : output pmp_pkg::PmpEnt [16],
+    /// HELIODOR_CHK: o_pmp differed from the decode of the CSRs
+    o_pmp_bad      : output logic               ,
     o_pmp_sec      : output pmp_pkg::PmpSec     ,
     // Phase 11-H: virtualization state for two-stage MMU translation. o_virt is
     // the current V bit; o_mstatus_mpv (mstatus[39]) lets the core form the
@@ -616,6 +618,10 @@ pub module csr #(
     // (entries 8-15); RV64 has no pmpcfg1/3.
     var pmpcfg  : logic<64> [2] ;
     var pmpaddr : logic<64> [16];
+    // The derived match terms of each entry, set with the pmpaddr write that
+    // changes them, so no decode logic sits between the CSRs and the matchers.
+    var pmp_nm_q : logic<pmp_pkg::AW> [16];
+    var pmp_tor_q: logic              [16];
     var satp    : logic<64>;
     var mcycle  : logic<64>;
     var minstret: logic<64>;
@@ -1404,13 +1410,47 @@ pub module csr #(
     assign o_dcsr_stepie = dcsr_stepie;
     assign o_dm_stoptime = debug_mode && dcsr_stopt;
 
-    // Decoded once for every PMP matcher, combinationally, so a PMP CSR write
-    // takes effect from the next cycle.
-    inst u_pmp: pmp_decode (
-        i_pmpcfg : pmpcfg ,
-        i_pmpaddr: pmpaddr,
-        o_ent    : o_pmp  ,
-    );
+    // The written pmpaddr and its neighbours, for the entry terms.
+    let pmp_wd : logic<64>          = i_wr_data & PMPADDR_MASK;
+    let pmp_wa : logic<pmp_pkg::AW> = pmp_wd[pmp_pkg::AW - 1:0];
+    let pmp_wlo: logic<pmp_pkg::AW> = if i_wr_addr[3:0] == 4'd0 ? '0 : pmpaddr[i_wr_addr[3:0] - 1][pmp_pkg::AW - 1:0];
+    let pmp_whi: logic<pmp_pkg::AW> = pmpaddr[i_wr_addr[3:0] + 1][pmp_pkg::AW - 1:0];
+    always_comb {
+        for e in 0..16 {
+            o_pmp[e].cfg   = pmpcfg[e / 8][(e % 8) * 8+:8];
+            o_pmp[e].addr  = pmpaddr[e][pmp_pkg::AW - 1:0];
+            o_pmp[e].nmask = pmp_nm_q[e];
+            o_pmp[e].tor   = pmp_tor_q[e];
+        }
+    }
+
+    #[ifdef(HELIODOR_CHK)]
+    {
+        var pmp_ref  : pmp_pkg::PmpEnt [16];
+        var pmp_diff : logic               ;
+        var pmp_bad_q: logic               ;
+        inst u_pmp: pmp_decode (
+            i_pmpcfg : pmpcfg ,
+            i_pmpaddr: pmpaddr,
+            o_ent    : pmp_ref,
+        );
+        always_comb {
+            pmp_diff = 1'b0;
+            for e in 0..16 {
+                pmp_diff |= pmp_ref[e] != o_pmp[e];
+            }
+        }
+        always_ff {
+            if_reset {
+                pmp_bad_q = 1'b0;
+            } else if pmp_diff {
+                pmp_bad_q = 1'b1;
+            }
+        }
+        assign o_pmp_bad = pmp_bad_q;
+    }
+    #[ifndef(HELIODOR_CHK)]
+    assign o_pmp_bad = 1'b0;
 
     assign o_rd_data      = rd_data_w;
     assign o_obs_data     = rd_data_p[1];
@@ -1533,7 +1573,9 @@ pub module csr #(
             pmpcfg[0]  = 64'd0;
             pmpcfg[1]  = 64'd0;
             for pi in 0..16 {
-                pmpaddr[pi] = 64'd0;
+                pmpaddr[pi]   = 64'd0;
+                pmp_nm_q[pi]  = 1 as pmp_pkg::AW;
+                pmp_tor_q[pi] = 1'b0;
             }
             satp       = 64'd0;
             mcycle     = 64'd0;
@@ -2033,6 +2075,11 @@ pub module csr #(
                             // pmpaddr WARL; a locked entry is read-only.
                             if !pmp_addr_locked[i_wr_addr[3:0]] {
                                 pmpaddr[i_wr_addr[3:0]] = i_wr_data & PMPADDR_MASK;
+                                pmp_nm_q[i_wr_addr[3:0]]  = pmp_wa ^ (pmp_wa + 1);
+                                pmp_tor_q[i_wr_addr[3:0]] = pmp_wlo <: pmp_wa;
+                                if i_wr_addr[3:0] != 4'd15 {
+                                    pmp_tor_q[i_wr_addr[3:0] + 1] = pmp_wa <: pmp_whi;
+                                }
                             }
                         }
                     }

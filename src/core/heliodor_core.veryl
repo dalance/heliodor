@@ -335,6 +335,32 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_h_pmm : h_pmm                     ,
     );
 
+    // The data side reads its translation and protection context from
+    // registers. The context changes only at a flushing retire, and no data
+    // access starts within two cycles of one, so the copy is never stale when
+    // it is used; the fetch side keeps the live values, as the first fetch
+    // after a redirect may follow in the next cycle. The registers also
+    // relieve the CSR outputs of the fan-out into every memory pipe.
+    var ds_on  : logic                 ;
+    var ds_ctx : xlate_pkg::XlateCtx   ;
+    var ds_pmm : logic              <2>;
+    var ds_hpmm: logic              <2>;
+    var ds_pmp : pmp_pkg::PmpEnt    [16];
+    var pmp_bad: logic                  ;
+    var ds_sec : pmp_pkg::PmpSec       ;
+    var ds_dm  : logic                 ;
+    var ds_trig: TrigCfg               ;
+    always_ff (clk) {
+        ds_on   = d_on;
+        ds_ctx  = d_ctx;
+        ds_pmm  = d_pmm;
+        ds_hpmm = h_pmm;
+        ds_pmp  = pmp;
+        ds_sec  = pmp_sec;
+        ds_dm   = dec_csr.dm;
+        ds_trig = trig_cfg;
+    }
+
     // ==== Front end ====
 
     var enq_v  : logic    ;
@@ -988,6 +1014,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var mp_a1   : PReg        [MW];
     var mp_a2   : PReg        [MW];
     var mreq_v  : logic       [MW];
+    var mreq_d  : logic       [MW];
     var mreq    : MemReq      [MW];
     var mresp   : MemResp     [MW];
     var mvhit   : logic       [MW];
@@ -1102,14 +1129,14 @@ pub module heliodor_core::<CFG: core_cfg> #(
             i_rf_int2  : rd_i[W * SRC_N + 1]       ,
             i_rf_fp2   : rd_f[W * SRC_N + 1]       ,
             i_wb       : wb                        ,
-            i_xl_on     : d_on                     ,
-            i_ctx       : d_ctx                    ,
-            i_pmm       : d_pmm                    ,
-            i_pmm_h     : h_pmm                    ,
-            i_pmp       : pmp                      ,
-            i_pmp_sec   : pmp_sec                  ,
-            i_dm        : dec_csr.dm               ,
-            i_trig      : trig_cfg                 ,
+            i_xl_on     : ds_on                    ,
+            i_ctx       : ds_ctx                   ,
+            i_pmm       : ds_pmm                   ,
+            i_pmm_h     : ds_hpmm                  ,
+            i_pmp       : ds_pmp                   ,
+            i_pmp_sec   : ds_sec                   ,
+            i_dm        : ds_dm                    ,
+            i_trig      : ds_trig                  ,
             o_tlb_lk    : dtlb_lk[m]               ,
             i_tlb       : dtlb_e[m]                ,
             o_xreq_valid: dxr_v[m]                 ,
@@ -1118,6 +1145,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
             i_ptw_evt   : dptw_ev                  ,
             o_req_valid: mreq_v[m]                 ,
             o_req      : mreq[m]                   ,
+            o_req_drop : mreq_d[m]                 ,
             i_resp     : mresp[m]                  ,
             i_vhit     : mvhit[m]                  ,
             o_fwd_q    : fwd_q[m]                  ,
@@ -1364,9 +1392,9 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_req_valid     : dptw_v          ,
         i_req           : dptw_rq         ,
         o_req_ready     : dptw_rdy        ,
-        i_ctx           : d_ctx           ,
-        i_pmp           : pmp             ,
-        i_pmp_sec       : pmp_sec         ,
+        i_ctx           : ds_ctx          ,
+        i_pmp           : ds_pmp          ,
+        i_pmp_sec       : ds_sec          ,
         i_inv           : tlb_inv         ,
         i_ordering_empty: ord_empty       ,
         i_coh_v         : coh_v           ,
@@ -1526,7 +1554,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_ordering_empty: ord_empty         ,
         i_atomic_empty  : at_emp            ,
         i_head_retired  : hret              ,
-        i_ctx           : d_ctx             ,
+        i_ctx           : ds_ctx            ,
         o_head_req      : np_req[NP_IO]     ,
         i_head_gnt      : np_gnt[NP_IO]     ,
         i_head_slot     : np_slot[NP_IO]    ,
@@ -1798,7 +1826,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         rst                                ,
         i_kill          : kill             ,
         i_rob           : vh.tag           ,
-        i_gva           : d_ctx.virt       ,
+        i_gva           : ds_ctx.virt      ,
         i_mem_active    : vm_act           ,
         i_mem_vaddr     : vm_va            ,
         i_mem_is_store  : vm_st            ,
@@ -1837,6 +1865,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_kill        : kill              ,
         i_req_valid   : mreq_v            ,
         i_req         : mreq              ,
+        i_req_drop    : mreq_d            ,
         i_np_valid    : np_av             ,
         i_np_req      : np_mreq           ,
         o_req_ready   : _                 ,
@@ -2334,6 +2363,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_menvcfg_pbmte: pbmte              ,
         o_menvcfg_adue : adue               ,
         o_pmp          : pmp                ,
+        o_pmp_bad      : pmp_bad            ,
         o_pmp_sec      : pmp_sec            ,
         o_virt         : virt               ,
         o_mstatus_mpv  : _                  ,
@@ -2482,6 +2512,43 @@ pub module heliodor_core::<CFG: core_cfg> #(
     );
     #[ifndef(HELIODOR_CHK)]
     assign o_chk.dbg = 0;
+
+    // The data-side context registers are stale for one cycle after a
+    // change, and a change comes only with the kill of a flushing retire: a
+    // stale cycle without a kill in it or in the cycle before is a context
+    // change that no kill covers, which an op already in a memory pipe could
+    // see.
+    #[ifdef(HELIODOR_CHK)]
+    {
+        var ds_stale : logic;
+        var ds_up_q  : logic; // the registers hold a value: one edge after reset
+        var ds_kill_q: logic;
+        var ds_bad_q : logic;
+        always_comb {
+            ds_stale = ds_on != d_on || ds_ctx != d_ctx || ds_pmm != d_pmm || ds_hpmm != h_pmm || ds_sec != pmp_sec
+                || ds_dm != dec_csr.dm || ds_trig != trig_cfg;
+            for e in 0..16 {
+                ds_stale |= ds_pmp[e] != pmp[e];
+            }
+        }
+        always_ff (clk, rst) {
+            if_reset {
+                ds_up_q   = 1'b0;
+                ds_kill_q = 1'b0;
+                ds_bad_q  = 1'b0;
+            } else {
+                ds_up_q   = 1'b1;
+                ds_kill_q = kill.valid;
+                if ds_up_q && ds_stale && !kill.valid && !ds_kill_q {
+                    ds_bad_q = 1'b1;
+                }
+            }
+        }
+        assign o_chk.dctx = ds_bad_q;
+    }
+    #[ifndef(HELIODOR_CHK)]
+    assign o_chk.dctx = 0;
+    assign o_chk.pmpd = pmp_bad;
 
     always_comb {
         for q in 0..NQ {

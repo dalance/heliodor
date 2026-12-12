@@ -79,10 +79,15 @@ pub module dcache::<CFG: core_cfg> #(
     /// MemTag.rob is valid
     i_kill: input core_types::<CFG>::Kill,
 
-    /// Cycle A; o_req_ready is the constant 1
+    /// Cycle A; o_req_ready is the constant 1. The valid and
+    /// pa[11:0] come before the translation, the rest of pa and
+    /// i_req_drop after it: a dropped request takes the port and
+    /// its banks in A and gets no response
     i_req_valid: input  logic                        [CFG::MEM_W]             ,
     /// See i_req_valid.
     i_req      : input  core_types::<CFG>::MemReq    [CFG::MEM_W]             ,
+    /// See i_req_valid.
+    i_req_drop : input  logic                        [CFG::MEM_W]             ,
     /// Cycle A, the non-pipe client k on the HEAD
     /// port, whose pipe mem_port_arb kept empty that cycle; its
     /// response comes on that port and clients filter it by
@@ -384,6 +389,8 @@ pub module dcache::<CFG: core_cfg> #(
     var a_two : logic                    [MW];
     var a_rd  : logic                    [MW]; // LOAD, PTW_READ, LOAD_EXCL
     var a_rob : logic        <ROB_TAG_W> [MW];
+    var a_tl  : pma_pkg::Line            [MW]; // the line of the port's tag row in A
+    var a_keep: logic                    [MW]; // a_v, less a dropped pipe request
     var np_q  : MemReq                       ;
     always_comb {
         var pa: pma_pkg::Pa       [NP_N];
@@ -456,6 +463,16 @@ pub module dcache::<CFG: core_cfg> #(
             a_rd[p]   = a_v[p] && (a_q[p].cls == MemCls::LOAD || a_q[p].cls == MemCls::PTW_READ
                 || a_q[p].cls == MemCls::LOAD_EXCL);
             a_rob[p]  = {a_q[p].tag.rob.wrap, a_q[p].tag.rob.idx};
+            a_keep[p] = a_v[p] && !(i_req_valid[p] && !a_np[p] && i_req_drop[p]);
+            // A pipe request is looked up in V; its row reads only the set,
+            // from page-offset bits, so the translation stays out of A.
+            a_tl[p] = if a_pf[p] ?
+                pf_req.pa[pma_pkg::PALEN - 1:6]
+            : if a_np[p] ?
+                np_q.pa[pma_pkg::PALEN - 1:6]
+            :
+                i_req[p].pa[INDEX_W + 5:6] as pma_pkg::Line
+            ;
         }
     }
 
@@ -634,7 +651,7 @@ pub module dcache::<CFG: core_cfg> #(
     let w_line: pma_pkg::Line = if sl_wt || sl_cmo || sl_home ? sl_line : d_line;
     always_comb {
         for p in 0..MW {
-            tc_ln[p] = a_line[p];
+            tc_ln[p] = a_tl[p];
         }
         tc_ln[TC_I1] = inv_line;
         tc_ln[TC_I2] = inv2_line;
@@ -711,7 +728,7 @@ pub module dcache::<CFG: core_cfg> #(
             wtf_bk[b] = wt_fire && w_hit && wt_bk[b];
         }
     }
-    let sx_line  : pma_pkg::Line     = a_line[HEAD_PORT];
+    let sx_line  : pma_pkg::Line     = a_tl[HEAD_PORT];
     let sx_own   : logic             = a_hit[HEAD_PORT] && a_excl[HEAD_PORT];
     let sx_race  : logic             = (p_clash && pr_line == sx_line) || (i_inv_v && inv_line == sx_line)
         || (i_inv2_v && inv2_line == sx_line) || (e_blk && e_blk_ln == sx_line);
@@ -764,7 +781,7 @@ pub module dcache::<CFG: core_cfg> #(
     var d_share: logic              ;
     always_comb {
         for p in 0..MW {
-            a_set[p] = set_of(a_line[p]);
+            a_set[p] = set_of(a_tl[p]);
         }
     }
 
@@ -840,6 +857,11 @@ pub module dcache::<CFG: core_cfg> #(
     var s1_pf  : logic     [MW]; // a prefetch
     var s1_pfx : logic     [MW]; // the prefetch is an sb read for ownership
     var s1_pfl : logic     [MW]; // the hit way was prefetched and is unused
+    var s1_tt  : logic<TAG_W> [MW, WAYS]; // the set's tags and line bits, read in A
+    var s1_tv  : logic<WAYS>  [MW];
+    var s1_te  : logic<WAYS>  [MW];
+    var s1_tpf : logic<WAYS>  [MW];
+    var s1_tpz : logic<WAYS>  [MW];
     var s1_ad  : logic     [MW]; // decided in A: s1_ar is the response
     var resp_q : MemResp   [MW];
     var s1_ar  : MemResp   [MW];
@@ -867,10 +889,18 @@ pub module dcache::<CFG: core_cfg> #(
     // ---- decisions in V ----
 
     var v_line: pma_pkg::Line [MW];
+    var s1_hv : logic<WAYS>   [MW];
     always_comb {
         for p in 0..MW {
             v_line[p]  = s1_q[p].pa[pma_pkg::PALEN - 1:6];
             lk_line[p] = v_line[p];
+            for w in 0..WAYS {
+                s1_hv[p][w] = s1_tv[p][w] && s1_tt[p][w] == v_line[p][pma_pkg::LINE_W - 1:INDEX_W];
+            }
+            s1_hit[p]  = s1_hv[p] != '0;
+            s1_way[p]  = way_enc(s1_hv[p]);
+            s1_excl[p] = (s1_hv[p] & s1_te[p]) != '0;
+            s1_pfl[p]  = (s1_hv[p] & s1_tpf[p]) != '0;
         }
         lk_line[MW] = w_line;
     }
@@ -1348,8 +1378,8 @@ pub module dcache::<CFG: core_cfg> #(
             // The pin: armed by an owned exclusive read of a new line in A or
             // by the DONE of the read for ownership it waits for; released by
             // the exclusive write of the line.
-            if a_v[HEAD_PORT] && h_cls == MemCls::LOAD_EXCL && sx_own && a_line[HEAD_PORT] != pin_line_q {
-                pin_line_q = a_line[HEAD_PORT];
+            if a_v[HEAD_PORT] && h_cls == MemCls::LOAD_EXCL && sx_own && a_tl[HEAD_PORT] != pin_line_q {
+                pin_line_q = a_tl[HEAD_PORT];
                 pin_cnt_q  = 7'd0;
             } else if mshr_pin_v {
                 pin_line_q = mshr_pin_line;
@@ -1404,19 +1434,20 @@ pub module dcache::<CFG: core_cfg> #(
             // A -> V and V -> response.
             for p in 0..MW {
                 resp_q[p]  = v_out[p];
-                s1_v[p]    = a_v[p];
+                s1_v[p]    = a_keep[p];
                 s1_np[p]   = a_np[p];
                 s1_q[p]    = a_q[p];
-                s1_hit[p]  = a_hit[p];
-                s1_way[p]  = a_way[p];
-                s1_excl[p] = a_excl[p];
+                s1_tt[p]   = tc_tag[p];
+                s1_tv[p]   = tc_valid[p];
+                s1_te[p]   = tc_excl[p];
+                s1_tpf[p]  = tc_pf[p];
+                s1_tpz[p]  = tc_pz[p];
                 s1_bok[p]  = a_bok[p];
                 s1_pre[p]  = cap_go || e_mbld;
                 s1_race[p] = coh_hit(a_line[p], i_inv_v, inv_line, i_inv2_v, inv2_line, ev1_v, ev1_line, ev2_v, ev2_line);
                 s1_ad[p]   = p == HEAD_PORT && (sx_v || h_nf);
                 s1_pf[p]   = a_pf[p];
                 s1_pfx[p]  = a_pf[p] && rfo_go;
-                s1_pfl[p]  = (tc_hv[p] & tc_pf[p]) != '0;
                 s1_ar[p]   = h_ar;
             }
         }
@@ -1476,7 +1507,7 @@ pub module dcache::<CFG: core_cfg> #(
         var inj_q    : logic                 ;
         var inj_dbl_q: logic                 ;
         var inj_a_q  : logic        <pma_pkg::PALEN - 3>;
-        var s1_pz_q  : logic        <MW>      ;
+        var v_pz     : logic        <MW>      ;
         var cpz_q    : logic                 ;
         var ras_q    : soc_pkg::RasErr       ;
 
@@ -1679,8 +1710,8 @@ pub module dcache::<CFG: core_cfg> #(
                 dh       = ecc_pkg::dec(v_dat[p][127:64], v_chk[p][15:8]);
                 two      = s1_q[p].mask[15:8] != 8'd0;
                 hv       = v_hitok[p] && s1_bok[p] && !s1_pre[p];
-                e_vpz[p] = hv && s1_pz_q[p];
-                e_vec[p] = hv && !s1_pz_q[p] && (dl.err || (two && dh.err));
+                e_vpz[p] = hv && v_pz[p];
+                e_vec[p] = hv && !v_pz[p] && (dl.err || (two && dh.err));
                 v_ue[p]  = e_vec[p] && (dl.ue || (two && dh.ue));
                 v_fdw[p] = if dl.err ? v_dw[p] : v_dw[p] + 3'd1;
                 v_fd[p]  = if dl.err ? dl.data : dh.data;
@@ -1892,10 +1923,12 @@ pub module dcache::<CFG: core_cfg> #(
                 }
             }
         }
-        always_ff {
+        always_comb {
             for p in 0..MW {
-                s1_pz_q[p] = (tc_hv[p] & tc_pz[p]) != '0;
+                v_pz[p] = (s1_hv[p] & s1_tpz[p]) != '0;
             }
+        }
+        always_ff {
             if cap_go {
                 cpz_q = if l_cap ? tc_pz[TC_V][vic] : tc_pz[TC_P][p_way];
             }
@@ -1963,7 +1996,7 @@ pub module dcache::<CFG: core_cfg> #(
         var k : logic<MW>;
         var av: logic<MW>;
         for p in 0..MW {
-            av[p] = a_v[p];
+            av[p] = a_keep[p];
             r[p] = s1_v[p] && !s1_ad[p];
             k[p] = r[p] && v_resp[p].kind == RespKind::RETRY;
         }
@@ -2035,7 +2068,7 @@ pub module dcache::<CFG: core_cfg> #(
         inst u_chk: chk_dcache::<CFG> (
             clk                   ,
             rst                   ,
-            i_req_valid: a_v      ,
+            i_req_valid: a_keep   ,
             i_req      : a_q      ,
             i_resp     : resp_q   ,
             i_bad      : c_bad    ,
