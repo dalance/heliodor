@@ -218,8 +218,8 @@ interrupts and IPIs from that file.
 | `guest.dts` | Device tree of the guest: 28 MiB of RAM, one hart, an IMSIC, console through SBI only |
 | `mkhex.py`, `Makefile` | Assemble `hv_dram.hex` |
 
-The DRAM image is not committed because it is large. Build it from the guest
-kernel: the `guest` variant of `test/linux/build.sh` is the `linux` kernel with
+The DRAM image is committed, so the test runs without building anything. To
+rebuild it from the guest kernel: the `guest` variant of `test/linux/build.sh` is the `linux` kernel with
 an `/init` (`init.c` built with `-DGUEST`) that only reports that user space
 runs and powers off, and `make -C test/hv` embeds its `Image` with the
 hypervisor and the compiled guest device tree (`GUEST=` selects another

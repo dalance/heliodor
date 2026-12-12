@@ -82,8 +82,8 @@ says which of them to run for which change.
 | `test_w2_linux_ioload_n4` | pass, 40,506,129 cycles | The four-hart boot with the same DMA load |
 
 All of them build the SoC's default I/O path; only the `io` boots and the
-`ioload` tests put traffic on it. `test_w2_hvlinux_n1` needs
-`test/hv/hv_dram.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
+`ioload` tests put traffic on it. `test_w2_hvlinux_n1` runs
+the committed `test/hv/hv_dram.hex`; see [Running Linux](running-linux.md#guest-linux-under-a-hypervisor).
 The 4-wide counterparts replace `w2` by `w4`: `test_w4_litmus_n4`,
 `test_w4_linux_n1`, `test_w4_linux_n2`, `test_w4_linux_n4`,
 `test_cosim_w4_linux_n1`, `test_cosim_w4_linux_n2`, `test_w4_hvlinux_n1`,

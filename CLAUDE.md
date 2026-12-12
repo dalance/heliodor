@@ -150,8 +150,8 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      takes its interrupts from guest interrupt file 1). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
-     and still deadlock here. Needs `test/hv/hv_dram.hex` (gitignored):
-     `test/linux/build.sh guest && make -C test/hv`.
+     and still deadlock here. Runs the committed `test/hv/hv_dram.hex`
+     (rebuilt with `test/linux/build.sh guest && make -C test/hv`).
   6. The I/O path (IO_SLOTS 4, IO_SLV, DMA_EN, IOMMU_EN), on by default in the SoC
      and in `boot_soc_harness`; the gates above build it but leave it idle.
      `--ignored --test test_w2_linux_io_n1` (Linux with the IOMMU and dmatest on the
