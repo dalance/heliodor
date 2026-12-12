@@ -146,7 +146,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      boot, and a W4 N=4 boot costs about a day. The Verilator wrappers give identical
      cycle counts and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_w2_hvlinux_n1`: guest Linux under the type-1
-     hypervisor (**15,319,190 cycles**, W4 13,759,455; the guest runs 2,048 CBOs and
+     hypervisor (**15,323,355 cycles**, W4 13,767,309; the guest runs 2,048 CBOs and
      takes its interrupts from guest interrupt file 1). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4

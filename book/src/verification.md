@@ -74,7 +74,7 @@ says which of them to run for which change.
 | `test_w2_linux_n2` | pass, 32,042,121 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start |
 | `test_cosim_w2_linux_n2` | pass, the same cycles, no difference | The same comparison with spike on two harts |
 | `test_w2_linux_n4` | pass, 38,158,622 cycles | Livelocks and races that no smaller test shows |
-| `test_w2_hvlinux_n1` | pass, 15,319,190 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
+| `test_w2_hvlinux_n1` | pass, 15,323,355 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
 | `test_w2_linux_axi_n1` | pass, 25,884,904 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
 | `test_w2_linux_io_n1` | pass, 30,456,102 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
 | `test_w2_linux_io_n2` | pass, 28,685,839 cycles | The same on two harts |

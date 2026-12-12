@@ -129,7 +129,7 @@ at the default time base).
 | Linux with the IOMMU and `dmatest` | 1 | 30,456,102 | 23,885,993 |
 | Linux with the IOMMU and `dmatest` | 2 | 28,685,839 | 23,320,120 |
 | Linux through OpenSBI and U-Boot | 1 | 31,398,871 | |
-| Guest Linux under the hypervisor | 1 | 15,319,190 | 13,759,455 |
+| Guest Linux under the hypervisor | 1 | 15,323,355 | 13,767,309 |
 | RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
 | RVWMO litmus battery under DMA load | 4 | 4,419,879 | |
 | Linux under DMA load | 4 | 40,506,129 | |
