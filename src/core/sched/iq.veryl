@@ -3,9 +3,10 @@
 ///
 /// # Owns
 ///
-/// - an entry is granted at most once between allocation and release
-/// - a nonspec op is granted only in a cycle where the oldest token is
-///   valid and carries its tag
+/// - an entry is granted at most once between allocation and release,
+///   not counting a grant that a cancelled slot drops in its own cycle
+/// - a nonspec op is granted only in a cycle after one where the oldest
+///   token was valid and carried its tag
 /// - o_free equals the number of FREE entries
 ///
 /// # Rationale
@@ -46,7 +47,7 @@ pub module iq::<CFG: core_cfg> #(
     /// cancelled slot is not ready, and an ISSUED entry with
     /// one returns to WAIT (its accept stage drops the op)
     i_spec       : input  core_types::<CFG>::SpecRes                                                       ,
-    /// Oldest token (registered in commit)
+    /// Oldest token, registered here before the select
     i_tok        : input  core_types::<CFG>::TagTok                                                        ,
     /// Per issue port, the WB slots a select may claim
     /// this cycle (wb_resv, combinational from registered
@@ -112,6 +113,20 @@ pub module iq::<CFG: core_cfg> #(
     var barw_q   : BarSeq       [N]      ;
     // ---- Cold array ----
     var cold_q: IqCold [N];
+
+    // The token is registered so that commit's withholding logic stays out
+    // of the select loop. A token one cycle old names the head of the cycle
+    // before: once that op retires no entry carries its tag, and a kill or
+    // an acceptance in the grant cycle drops the op at its accept stage, as
+    // it does for any op granted in the cycle before.
+    var tok_q: TagTok;
+    always_ff {
+        if_reset {
+            tok_q = 0 as TagTok;
+        } else {
+            tok_q = i_tok;
+        }
+    }
 
     var free: logic<N>;
     always_comb {
@@ -261,11 +276,15 @@ pub module iq::<CFG: core_cfg> #(
         for e in 0..N {
             var r: logic<NSRC>;
             for s in 0..NSRC {
-                r[s] = (srdy_q[e][s] && !pz[e][s]) || !sen_q[e][s];
+                // The cancel of this cycle is left out: it would put the load's
+                // response in the select loop. A grant on a cancelled source
+                // carries canc, its accept stage drops it, and the entry stays
+                // WAIT.
+                r[s] = srdy_q[e][s] || !sen_q[e][s];
             }
             src_ok[e] = &r;
             age[e]    = tag_q[e].rob;
-            tok_ok[e] = !nonspec_q[e] || (i_tok.valid && i_tok.tag == tag_q[e].rob);
+            tok_ok[e] = !nonspec_q[e] || (tok_q.valid && tok_q.tag == tag_q[e].rob);
         }
     }
 
@@ -308,6 +327,7 @@ pub module iq::<CFG: core_cfg> #(
                 o_grant[i].src[s].spec = sspec_q[ent][s] & ~i_spec.res;
             }
             o_grant[i].cold = cold_q[ent];
+            o_grant[i].canc = pz_e[ent];
             o_resv[i].valid = o_grant[i].valid && !fu_pkg::is_blocking(fu_q[ent]);
             o_resv[i].off   = fu_pkg::claim_off(fu_q[ent]) as fu_pkg::WbOff;
         }
@@ -359,7 +379,7 @@ pub module iq::<CFG: core_cfg> #(
                     st_q[e] = ST_FREE;
                 } else if st_q[e] == ST_ISSUED && pz_e[e] {
                     st_q[e] = ST_WAIT;
-                } else if granted[e] {
+                } else if granted[e] && !pz_e[e] {
                     st_q[e] = ST_ISSUED;
                 }
                 if fence_q[e] && i_load_fence.valid && i_load_fence.seq == barw_q[e] {

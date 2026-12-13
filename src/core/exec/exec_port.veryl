@@ -120,10 +120,12 @@ pub module exec_port::<CFG: core_cfg> #(
         o_valid: st_v0          ,
         o_data : st             ,
     );
+    var st_can: logic;
     always_ff {
         st_spc = g_spec;
+        st_can = i_grant.canc;
     }
-    let st_v: logic = st_v0 && !spec_hit(st_spc, i_spec);
+    let st_v: logic = st_v0 && !st_can && !spec_hit(st_spc, i_spec);
 
     always_comb {
         o_release.valid = st_v;
@@ -156,14 +158,11 @@ pub module exec_port::<CFG: core_cfg> #(
     // ALU operands: rs1 or 0 (LUI), rs2 or the immediate.
     var opnd: logic<64> [2];
     var rs  : logic<64> [2];
-    var rsf : logic<64> [2];
     always_comb {
         opnd[0] = if st.src[0].en ? val[0] : 0;
         opnd[1] = if st.src[1].en ? val[1] : imm64;
         rs[0]   = val[0];
         rs[1]   = val[1];
-        rsf[0]  = val_fp[0];
-        rsf[1]  = val_fp[1];
     }
 
     function fu_v (
@@ -172,6 +171,48 @@ pub module exec_port::<CFG: core_cfg> #(
         k : input FuKind,
     ) -> logic {
         return v && fu == k;
+    }
+
+    // ---- FP operand register (cycle F = A + 1) ----
+
+    // The FP units take their operands one cycle after the bypass: the
+    // bypass and an FP unit's first stage do not fit one cycle. Their
+    // latencies (fu_pkg) count this stage.
+    struct FpCtl {
+        fu  : FuKind,
+        tag : ExTag ,
+        cold: IqCold,
+    }
+
+    var fo_v  : logic         ;
+    var fo    : FpCtl         ;
+    var fo_fp : logic<64> [3] ; // val_fp
+    var fo_x  : logic<64> [2] ; // val, for FMISC's integer sources
+    if FS[FuKind::FMA] || FS[FuKind::FMISC] || FS[FuKind::FDIV] :g_fo {
+        let fo_in: logic = st_v && (st.fu == FuKind::FMA || st.fu == FuKind::FMISC || st.fu == FuKind::FDIV);
+        inst u_fo: stage_reg::<CFG> #(
+            T: FpCtl,
+        ) (
+            clk                                                       ,
+            rst                                                       ,
+            i_valid: fo_in                                            ,
+            i_data : FpCtl'{fu: st.fu, tag: st.tag, cold: st.cold}    ,
+            i_tag  : st.tag.rob                                       ,
+            i_kill                                                    ,
+            o_valid: fo_v                                             ,
+            o_data : fo                                               ,
+        );
+        always_ff {
+            if fo_in {
+                fo_fp = val_fp;
+                fo_x  = rs;
+            }
+        }
+    } else {
+        assign fo_v  = 1'b0;
+        assign fo    = 0 as FpCtl;
+        assign fo_fp = '{default: 64'd0};
+        assign fo_x  = '{default: 64'd0};
     }
 
     // ---- FU set ----
@@ -304,11 +345,11 @@ pub module exec_port::<CFG: core_cfg> #(
         inst u_fma: fu_fma::<CFG> (
             clk                                    ,
             rst                                    ,
-            i_valid: fu_v(st_v, st.fu, FuKind::FMA),
-            i_op   : st.cold.uop as fpu_pkg::FpuOp ,
-            i_tag  : st.tag                        ,
-            i_src  : val_fp                        ,
-            i_rm   : st.cold.rm                    ,
+            i_valid: fu_v(fo_v, fo.fu, FuKind::FMA),
+            i_op   : fo.cold.uop as fpu_pkg::FpuOp ,
+            i_tag  : fo.tag                        ,
+            i_src  : fo_fp                         ,
+            i_rm   : fo.cold.rm                    ,
             i_frm                                  ,
             i_kill                                 ,
             o_ready: _                             ,
@@ -322,12 +363,12 @@ pub module exec_port::<CFG: core_cfg> #(
         inst u_fmisc: fu_fmisc::<CFG> (
             clk                                      ,
             rst                                      ,
-            i_valid: fu_v(st_v, st.fu, FuKind::FMISC),
-            i_op   : st.cold.uop as fpu_pkg::FpuOp   ,
-            i_tag  : st.tag                          ,
-            i_src  : rs                              ,
-            i_imm  : st.cold.imm                     ,
-            i_rm   : st.cold.rm                      ,
+            i_valid: fu_v(fo_v, fo.fu, FuKind::FMISC),
+            i_op   : fo.cold.uop as fpu_pkg::FpuOp   ,
+            i_tag  : fo.tag                          ,
+            i_src  : fo_x                            ,
+            i_imm  : fo.cold.imm                     ,
+            i_rm   : fo.cold.rm                      ,
             i_frm                                    ,
             i_kill                                   ,
             o_ready: _                               ,
@@ -341,11 +382,11 @@ pub module exec_port::<CFG: core_cfg> #(
         inst u_fdiv: fu_fdiv::<CFG> (
             clk                                        ,
             rst                                        ,
-            i_valid   : fu_v(st_v, st.fu, FuKind::FDIV),
-            i_op      : st.cold.uop as fpu_pkg::FpuOp  ,
-            i_tag     : st.tag                         ,
-            i_src     : rsf                            ,
-            i_rm      : st.cold.rm                     ,
+            i_valid   : fu_v(fo_v, fo.fu, FuKind::FDIV),
+            i_op      : fo.cold.uop as fpu_pkg::FpuOp  ,
+            i_tag     : fo.tag                         ,
+            i_src     : '{fo_fp[0], fo_fp[1]}          ,
+            i_rm      : fo.cold.rm                     ,
             i_frm                                      ,
             i_kill                                     ,
             o_ready   : fdv_rdy                        ,
@@ -370,12 +411,25 @@ pub module exec_port::<CFG: core_cfg> #(
     assign o_hf_req = div_hf | fdv_hf;
 
     // A blocking FU is busy until its registered ready returns, and also
-    // while the issue register holds an op for it (ready drops only after
-    // accept).
+    // while an op for it is on its way there (ready drops only after
+    // accept). The way is registered from the grant and does not look at
+    // the kill or the load's resolution, so a dropped op holds the FU for
+    // one cycle more.
+    var dv_way_q: logic;
+    var fd_way_q: logic;
+    always_ff {
+        if_reset {
+            dv_way_q = 1'b0;
+            fd_way_q = 1'b0;
+        } else {
+            dv_way_q = fu_v(i_grant.valid, i_grant.fu, FuKind::DIV);
+            fd_way_q = fu_v(i_grant.valid, i_grant.fu, FuKind::FDIV) || fu_v(st_v0, st.fu, FuKind::FDIV);
+        }
+    }
     always_comb {
         o_fu_busy               = 0;
-        o_fu_busy[FuKind::DIV]  = !div_rdy || fu_v(st_v, st.fu, FuKind::DIV);
-        o_fu_busy[FuKind::FDIV] = !fdv_rdy || fu_v(st_v, st.fu, FuKind::FDIV);
+        o_fu_busy[FuKind::DIV]  = !div_rdy || dv_way_q;
+        o_fu_busy[FuKind::FDIV] = !fdv_rdy || fd_way_q;
     }
 
     // ---- WB packet ----
@@ -411,12 +465,12 @@ pub module exec_port::<CFG: core_cfg> #(
     var dly_s : WbOff  ;
     var dly_h : WbOff  ;
     always_comb {
-        push_s.valid = i_grant.valid && !is_blocking(i_grant.fu) && i_grant.tag.has_rd;
+        push_s.valid = i_grant.valid && !i_grant.canc && !is_blocking(i_grant.fu) && i_grant.tag.has_rd;
         push_s.pdst  = i_grant.tag.pdst;
         push_s.rob   = i_grant.tag.rob;
         push_s.spec  = g_spec;
         dly_s        = (lat(i_grant.fu) - 1) as WbOff;
-        push_h.valid = i_hf_grant.valid && hf_tag.has_rd;
+        push_h.valid = i_hf_grant.valid && hf_tag.has_rd && !killed(i_kill, hf_tag.rob);
         push_h.pdst  = hf_tag.pdst;
         push_h.rob   = hf_tag.rob;
         push_h.spec  = 0;
@@ -514,7 +568,7 @@ pub module exec_port::<CFG: core_cfg> #(
                 if (wb_any & (wb_any - 1)) != 0 {
                     chk_q[0] = 1'b1;
                 }
-                if (fu_v(st_v, st.fu, FuKind::DIV) && !div_rdy) || (fu_v(st_v, st.fu, FuKind::FDIV) && !fdv_rdy)
+                if (fu_v(st_v, st.fu, FuKind::DIV) && !div_rdy) || (fu_v(fo_v, fo.fu, FuKind::FDIV) && !fdv_rdy)
                     || fdv_chk != 0 {
                     chk_q[1] = 1'b1;
                 }

@@ -365,6 +365,15 @@ pub module ptw::<CFG: core_cfg> #(
     // A V = 0 walk first looks its VPN up in the second-level TLB.
     let s_look: logic        = STLB_N != 0 && !s_x.two && s_go.st == WSt::REQ;
 
+    var k_old: logic<QN>;
+    always_comb {
+        for e in 0..QN {
+            k_old[e] = q_v_q[e] && (q_age_q[e] & q_v_q) == '0;
+        }
+    }
+    let k_req: XlateReq = q_req_q[tree_onehot_enc::<QN, QW>(k_old)];
+    let k_go : Go       = go_init(k_req.va, xeff(i_ctx, k_req.hlv));
+
     always_ff {
         if_reset {
             q_v_q   = '0;
@@ -396,21 +405,50 @@ pub module ptw::<CFG: core_cfg> #(
     let cur_pte : logic<64> = if w_g_q ? w_gpte_q : w_pte_q;
     let own_live: logic = w_own_q && !gone(i_kill, i_owner_drop, w_req_q.tag.rob_v, w_req_q.tag.rob);
 
-    let pte_attr  : pma_pkg::PmaAttr = pma_check::<PMA_N>(w_pa_q, PMA_TBL);
+    // The PTE's PMA and PMP check is made on the address w_pa_q takes at the
+    // next edge and registered with it: the check would otherwise reach the
+    // memory IQ's select through o_mem_valid and the port arbitration. At a
+    // walk's start the queue pick depends on the kill, so the check is made
+    // for the oldest entry before the kill, and a kill that changes the pick
+    // delays the request by one cycle. A PMP change reaches the check one
+    // cycle later.
+    var w_pa_c : pma_pkg::Pa;
+    var w_big_c: logic      ;
+    let st_new : logic       = w_st_q == WSt::IDLE && start;
+    let w_pa_d : pma_pkg::Pa = if st_new ? s_go.pa : w_pa_c;
+    let w_big_d: logic       = if st_new ? s_go.big : w_big_c;
+    let w_idle : logic       = w_st_q == WSt::IDLE;
+    let w_pa_k : pma_pkg::Pa = if w_idle ? k_go.pa : w_pa_c;
+    let w_big_k: logic       = if w_idle ? k_go.big : w_big_c;
+    var pd_ok_q: logic      ;
+    always_ff {
+        if_reset {
+            pd_ok_q = 1'b0;
+        } else {
+            pd_ok_q = !st_new || pick == k_old;
+        }
+    }
+    let pte_attr: pma_pkg::PmaAttr = pma_check::<PMA_N>(w_pa_k, PMA_TBL);
     // The 8 bytes of the PTE, read and written with S privilege.
     var pte_pm: pmp_pkg::PmpRes [1];
     inst u_pmp_pte: pmp_match #(
         N: 1,
     ) (
-        i_blk: w_pa_q[pma_pkg::PALEN - 1:6],
-        i_lo4: '{w_pa_q[5:2]},
-        i_hi4: '{{w_pa_q[5:3], 1'b1}},
+        i_blk: w_pa_k[pma_pkg::PALEN - 1:6],
+        i_lo4: '{w_pa_k[5:2]},
+        i_hi4: '{{w_pa_k[5:3], 1'b1}},
         i_ent: i_pmp                       ,
         o_res: pte_pm                      ,
     );
-    let pte_r_deny: logic = pmp_pkg::fault(pte_pm[0], 2'd0, csr_pkg::PrivLevel::SUPERVISOR, i_pmp_sec);
-    let pte_w_deny: logic = pmp_pkg::fault(pte_pm[0], 2'd1, csr_pkg::PrivLevel::SUPERVISOR, i_pmp_sec);
-    let pte_deny  : logic = !pte_attr.pte_ok || pte_r_deny || w_big_q;
+    var pte_attr_q: pma_pkg::PmaAttr;
+    var pte_deny_q: logic           ;
+    var pte_w_deny: logic           ;
+    always_ff {
+        pte_attr_q = pte_attr;
+        pte_deny_q = !pte_attr.pte_ok || pmp_pkg::fault(pte_pm[0], 2'd0, csr_pkg::PrivLevel::SUPERVISOR, i_pmp_sec) || w_big_k;
+        pte_w_deny = pmp_pkg::fault(pte_pm[0], 2'd1, csr_pkg::PrivLevel::SUPERVISOR, i_pmp_sec);
+    }
+    let pte_deny: logic = pd_ok_q && pte_deny_q;
 
     var mtag: MemTag;
     always_comb {
@@ -421,14 +459,14 @@ pub module ptw::<CFG: core_cfg> #(
 
     let in_req: logic = w_st_q == WSt::REQ;
     assign o_mem_valid = in_req
-        && (if w_wr_q ? i_ordering_empty && w_clean_q : !pte_deny && (!w_adr_q || i_ordering_empty));
+        && (if w_wr_q ? i_ordering_empty && w_clean_q : pd_ok_q && !pte_deny_q && (!w_adr_q || i_ordering_empty));
     always_comb {
         o_mem_req.tag   = mtag;
         o_mem_req.cls   = if w_wr_q ? MemCls::STORE_EXCL : if w_adr_q ? MemCls::LOAD_EXCL : MemCls::PTW_READ;
         o_mem_req.pa    = w_pa_q;
         o_mem_req.mask  = 16'h00ff;
         o_mem_req.wdata = {64'd0, cur_pte};
-        o_mem_req.attr  = pte_attr;
+        o_mem_req.attr  = pte_attr_q;
         o_mem_req.pc_h  = '0;
         o_mem_req.pf_ok = 1'b0;
     }
@@ -870,6 +908,46 @@ pub module ptw::<CFG: core_cfg> #(
         }
     }
 
+    // w_pa_q and w_big_q follow the walk position updates below.
+    always_comb {
+        w_pa_c  = w_pa_q;
+        w_big_c = w_big_q;
+        if in_req && !w_wr_q && pte_deny {
+        } else if redo {
+            w_pa_c  = r_go.pa;
+            w_big_c = r_go.big;
+        } else if r_hit && !ad_diff {
+            if p_fault {
+            } else if !p_leaf {
+                if w_g_q {
+                    w_pa_c  = {p_ppn[pma_pkg::PPN_W - 1:0], g_idx, 3'd0};
+                    w_big_c = ppn_big(p_ppn);
+                } else if x.two {
+                    w_pa_c  = nl_go.pa;
+                    w_big_c = nl_go.big;
+                } else {
+                    w_pa_c  = {p_ppn[pma_pkg::PPN_W - 1:0], next_idx, 3'd0};
+                    w_big_c = ppn_big(p_ppn);
+                }
+            } else if vs_gchk {
+                w_pa_c  = vsw_go.pa;
+                w_big_c = vsw_go.big;
+            }
+        } else if in_res {
+            if !w_g_q {
+                w_pa_c  = fin_go.pa;
+                w_big_c = fin_go.big;
+            } else if !w_fin_q {
+                w_pa_c  = g_hpa;
+                w_big_c = g_big;
+            }
+        }
+    }
+    always_ff {
+        w_pa_q  = w_pa_d;
+        w_big_q = w_big_d;
+    }
+
     always_ff {
         if w_st_q == WSt::IDLE && start {
             w_req_q  = s_req;
@@ -882,8 +960,6 @@ pub module ptw::<CFG: core_cfg> #(
             w_seta_q = 1'b0;
             w_setd_q = 1'b0;
             w_vsw_q  = 1'b0;
-            w_pa_q   = s_go.pa;
-            w_big_q  = s_go.big;
             w_gpa_q  = s_go.gpa;
             w_g_q    = s_go.g;
             w_fin_q  = s_go.fin;
@@ -898,8 +974,6 @@ pub module ptw::<CFG: core_cfg> #(
             w_seta_q = 1'b0;
             w_setd_q = 1'b0;
             w_vsw_q  = 1'b0;
-            w_pa_q   = r_go.pa;
-            w_big_q  = r_go.big;
             w_gpa_q  = r_go.gpa;
             w_g_q    = r_go.g;
             w_fin_q  = r_go.fin;
@@ -912,13 +986,9 @@ pub module ptw::<CFG: core_cfg> #(
                 w_flt_q = if w_g_q ? Flt::GUEST : Flt::PAGE;
             } else if !p_leaf {
                 if w_g_q {
-                    w_pa_q   = {p_ppn[pma_pkg::PPN_W - 1:0], g_idx, 3'd0};
-                    w_big_q  = ppn_big(p_ppn);
                     w_glvl_q = w_glvl_q - 2'd1;
                 } else if x.two {
                     w_lvl_q = w_lvl_q - 2'd1;
-                    w_pa_q   = nl_go.pa;
-                    w_big_q  = nl_go.big;
                     w_gpa_q  = nl_go.gpa;
                     w_g_q    = nl_go.g;
                     w_fin_q  = nl_go.fin;
@@ -927,14 +997,10 @@ pub module ptw::<CFG: core_cfg> #(
                         w_flt_q = nl_go.flt;
                     }
                 } else {
-                    w_pa_q  = {p_ppn[pma_pkg::PPN_W - 1:0], next_idx, 3'd0};
-                    w_big_q = ppn_big(p_ppn);
                     w_lvl_q = w_lvl_q - 2'd1;
                 }
             } else if vs_gchk {
                 w_vsw_q  = 1'b1;
-                w_pa_q   = vsw_go.pa;
-                w_big_q  = vsw_go.big;
                 w_g_q    = vsw_go.g;
                 w_fin_q  = vsw_go.fin;
                 w_glvl_q = 2'd2;
@@ -951,8 +1017,6 @@ pub module ptw::<CFG: core_cfg> #(
             }
         } else if in_res {
             if !w_g_q {
-                w_pa_q   = fin_go.pa;
-                w_big_q  = fin_go.big;
                 w_gpa_q  = fin_go.gpa;
                 w_g_q    = fin_go.g;
                 w_fin_q  = fin_go.fin;
@@ -961,8 +1025,6 @@ pub module ptw::<CFG: core_cfg> #(
                     w_flt_q = fin_go.flt;
                 }
             } else if !w_fin_q {
-                w_pa_q  = g_hpa;
-                w_big_q = g_big;
                 w_g_q   = 1'b0;
             }
         } else if w_st_q == WSt::LOOK && l_hit {
