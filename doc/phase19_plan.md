@@ -1,0 +1,104 @@
+# Phase 19 計画: 電力管理
+
+## 1. 目的
+
+hart の電力を、使っていない間に止められるようにする (2026-12-08、ユーザ決定)。範囲は次の 2 項目だけである。
+
+1. WFI でのクロック停止。WFI の間もスヌープ (mem_ctrl からの probe と invalidate) には応える。あわせて、SRAM ラッパーと同じく差し替えられる ICG ラッパーで粗いクロックゲーティングを入れる。
+2. hart の電源遮断。ハードウェアによる L1D の全面フラッシュ、コヒーレンス (ディレクトリ) からの離脱、電源制御器とのハンドシェイク、分離 (isolation) しやすいポート、ウォームリスタート、簡単な SoC の電源制御器、OpenSBI のフックと DT の idle state。
+
+範囲外: DVFS (コアと uncore の間に CDC を入れない)、retention 付きの suspend、UPF (どちらもベンダーのフローで扱う)。カーネルは 7.1 のままとする (2026-12-14、ユーザ)。
+
+Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaffolding を持たない、RAM の分類規則) はそのまま守る。新しい機構は構成定数で切り替え、既定の扱いは各段階の終わりに決める (Phase 17 と同じ)。
+
+## 2. 現状 (2026-12-14、master `9361bddd`)
+
+- WFI は no-op である (`rename/decode.veryl`、fu NONE で即完了)。WRS.STO と、タイムアウト規則に当たらない WRS.NTO も no-op。アイドルの hart は WFI のループを回り続け、クロックは常に動いている。
+- クロックは `clk` の 1 本で、ゲーティングは無い。SRAM は全て `sram_1r1w` と `sram_1r1w_wm` を通り、技術フローはこの 2 つを同名のマクロラッパーに差し替える。ICG も同じ方式にできる。
+- Veryl のシミュレータは派生クロック (`let gclk: clock = clk & en`) を扱える (`veryl/crates/simulator/src/ir/derived_clock.rs`)。マスタクロックから組み合わせで作ったクロックは、マスタのエッジと同時に発火する (ICG の意味)。heliodor ではまだ使っていないので、速度と正しさを P0 で確かめる。
+- リセットは `sys_rst` (ndmreset) と hart ごとの `core_rst` (Debug Module の hartreset) の 2 系統。`heliodor_core` は `rst` (コア領域) と `i_dc_rst` (dcache) を分けて受け、hartreset は dcache を残す。静止の判定 `o_dm_quiet` (op が無い、SB が空、dcache と I の読みスロットと両ウォーカーが空) がある。電源遮断の静止条件はこれを土台にできる。
+- ディレクトリは L2 にあり (`l2cache`、ラインごとに sharer マスクと owner)、sharer は過大評価してよい (クリーンなラインを黙って捨てた L1 は載ったまま)。I-cache はディレクトリに載らない (`mem_ctrl` を通る数えない読み、整合は FENCE.I)。
+- IMSIC の割込みファイルは `heliodor_core` の中にある (`u_file: imsic_file`)。Sstc の `stimecmp` もコアの CSR にある。電源を落とした hart への MSI とタイマーをどこで受けるかが、電源遮断の設計の要になる (§4.4)。
+- OpenSBI は v1.9 の generic プラットフォーム (`fw_dynamic`)。HSM の hart stop は WFI で待つ既定の実装で、hart の電源は落ちない。Linux は `CONFIG_HOTPLUG_CPU=y`、`CONFIG_CPU_IDLE` は無効。
+
+## 3. 段階と完了条件
+
+### P0 測定の土台
+
+- ICG ラッパー `clk_gate` (イネーブルのラッチと AND、シミュレーションと FPGA のモデル) を 1 つのユニットに入れ、Veryl の cc バックエンドとの組み合わせで既存の結果が変わらないこと、速度が落ちないこと (N=2 boot の短窓 cy/s) を確かめる。Verilator でも同じ周期数になること。
+- 観測: hart ごと、領域ごとに「クロックが止まっていた周期」を数える性能配線を足す (`HELIODOR_OBS` の下)。電力の効果は、まずこの割合で見る。
+- Linux ブートで各 hart が WFI にいる周期の割合を測り、効果の上限を知る (例えば N=4 では起動の後半に副 hart の多くが idle のはず)。
+
+### P1 WFI で本当に待つ
+
+- WFI を no-op から「完了して静止し、起床条件まで次を取り出さない」に変える。起床条件は `(mip & mie) != 0` (グローバルな割込み許可によらない、特権仕様どおり)、デバッグの halt 要求、RNMI。
+- WRS.NTO は予約セットの無効化 (probe か invalidate) でも起きる。WRS.STO は短いタイムアウトで起きる。WFI と同じ待ちの機構に載せる。
+- まだクロックは止めない。機能だけを入れ、ゲート (step 1、litmus、cosim N1、N2、hvlinux) を通す。spike との co-simulation は退役の列だけを比べるので、待つ周期が増えても比較は崩れないはずだが、割込みを取る位置の扱いは確かめる。
+
+### P2 WFI のクロック停止と粗いゲーティング
+
+- コアを「WFI で止める領域」と「動き続ける領域」に分ける。止める領域はフロントエンド、rename、スケジューラ、実行ユニット、FPU、VU、ROB と commit。動き続ける領域は割込みの pending の計算 (CSR の一部と IMSIC)、デバッグの要求、dcache のスヌープ口。
+- dcache は WFI の間もスヌープに応える。dcache のクロックは「probe か invalidate が来たら開ける」形にするか、dcache は常に動かすかを P2 の設計で決める (前者が電力では有利、後者が単純)。
+- 粗いゲーティング: WFI に加えて、使っていない間の VU と FPU のクロックも止める (§5 の 2)。VU は命令キューが空で処理中の命令が無い間、FPU は発行キューにも実行中にも FP の op が無い間を候補とし、条件は P2 の設計で決める。
+- 完了条件: ゲート緑、P0 の観測で WFI の周期がほぼ全てクロック停止になっている、Verilator で同じ周期数。
+
+### P3 IMSIC を常時電源側へ
+
+- §5 の 1 により、電源を落とした hart への MSI を失わず、起床の要因にするため、IMSIC の割込みファイルをコアの外 (SoC の hart ごとの常時電源の塊) へ出す。CSR からの間接アクセス (`*iselect` と `*ireg`、`*topei`) はポート越しになる。
+
+### P4 L1D の全面フラッシュとコヒーレンスからの離脱
+
+- dcache に全面フラッシュのエンジンを入れる: 全ての set と way を舐め、dirty なラインを書き戻し、全て無効にする。cbo.flush と同じ書き戻しの経路 (書き込みバッファから AXI の応答まで) を使う。
+- 離脱: ディレクトリの sharer は過大評価なので、フラッシュの後もその hart のビットは残る。電源を落とした hart への probe と invalidate は、SoC の hart ごとの常時電源の塊が即座に応える (§5 の 3)。ディレクトリの掃除はしない。
+- I-cache と TLB は電源投入時のリセットで空になるので、フラッシュは要らない。
+
+### P5 電源制御器と電源遮断
+
+- SoC に簡単な電源制御器 (MMIO) を入れる。hart ごとの状態: ON → 停止要求 → 静止とフラッシュ → 分離 → クロック停止 → 電源断 (リセットを保持) → OFF → 起床 (起床要因か HSM の start) → 電源投入 → リセット解除 → ウォームリスタートの番地から実行。
+- 起床要因: その hart の IMSIC の pending、CLINT の mtimecmp、APLIC の直接配送、HSM の start の書き込み、デバッガの halt 要求。
+- 分離しやすいポート: 電源を落とす領域 (コア、L1I、L1D、FPU、VU) から常時電源側へ出る信号を一覧にし、全て「valid が 0 なら意味が無い」形にそろえ、クランプ値 (0) で安全になるようにする。ラッパーで isolation セルを差し込める場所を 1 か所にまとめる。
+- シミュレーションでの電源断のモデル: リセットの保持とクロック停止に加えて、領域内の SRAM の中身を壊す (`sram_1r1w` にシミュレーション用の消去を足す)。そうしないと、SRAM の中身が電源断を越えて残ることに頼るバグが隠れる。
+- Debug Module: 電源断の hart を `dmstatus` の unavail として見せる。
+
+### P6 ファームウェアと Linux
+
+- OpenSBI: 電源制御器の fdt_hsm ドライバ (`patches/opensbi-*.patch`) を足し、hart_stop と hart_start を本物の電源断にする。非保持の suspend (`SBI_HSM_SUSPEND_NON_RET_DEFAULT`) も同じ経路に載せる。M モードの CSR はウォームブートでの再初期化に任せ、S モードの文脈は Linux が保存する。
+- DT: 電源制御器のノードと、`cpu-idle-states` (保持 = WFI、非保持 = 電源断) を足す。Linux は `CONFIG_CPU_IDLE` と `cpuidle-riscv-sbi` を有効にする。
+- Sstc の `stimecmp` は電源断で失われる。非保持の suspend の間のタイマー起床は、ファームウェアが `stimecmp` を退避して `mtimecmp` に移す形を候補とする (P6 の設計で決める)。
+- `/init` の検査: CPU hotplug で hart の電源が実際に落ちて戻ること、cpuidle の非保持の状態に入った回数が 0 でないこと。
+
+### P7 節目
+
+- 全ゲート、新しい試験 (下記)、文書 (book の SoC integration に電源の章、CLAUDE.md の基準値)。
+
+## 4. 設計の論点
+
+### 4.1 クロック領域の境界
+
+止める領域から動き続ける領域へ渡る信号は、止まっている間も値が保たれる (FF の出力なので) が、動き続ける側がその値で動作を続けてよいかを境界ごとに確かめる。境界の一覧を P2 の設計で作る。
+
+### 4.2 WFI と割込みの順序
+
+WFI が完了してから眠るので、WFI の後の命令は起床まで取り出さない。起床後に割込みを取るのは今と同じ ROB の先頭である。WFI の直前に pending になった割込みで眠らないことを確かめる試験を作る。
+
+### 4.3 電源断と co-simulation
+
+spike は電源断を知らない。電源制御器は MMIO のデバイスなので、co-simulation では他の MMIO と同じく DUT の値を spike に渡す。電源断から戻った hart はウォームリスタートの番地から退役を始め、spike 側ではその hart をリセットし直す必要がある。cosim のフックの追加が要るかを P5 で確かめる。
+
+### 4.4 IMSIC の置き場所
+
+非保持の suspend (cpuidle) では、Linux は割込みをその hart に向けたまま眠る。その間に来た MSI を受け、起床の要因にするには IMSIC が常時電源側に要る。コアの中に置いたまま領域だけを分ける (UPF で階層の一部を常時電源にする) 方法もあるが、リセットも分かれるので、モジュールとしてコアの外へ出すほうが境界がはっきりする。
+
+## 5. 決めたこと (2026-12-14、ユーザ)
+
+1. IMSIC の割込みファイルはコアの外 (SoC の hart ごとの常時電源の塊) へ出す。cpuidle の非保持の suspend まで対応する (P3)。
+2. 粗いゲーティングは、WFI の停止に加えて、使っていない間の VU と FPU も止める (P2)。
+3. 電源を落とした hart への probe と invalidate には、SoC の hart ごとの常時電源の塊が即座に応える。mem_ctrl は電源の状態を知らない (P4)。
+4. 新しい機構は構成定数で入れ、各段階の完成とゲート緑の後に既定を有効へ切り替える (Phase 17 と同じ)。
+
+## 6. 試験
+
+- 素の試験 (bare-metal、`test/` 配下): WFI での待ちと起床 (各起床要因)、WFI の間の probe、WFI の直前の割込み、WRS.NTO の予約無効化での起床、1 hart の電源断と復帰、他の hart がそのラインに書いている最中の電源断、電源断の hart への MSI と起床。
+- litmus: N=4 の battery を、hart の電源断と復帰を混ぜて回す変種。
+- Linux: 既存の boot に加えて、CPU hotplug と cpuidle を `/init` で検査する。
+- ゲートは CLAUDE.md の手順に従う。P2 以降はクロックの領域を変えるので、Verilator の N=2 も手順ごとに回す。
