@@ -40,9 +40,11 @@ synth/vivado/run.sh soc_w2_l2 8     # the N=1 W2 SoC with the L2; the second arg
 It needs Vivado and its license: set `VIVADO_BIN` and `SYN_PART` (default
 `xcku15p-ffve1517-2-e`) if yours differ from the defaults in the script. It reads `heliodor.f`, so run
 `veryl build` first, and it writes its reports to `synth/vivado/out/<target>/`.
-With Vivado 2021.2 on that part, the N=1 W2 SoC with the L2 comes to about 303,000
-LUTs, 108,000 flip-flops, 96 block RAM tiles, one URAM and 124 DSP blocks, and
-`synth_design` takes about 15 minutes. A 4-wide core alone is about 605,000 LUTs.
+With Vivado 2021.2 on that part, the N=1 W2 SoC with the L2 comes to about 376,000
+LUTs, 151,000 flip-flops, 64 block RAM tiles, 33 URAMs and 124 DSP blocks, and
+`synth_design` takes about an hour on four threads. The 2-wide core alone is about
+298,000 LUTs and 108,000 flip-flops, the 4-wide core about 606,000 LUTs and 162,000
+flip-flops.
 These figures change as the design changes; use them as an order of magnitude.
 
 ## ASIC (IHP SG13G2) {#asic}

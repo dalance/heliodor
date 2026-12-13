@@ -65,6 +65,21 @@ Which functional units sit on which port, and which issue queue feeds which
 port, is part of the configuration (`PORT_FU` and `PORT_IQ`). All functional
 units follow one contract, so adding a unit does not change the scheduler.
 
+Wakeup and select close in one cycle, so dependent single-cycle operations issue
+back to back; every other input of that loop (the oldest-operation token, the
+busy state of the iterative units, a load's cancel) comes from a register. The
+latencies, from the start of execution to the result being usable by a dependent
+operation:
+
+| Operation | Cycles |
+|---|---|
+| ALU, branch, system | 1 |
+| Multiply | 2 |
+| FP add, multiply, fused multiply-add | 4 (3 in the unit, after a register that holds the operands past the bypass) |
+| FP sign injection, min and max, compare, classify, convert, move | 3 |
+| Integer and FP divide, square root | Iterative; the unit is busy until it returns its result |
+| Load hitting the D-cache | 3 |
+
 ## Load/store unit
 
 | Module | Role |
@@ -75,6 +90,14 @@ units follow one contract, so adding a unit does not change the scheduler.
 | `atomic_unit` | AMO, LR and SC, and the reservation. |
 | `io_unit` | Executes non-cacheable accesses and cache-block operations (`cbo.clean`, `cbo.flush`, `cbo.inval`) exactly once, at the head of the machine. |
 | `mem_port_arb` | Decides which requester (new instruction, queue replay, walker, atomic, I/O, vector unit) uses each memory pipe slot. |
+
+The D-cache is virtually indexed and physically tagged. In the cycle a memory
+pipe translates its address, the D-cache reads the bank and the tags with the
+page-offset bits of the virtual address; the tag compare runs in the next cycle
+against the registered physical address. A request that the translation
+rejects (a TLB miss, an exception, a non-cacheable region) is dropped there and
+gets no response. A load wakes its consumers before its value is known and
+cancels the wake if it misses.
 
 ## Memory system
 

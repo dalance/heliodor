@@ -127,26 +127,26 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      which check the DRAM behind the AXI port after cbo.clean/flush/inval, and the
      short N=2 litmus battery (`test_w2_litmus_n2`). Fix any failures before proceeding.
   2. `veryl test --ignored --test test_w2_litmus_n4`: RVWMO litmus battery at N=4
-     (IRIW + 4-way barrier/bus stress; **4,340,781 cycles**, W4 4,299,521). Any
+     (IRIW + 4-way barrier/bus stress; **4,393,917 cycles**, W4 4,312,710). Any
      forbidden-outcome hit is a memory-model bug; see `test/litmus/litmus.S` for the
      tohost encoding.
-  3. `--ignored --test test_w2_linux_n1` (**24,352,729 cycles**, W4 20,722,734) and
-     `--ignored --test test_w2_linux_n2` (**32,042,121 cycles**, W4 28,651,740). `/init`
+  3. `--ignored --test test_w2_linux_n1` (**24,611,564 cycles**, W4 20,889,355) and
+     `--ignored --test test_w2_linux_n2` (**33,628,872 cycles**, W4 28,789,733). `/init`
      checks V in user space, CPU hotplug (SBI HSM), the SBI PMU and RERI error
      reporting; the harness checks that OpenSBI enables Smepmp and Zkr. The same boots
      under spike co-simulation, `test_cosim_w2_linux_n1` and `test_cosim_w2_linux_n2`
      (0 mismatches, the same cycle counts), compare every retired instruction of the
      whole boot. They report the same cycles as the native boots, so where the cadence
      below lists a cosim boot it replaces the native one.
-     `test_w2_linux_axi_n1` (**25,884,904 cycles**) is the N=1 boot behind the AXI4
+     `test_w2_linux_axi_n1` (**25,954,189 cycles**) is the N=1 boot behind the AXI4
      slave model's REORDER setting; run it after a change to the AXI port.
   4. `veryl test --ignored --test test_w2_linux_n4`: N=4 SMP Linux boot
-     (**38,158,622 cycles**). There is no W4 N=4 gate: the W4 core is covered by the
+     (**39,035,437 cycles**). There is no W4 N=4 gate: the W4 core is covered by the
      W4 N=1 and N=2 boots and `test_w4_litmus_n4`, the N=4 memory system by the W2
      boot, and a W4 N=4 boot costs about a day. The Verilator wrappers give identical
      cycle counts and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_w2_hvlinux_n1`: guest Linux under the type-1
-     hypervisor (**15,323,355 cycles**, W4 13,767,309; the guest runs 2,048 CBOs and
+     hypervisor (**15,464,605 cycles**, W4 13,964,422; the guest runs 2,048 CBOs and
      takes its interrupts from guest interrupt file 1). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
@@ -155,13 +155,13 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   6. The I/O path (IO_SLOTS 4, IO_SLV, DMA_EN, IOMMU_EN), on by default in the SoC
      and in `boot_soc_harness`; the gates above build it but leave it idle.
      `--ignored --test test_w2_linux_io_n1` (Linux with the IOMMU and dmatest on the
-     DMA engine, **30,456,102 cycles**, W4 23,885,993) and `--ignored --test
-     test_w2_linux_io_n2` (**28,685,839 cycles**, W4 23,320,120). Under DMA load
+     DMA engine, **31,274,955 cycles**, W4 24,645,922) and `--ignored --test
+     test_w2_linux_io_n2` (**29,315,487 cycles**, W4 24,378,396). Under DMA load
      (`tb/io_load_master.veryl` on the I/O slave port: random reads of the software's
      memory, random writes to a region it never uses, checked against a shadow and
      read back at the end): `--ignored --test test_w2_litmus_ioload_n4`
-     (**4,419,879 cycles**) and `--ignored --test test_w2_linux_ioload_n4` (the N=4
-     boot on a 64 MiB DRAM, **40,506,129 cycles**). Run them after any change to
+     (**4,467,868 cycles**) and `--ignored --test test_w2_linux_ioload_n4` (the N=4
+     boot on a 64 MiB DRAM, **39,469,837 cycles**). Run them after any change to
      mem_ctrl or the I/O path.
 
   Cadence: after each change, run step 1, `test_w2_litmus_n4`,
@@ -169,9 +169,10 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   in parallel), plus the W4 counterparts when the change can differ between the
   configs and step 6 when it touches mem_ctrl or the I/O path. At a milestone run
   everything above, including the cosim N=2 boots, `test_w2_linux_n4`,
-  `test_w2_linux_ioload_n4` and the N=2 Verilator wrappers. The N=4 Verilator
-  wrappers take about a day; run them after a Veryl update or when a result looks
-  like a simulator bug.
+  `test_w2_linux_ioload_n4`. The Verilator wrappers are not part of the cadence:
+  they check the Veryl simulator and the emitted SV, not the design, so run them
+  (N=2 about half a day, N=4 about a day) after a Veryl update, when heliodor first
+  uses a new language feature, or when a result looks like a simulator bug.
 - **Microbenchmarks**: `tb/test_core_bench.veryl` has `#[ignore]` perf tests for the
   default core, `test_cbench_w2_{dhrystone,coremark}` and the
   `test_cbench_w4_*` counterparts, that print cycles + retired instructions

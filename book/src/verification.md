@@ -68,18 +68,18 @@ says which of them to run for which change.
 
 | Test | Expected | What it catches |
 |---|---|---|
-| `test_w2_litmus_n4` | pass, 4,340,781 cycles | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
-| `test_w2_linux_n1` | pass, 24,352,729 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, and RERI error reporting |
+| `test_w2_litmus_n4` | pass, 4,393,917 cycles | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
+| `test_w2_linux_n1` | pass, 24,611,564 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, and RERI error reporting |
 | `test_cosim_w2_linux_n1` | pass, the same cycles, no difference | Any difference in the retired instructions of the whole boot, against spike |
-| `test_w2_linux_n2` | pass, 32,042,121 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start |
+| `test_w2_linux_n2` | pass, 33,628,872 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start |
 | `test_cosim_w2_linux_n2` | pass, the same cycles, no difference | The same comparison with spike on two harts |
-| `test_w2_linux_n4` | pass, 38,158,622 cycles | Livelocks and races that no smaller test shows |
-| `test_w2_hvlinux_n1` | pass, 15,323,355 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
-| `test_w2_linux_axi_n1` | pass, 25,884,904 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
-| `test_w2_linux_io_n1` | pass, 30,456,102 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
-| `test_w2_linux_io_n2` | pass, 28,685,839 cycles | The same on two harts |
-| `test_w2_litmus_ioload_n4` | pass, 4,419,879 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
-| `test_w2_linux_ioload_n4` | pass, 40,506,129 cycles | The four-hart boot with the same DMA load |
+| `test_w2_linux_n4` | pass, 39,035,437 cycles | Livelocks and races that no smaller test shows |
+| `test_w2_hvlinux_n1` | pass, 15,464,605 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
+| `test_w2_linux_axi_n1` | pass, 25,954,189 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
+| `test_w2_linux_io_n1` | pass, 31,274,955 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
+| `test_w2_linux_io_n2` | pass, 29,315,487 cycles | The same on two harts |
+| `test_w2_litmus_ioload_n4` | pass, 4,467,868 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
+| `test_w2_linux_ioload_n4` | pass, 39,469,837 cycles | The four-hart boot with the same DMA load |
 
 All of them build the SoC's default I/O path; only the `io` boots and the
 `ioload` tests put traffic on it. `test_w2_hvlinux_n1` runs
@@ -271,7 +271,8 @@ excluded with a reason. See [SoC integration](soc-integration.md#debug).
 Boots and litmus runs also run on Verilator. The Veryl simulator is much newer
 than Verilator, so a mature, independent simulator is a useful check on it. The
 two give the same cycle counts, so a difference points at a bug in a simulator
-rather than in the design.
+rather than in the design. They are therefore run after a Veryl update or when
+a result looks like a simulator bug, not after each change to the design.
 Build with `+define+HELIODOR_CHK+HELIODOR_OBS`, as the harnesses need the retire
 records. The wrappers are listed in
 [Running Linux](running-linux.md#run-a-boot-on-verilator).

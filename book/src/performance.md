@@ -14,17 +14,17 @@ freezes the cycle count and the retired-instruction count when the program write
 
 | Benchmark | Configuration | Cycles | Instructions | IPC |
 |---|---|---|---|---|
-| Dhrystone | 2-wide | 183,118 | 264,835 | 1.446 |
-| Dhrystone | 4-wide | 157,330 | 264,835 | 1.683 |
-| CoreMark | 2-wide | 240,835 | 343,861 | 1.428 |
-| CoreMark | 4-wide | 183,334 | 343,861 | 1.876 |
+| Dhrystone | 2-wide | 183,619 | 264,835 | 1.442 |
+| Dhrystone | 4-wide | 157,832 | 264,835 | 1.678 |
+| CoreMark | 2-wide | 240,837 | 343,861 | 1.428 |
+| CoreMark | 4-wide | 183,253 | 343,861 | 1.876 |
 
 CoreMark is the upstream EEMBC source, vendored under `test/c/coremark/`, built
 with `-O2 -march=rv64imafdc` and run for one iteration. The harness times the whole
 program, one-time setup included, so the steady state comes from a second image
 that runs 10 iterations (`coremark10`): the difference of the two runs is the cost
 of 9 iterations. Per iteration the 2-wide core takes 208,036 cycles for 329,214
-instructions (IPC 1.58) and the 4-wide core 153,617 cycles (IPC 2.14). The
+instructions (IPC 1.58) and the 4-wide core 153,691 cycles (IPC 2.14). The
 frequency-independent figure is 10^6 divided by the cycles of one iteration:
 CoreMark/MHz is **4.81** for the 2-wide core and **6.51** for the 4-wide core.
 These are not official scores.
@@ -32,8 +32,8 @@ These are not official scores.
 A second build, `coremark_o3` (and `coremark_o3_10`), uses `-O3
 -march=rv64gc_zba_zbb_zbs`, closer to the conditions of published scores. Per
 iteration it retires 304,628 instructions in 193,845 cycles on the 2-wide core (IPC
-1.57, CoreMark/MHz 5.16) and in 147,431 cycles on the 4-wide core (IPC 2.07,
-CoreMark/MHz 6.78). `test/gates/perf_report.py` computes the steady state and the
+1.57, CoreMark/MHz 5.16) and in 146,568 cycles on the 4-wide core (IPC 2.08,
+CoreMark/MHz 6.82). `test/gates/perf_report.py` computes the steady state and the
 cycle breakdown from the test output.
 
 The instruction counts are exact and equal in both configurations. The cycle counts
@@ -88,26 +88,26 @@ These are from the quick set, not the full set of SimPoint points, so they are a
 rough excerpt: a SimPoint-based estimate with two intervals per workload and one
 million measured instructions after one million of warmup. The core is the
 2-wide configuration with the default 512 KiB L2, and memory is the harness's
-fixed-latency model. The geomean of IPC is 1.059 over the 12 integer
-benchmarks, 1.219 over the 17 floating-point benchmarks and 1.150 over all 29.
+fixed-latency model. The geomean of IPC is 1.058 over the 12 integer
+benchmarks, 1.185 over the 17 floating-point benchmarks and 1.131 over all 29.
 
 | Benchmark | IPC | Benchmark | IPC |
 |---|---|---|---|
-| 400.perlbench | 1.186 | 453.povray | 1.136 |
-| 401.bzip2 | 1.357 | 454.calculix | 1.625 |
-| 403.gcc | 1.025 | 456.hmmer | 1.344 |
-| 410.bwaves | 1.079 | 458.sjeng | 1.197 |
-| 416.gamess | 1.665 | 459.GemsFDTD | 1.532 |
+| 400.perlbench | 1.185 | 453.povray | 1.113 |
+| 401.bzip2 | 1.356 | 454.calculix | 1.625 |
+| 403.gcc | 1.024 | 456.hmmer | 1.345 |
+| 410.bwaves | 1.020 | 458.sjeng | 1.197 |
+| 416.gamess | 1.657 | 459.GemsFDTD | 1.528 |
 | 429.mcf | 0.402 | 462.libquantum | 1.654 |
-| 433.milc | 1.231 | 464.h264ref | 1.497 |
-| 434.zeusmp | 0.745 | 465.tonto | 1.092 |
-| 435.gromacs | 0.961 | 470.lbm | 0.870 |
-| 436.cactusADM | 1.215 | 471.omnetpp | 0.786 |
-| 437.leslie3d | 1.337 | 473.astar | 0.906 |
-| 444.namd | 1.389 | 481.wrf | 0.953 |
-| 445.gobmk | 1.027 | 482.sphinx3 | 1.794 |
-| 447.dealII | 1.618 | 483.xalancbmk | 1.027 |
-| 450.soplex | 1.095 |  | |
+| 433.milc | 1.183 | 464.h264ref | 1.493 |
+| 434.zeusmp | 0.703 | 465.tonto | 1.043 |
+| 435.gromacs | 0.894 | 470.lbm | 0.815 |
+| 436.cactusADM | 1.219 | 471.omnetpp | 0.782 |
+| 437.leslie3d | 1.299 | 473.astar | 0.906 |
+| 444.namd | 1.287 | 481.wrf | 0.953 |
+| 445.gobmk | 1.026 | 482.sphinx3 | 1.793 |
+| 447.dealII | 1.615 | 483.xalancbmk | 1.026 |
+| 450.soplex | 1.077 |  | |
 
 ## Linux boots and litmus
 
@@ -122,17 +122,17 @@ at the default time base).
 
 | Test | Harts | 2-wide | 4-wide |
 |---|---|---|---|
-| Linux | 1 | 24,352,729 | 20,722,734 |
-| Linux | 2 | 32,042,121 | 28,651,740 |
-| Linux | 4 | 38,158,622 | 34,923,746 |
-| Linux, AXI responses reordered | 1 | 25,884,904 | |
-| Linux with the IOMMU and `dmatest` | 1 | 30,456,102 | 23,885,993 |
-| Linux with the IOMMU and `dmatest` | 2 | 28,685,839 | 23,320,120 |
-| Linux through OpenSBI and U-Boot | 1 | 31,398,871 | |
-| Guest Linux under the hypervisor | 1 | 15,323,355 | 13,767,309 |
-| RVWMO litmus battery | 4 | 4,340,781 | 4,299,521 |
-| RVWMO litmus battery under DMA load | 4 | 4,419,879 | |
-| Linux under DMA load | 4 | 40,506,129 | |
+| Linux | 1 | 24,611,564 | 20,889,355 |
+| Linux | 2 | 33,628,872 | 28,789,733 |
+| Linux | 4 | 39,035,437 | 34,149,855 |
+| Linux, AXI responses reordered | 1 | 25,954,189 | |
+| Linux with the IOMMU and `dmatest` | 1 | 31,274,955 | 24,645,922 |
+| Linux with the IOMMU and `dmatest` | 2 | 29,315,487 | 24,378,396 |
+| Linux through OpenSBI and U-Boot | 1 | 31,538,057 | |
+| Guest Linux under the hypervisor | 1 | 15,464,605 | 13,964,422 |
+| RVWMO litmus battery | 4 | 4,393,917 | 4,312,710 |
+| RVWMO litmus battery under DMA load | 4 | 4,467,868 | |
+| Linux under DMA load | 4 | 39,469,837 | |
 
 All the Linux boots run Linux 7.1 through OpenSBI v1.9. A boot is a poor
 measure of throughput, because kernel waits tied to `mtime` and the timing of

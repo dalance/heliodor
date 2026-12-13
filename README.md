@@ -49,8 +49,8 @@ pass.
 
 | Benchmark | W2 | W4 |
 |---|---|---|
-| CoreMark (1 iteration) | 240,835 cycles, IPC 1.428 | 183,334 cycles, IPC 1.876 |
-| Dhrystone | 183,118 cycles, IPC 1.446 | 157,330 cycles, IPC 1.683 |
+| CoreMark (1 iteration) | 240,837 cycles, IPC 1.428 | 183,253 cycles, IPC 1.876 |
+| Dhrystone | 183,619 cycles, IPC 1.442 | 157,832 cycles, IPC 1.678 |
 
 ## Quick start
 
