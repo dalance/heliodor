@@ -1,15 +1,18 @@
 # Keep the IO pins off the stretches of die edge that the SRAM macros line,
 # where a pin's wire would have to go around them. Runs before place_pins
-# and extends its arguments.
+# and extends its arguments. HELIODOR_IO_REACH (um, reach and margin) says
+# how far from the edge a macro lines it and how far past its ends the pins
+# stay off.
 set block  [ord::get_db_block]
 set dbu    [[ord::get_db_tech] getDbUnitsPerMicron]
 set die    [$block getDieArea]
-set reach  [expr {round(1000 * $dbu)}]
-set margin [expr {round(100 * $dbu)}]
+lassign $::env(HELIODOR_IO_REACH) reach margin
+set reach  [expr {round($reach * $dbu)}]
+set margin [expr {round($margin * $dbu)}]
 
 set spans [dict create bottom {} top {} left {} right {}]
 foreach inst [$block getInsts] {
-    if {![string match RM_IHPSG13_* [[$inst getMaster] getName]]} continue
+    if {![[$inst getMaster] isBlock]} continue
     set bb [$inst getBBox]
     if {[$bb yMin] - [$die yMin] < $reach} { dict lappend spans bottom [list [$bb xMin] [$bb xMax]] }
     if {[$die yMax] - [$bb yMax] < $reach} { dict lappend spans top    [list [$bb xMin] [$bb xMax]] }

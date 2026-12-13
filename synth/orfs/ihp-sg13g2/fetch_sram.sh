@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fetch the IHP SG13G2 SRAM macro views that the ORFS flow and the macro
-# simulation models need into synth/orfs/macros/ (gitignored). ORFS ships
-# only the 1P macros; the 2P ones come from IHP-Open-PDK at a pinned commit.
+# simulation models need into macros/ beside this script (gitignored). ORFS
+# ships only the 1P macros; the 2P ones come from IHP-Open-PDK at a pinned
+# commit.
 set -euo pipefail
 
 rev=${IHP_PDK_REV:-87d87d893bf6e0d61432e4ef22de8f9d616b31b0}

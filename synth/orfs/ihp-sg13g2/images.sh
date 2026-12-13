@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Redraw the book's floorplan and layout figures from a finished run:
 #
-#   synth/orfs/images.sh <target>
+#   synth/orfs/ihp-sg13g2/images.sh <target>
 #
 # Reads the run that synth/orfs/run.sh left in the same staging directory and
 # writes book/src/img/floorplan{,.ja}.svg and layout{,_macro,_cells}.png. The
@@ -9,10 +9,10 @@
 set -euo pipefail
 
 target=${1:?target}
-root=$(cd "$(dirname "$0")/../.." && pwd)
-here="$root/synth/orfs"
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+here="$root/synth/orfs/ihp-sg13g2"
 image=${ORFS_IMAGE:-openroad/orfs:latest}
-stage=${HELIODOR_ORFS_DIR:-${TMPDIR:-/tmp}/heliodor_orfs}/$target
+stage=${HELIODOR_ORFS_DIR:-$here/out}/$target
 res=$stage/work/results/ihp-sg13g2/heliodor_$target/base
 [ -f "$res/6_final.gds" ] || { echo "no finished run in $res" >&2; exit 2; }
 

@@ -2,7 +2,7 @@
 # Post-route ECO of a core that synth/orfs/run.sh has routed: hold and antenna
 # repair on the routed design (eco.tcl), then fill and GDS from the result.
 #
-#   synth/orfs/eco.sh <target>
+#   [HELIODOR_PLATFORM=asap7] synth/orfs/eco.sh <target>
 #
 # Works in the staging directory of run.sh. The routed design before the first
 # ECO is kept as 5_2_route_pre_eco.odb; a second run starts from the last ECO.
@@ -13,6 +13,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 here="$root/synth/orfs"
 image=${ORFS_IMAGE:-openroad/orfs:latest}
 cores=${NUM_CORES:-1}
+platform=${HELIODOR_PLATFORM:-ihp-sg13g2}
 
 case "$target" in
     core_w2) w4=0 ;;
@@ -20,19 +21,23 @@ case "$target" in
     *) echo "unknown target $target" >&2; exit 2 ;;
 esac
 
-stage=${HELIODOR_ORFS_DIR:-${TMPDIR:-/tmp}/heliodor_orfs}/$target
-results=$stage/work/results/ihp-sg13g2/heliodor_$target/base
+stage=${HELIODOR_ORFS_DIR:-$here/$platform/out}/$target
+results=$stage/work/results/$platform/heliodor_$target/base
 [ -f "$results/5_2_route.odb" ] || { echo "route $target with run.sh first" >&2; exit 2; }
 rm -rf "$stage/eco"
 mkdir -p "$stage/eco"
 cp -p "$here/eco.tcl" "$stage/"
+flow=$(git -C "$root" rev-parse --short=12 HEAD)
+git -C "$root" diff --quiet HEAD -- synth/orfs || flow+="+dirty"
+printf '%s eco flow=%s\n' "$(date '+%F %T')" "$flow" >> "$stage/revisions.log"
 
 orfs() {
     docker run --rm -u "$(id -u):$(id -g)" -v "$stage:$stage" -e HOME="$stage" \
         -w /OpenROAD-flow-scripts/flow "$image" bash -c "
             source ../env.sh > /dev/null 2>&1
             make DESIGN_CONFIG=$stage/config.mk WORK_HOME=$stage/work NUM_CORES=$cores \
-                 HELIODOR_STAGE=$stage HELIODOR_TARGET=$target HELIODOR_W4=$w4 $*"
+                 HELIODOR_STAGE=$stage HELIODOR_PLATFORM=$platform \
+                 HELIODOR_TARGET=$target HELIODOR_W4=$w4 $*"
 }
 
 orfs run RUN_SCRIPT="$stage/eco.tcl"

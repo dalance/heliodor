@@ -1,5 +1,5 @@
 # Draw the floorplan of a finished run from the dump of floorplan.tcl:
-#   python3 synth/orfs/floorplan.py <dump> book/src/img
+#   python3 synth/orfs/ihp-sg13g2/floorplan.py <dump> book/src/img
 # Each tile takes the color of the unit with the most cell area in it, at an
 # opacity that follows the cell density. The palette is the one of the book's
 # block diagrams (book/diagrams.py).

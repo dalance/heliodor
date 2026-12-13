@@ -56,13 +56,13 @@ the functional ports only, without the L2.
 
 ```bash
 veryl build
-synth/orfs/fetch_sram.sh                       # the SRAM macros, once
+synth/orfs/ihp-sg13g2/fetch_sram.sh            # the SRAM macros, once
 NUM_CORES=4 synth/orfs/run.sh core_w2 finish   # synthesis through GDS on four threads
 ```
 
 ORFS runs from its Docker image (`openroad/orfs:latest`, or `ORFS_IMAGE`).
 `run.sh` stages the sources, the macros and the flow configuration under
-`$HELIODOR_ORFS_DIR/<target>` (default `$TMPDIR/heliodor_orfs`), which the
+`$HELIODOR_ORFS_DIR/<target>` (default `synth/orfs/ihp-sg13g2/out`), which the
 container must be able to mount, and leaves the ORFS results, logs and reports
 under `work/` there. The make targets after the design target are ORFS stages
 (`synth`, `floorplan`, `place`, `cts`, `route`, `finish`); a later stage reruns
@@ -91,7 +91,7 @@ in them are powered. The figure colors each tile of the core by the unit with th
 most cell area in it, with the colors of the [block diagram](architecture.md);
 the paler a tile, the fewer cells it holds.
 
-The flow configuration in `synth/orfs/config.mk` keeps the design routable
+The flow configuration in `synth/orfs/ihp-sg13g2/platform.mk` keeps the design routable
 rather than small:
 
 - The core is sized for 45% utilization, and the placer spreads the cells to a
@@ -180,5 +180,5 @@ yellow, without the filler and decap cells.
 The GDS is `work/results/ihp-sg13g2/heliodor_<target>/base/6_final.gds` in the
 staging directory. To view it, open it in [KLayout](https://www.klayout.de/) and
 load the layer properties `platforms/ihp-sg13g2/sg13g2.lyp` of ORFS (File, Load
-Layer Properties). `synth/orfs/images.sh <target>` redraws the floorplan and
-these figures from a finished run.
+Layer Properties). `synth/orfs/ihp-sg13g2/images.sh <target>` redraws the
+floorplan and these figures from a finished run.
