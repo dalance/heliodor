@@ -20,9 +20,11 @@
 /// - a source's value class comes from its PReg, so one slot reads either
 ///   file
 pub module exec_port::<CFG: core_cfg> #(
-    param P: u32 = 0,
+    param P : u32 = 0   ,
+    /// Stop the clock of each FP unit while it idles (idle_gate)
+    param CG: bit = 1'b0,
 ) (
-    clk        : input  clock                                                       ,
+    clk        : input  '_ clock                                                    ,
     rst        : input  reset                                                       ,
     /// The iq grant of select cycle S (combinational)
     i_grant    : input  core_types::<CFG>::IqGrant                                  ,
@@ -86,6 +88,11 @@ pub module exec_port::<CFG: core_cfg> #(
     o_perf     : output logic                                                       ,
     /// Sticky checker flags (HELIODOR_CHK only, else 0)
     o_chk      : output logic                        <4>                            , // {wake without its WB, WB to int pdst 0, blocking FU issued while busy or FDIV leaf out of turn, two FU results}
+    /// Every FP unit of the port has its clock stopped this cycle (1 when
+    /// the port has none)
+    o_fp_off   : output logic                                                       ,
+    /// Sticky: a stopped FP unit drove its WB (idle_gate)
+    o_cg_chk   : output logic                                                       ,
 ) {
     import core_types::<CFG>::*;
     import opclass_pkg::*;
@@ -121,7 +128,7 @@ pub module exec_port::<CFG: core_cfg> #(
         o_data : st             ,
     );
     var st_can: logic;
-    always_ff {
+    always_ff (clk) {
         st_spc = g_spec;
         st_can = i_grant.canc;
     }
@@ -202,7 +209,7 @@ pub module exec_port::<CFG: core_cfg> #(
             o_valid: fo_v                                             ,
             o_data : fo                                               ,
         );
-        always_ff {
+        always_ff (clk) {
             if fo_in {
                 fo_fp = val_fp;
                 fo_x  = rs;
@@ -230,6 +237,12 @@ pub module exec_port::<CFG: core_cfg> #(
     var wb_fdv : WbPacket   ;
     var fdv_rdy: logic      ;
     var fdv_hf : logic      ;
+    var fma_off: logic      ;
+    var fmi_off: logic      ;
+    var fdv_off: logic      ;
+    var fma_cg : logic      ;
+    var fmi_cg : logic      ;
+    var fdv_cg : logic      ;
     var fdv_tag: ExTag      ;
     var fdv_chk: logic   <2>;
 
@@ -342,8 +355,21 @@ pub module exec_port::<CFG: core_cfg> #(
     }
 
     if FS[FuKind::FMA] :g_fma {
+        var fma_clk: '_ clock;
+        inst u_fma_cg: idle_gate #(
+            EN  : CG                 ,
+            HOLD: fu_pkg::LAT_FMA + 1,
+        ) (
+            clk                                   ,
+            rst                                   ,
+            i_busy: fu_v(fo_v, fo.fu, FuKind::FMA),
+            i_act : wb_fma.valid                  ,
+            o_clk : fma_clk                       ,
+            o_off : fma_off                       ,
+            o_chk : fma_cg                        ,
+        );
         inst u_fma: fu_fma::<CFG> (
-            clk                                    ,
+            clk: fma_clk                           ,
             rst                                    ,
             i_valid: fu_v(fo_v, fo.fu, FuKind::FMA),
             i_op   : fo.cold.uop as fpu_pkg::FpuOp ,
@@ -356,12 +382,27 @@ pub module exec_port::<CFG: core_cfg> #(
             o_wb   : wb_fma                        ,
         );
     } else {
-        assign wb_fma = 0 as WbPacket;
+        assign wb_fma  = 0 as WbPacket;
+        assign fma_off = 1'b1;
+        assign fma_cg  = 1'b0;
     }
 
     if FS[FuKind::FMISC] :g_fmisc {
+        var fmi_clk: '_ clock;
+        inst u_fmi_cg: idle_gate #(
+            EN  : CG                   ,
+            HOLD: fu_pkg::LAT_FMISC + 1,
+        ) (
+            clk                                     ,
+            rst                                     ,
+            i_busy: fu_v(fo_v, fo.fu, FuKind::FMISC),
+            i_act : wb_fmi.valid                    ,
+            o_clk : fmi_clk                         ,
+            o_off : fmi_off                         ,
+            o_chk : fmi_cg                          ,
+        );
         inst u_fmisc: fu_fmisc::<CFG> (
-            clk                                      ,
+            clk: fmi_clk                             ,
             rst                                      ,
             i_valid: fu_v(fo_v, fo.fu, FuKind::FMISC),
             i_op   : fo.cold.uop as fpu_pkg::FpuOp   ,
@@ -375,12 +416,30 @@ pub module exec_port::<CFG: core_cfg> #(
             o_wb   : wb_fmi                          ,
         );
     } else {
-        assign wb_fmi = 0 as WbPacket;
+        assign wb_fmi  = 0 as WbPacket;
+        assign fmi_off = 1'b1;
+        assign fmi_cg  = 1'b0;
     }
 
     if FS[FuKind::FDIV] :g_fdiv {
+        // Busy from the op's arrival until its result has left: the
+        // registered ready is low while it computes, and the hole-fill
+        // request and the WB follow.
+        var fdv_clk: '_ clock;
+        inst u_fdv_cg: idle_gate #(
+            EN  : CG,
+            HOLD: 2 ,
+        ) (
+            clk                                                                          ,
+            rst                                                                          ,
+            i_busy: fu_v(fo_v, fo.fu, FuKind::FDIV) || !fdv_rdy || fdv_hf || wb_fdv.valid,
+            i_act : wb_fdv.valid                                                         ,
+            o_clk : fdv_clk                                                              ,
+            o_off : fdv_off                                                              ,
+            o_chk : fdv_cg                                                               ,
+        );
         inst u_fdiv: fu_fdiv::<CFG> (
-            clk                                        ,
+            clk: fdv_clk                               ,
             rst                                        ,
             i_valid   : fu_v(fo_v, fo.fu, FuKind::FDIV),
             i_op      : fo.cold.uop as fpu_pkg::FpuOp  ,
@@ -403,7 +462,11 @@ pub module exec_port::<CFG: core_cfg> #(
         assign fdv_hf  = 1'b0;
         assign fdv_tag = 0 as ExTag;
         assign fdv_chk = 0;
+        assign fdv_off = 1'b1;
+        assign fdv_cg  = 1'b0;
     }
+    assign o_fp_off = fma_off && fmi_off && fdv_off;
+    assign o_cg_chk = fma_cg || fmi_cg || fdv_cg;
 
     // At most one blocking FU per port (CFG_ERR bit 18), so the unbuilt one's
     // request and tag are constant 0 and the merges are plain ORs.
@@ -417,7 +480,7 @@ pub module exec_port::<CFG: core_cfg> #(
     // one cycle more.
     var dv_way_q: logic;
     var fd_way_q: logic;
-    always_ff {
+    always_ff (clk, rst) {
         if_reset {
             dv_way_q = 1'b0;
             fd_way_q = 1'b0;
@@ -510,7 +573,7 @@ pub module exec_port::<CFG: core_cfg> #(
             }
             wl_up[DEPTH - 1] = 0 as WakeEnt;
         }
-        always_ff {
+        always_ff (clk, rst) {
             if_reset {
                 wl_q = '{default: 0 as WakeEnt};
             } else {
@@ -546,7 +609,7 @@ pub module exec_port::<CFG: core_cfg> #(
         // Wake events in flight towards their WB; entry i reaches the WB
         // bus in i cycles.
         var hist_q: WakeEnt [WAKE_LEAD];
-        always_ff {
+        always_ff (clk, rst) {
             if_reset {
                 hist_q = '{default: 0 as WakeEnt};
             } else {
@@ -561,7 +624,7 @@ pub module exec_port::<CFG: core_cfg> #(
         let miss: logic = hist_q[0].valid && !(o_wb.valid && o_wb.tag.has_rd && o_wb.tag.pdst == hist_q[0].pdst);
 
         var chk_q: logic<4>;
-        always_ff {
+        always_ff (clk, rst) {
             if_reset {
                 chk_q = 0;
             } else {

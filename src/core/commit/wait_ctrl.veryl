@@ -10,6 +10,10 @@
 ///   requests; for a WRS also the loss of the LR reservation, and WRS_WAIT
 ///   cycles of waiting
 /// - in Debug Mode or with dcsr.step set a retire does not wait
+/// - with CG, o_clk_en falls on the edge after a cycle of a WFI wait in
+///   which the core is quiet (i_quiet) and no wake condition holds, and
+///   rises with the end of the wait; o_rsv_clr is high in that cycle, so
+///   the reservation is cleared on the last edge the core sees
 ///
 /// # Rationale
 ///
@@ -19,9 +23,17 @@
 /// - WFI and WRS may complete at any time, so a wake condition may come
 ///   early; it must not come late. Interrupts and halt requests are taken
 ///   at a group head, which the released fetch provides
+/// - the stopped core cannot see a probe that hits the reserved line, so
+///   the reservation goes when the clock stops, as SC may fail at any time.
+///   A WRS wait watches the reservation and is short, so it keeps the clock
+/// - i_quiet means nothing is in flight into the units that keep running
+///   (the dcache, the interrupt files), so their inputs from the stopped
+///   core hold idle values
 pub module wait_ctrl::<CFG: core_cfg> #(
     /// Wait at all; without it o_hold stays low
     param EN: bit = 1'b1,
+    /// Stop the core clock during a WFI wait
+    param CG: bit = 1'b0,
     /// The longest wait of a WRS, in cycles
     param WRS_WAIT: u32 = 256,
 ) (
@@ -45,9 +57,16 @@ pub module wait_ctrl::<CFG: core_cfg> #(
     i_dm_step: input logic,
     /// The LR reservation is valid
     i_rsv: input logic,
+    /// commit: no op is started, the sb is empty, and the dcache, the I
+    /// read slot and both walkers are idle
+    i_quiet: input logic,
 
     /// Registered: hold the fetch
     o_hold: output logic,
+    /// Registered: the enable of the core's clock gate
+    o_clk_en: output logic,
+    /// Clear the LR reservation on this edge
+    o_rsv_clr: output logic,
     /// See o_hold.
     o_perf: output core_types::<CFG>::WaitPerf,
 ) {
@@ -56,16 +75,19 @@ pub module wait_ctrl::<CFG: core_cfg> #(
     var hold_q: logic       ;
     var wrs_q : logic       ;
     var cnt_q : logic<CNT_W>;
+    var gate_q: logic       ;
 
     let any_wake: logic = i_wake || i_dm_haltreq || i_dm_hartreset;
     let wrs_wake: logic = !i_rsv || cnt_q == (WRS_WAIT - 1) as CNT_W;
     let enter   : logic = EN && (i_wfi_ret || (i_wrs_ret && i_rsv)) && !any_wake && !i_dm && !i_dm_step;
+    let stop    : logic = CG && hold_q && !wrs_q && !gate_q && i_quiet && !any_wake;
 
     always_ff (clk, rst) {
         if_reset {
             hold_q = 1'b0;
             wrs_q  = 1'b0;
             cnt_q  = 0;
+            gate_q = 1'b0;
         } else if enter {
             hold_q = 1'b1;
             wrs_q  = i_wrs_ret;
@@ -73,6 +95,9 @@ pub module wait_ctrl::<CFG: core_cfg> #(
         } else if hold_q {
             if any_wake || (wrs_q && wrs_wake) {
                 hold_q = 1'b0;
+                gate_q = 1'b0;
+            } else if stop {
+                gate_q = 1'b1;
             }
             if wrs_q {
                 cnt_q = cnt_q + 1;
@@ -80,7 +105,10 @@ pub module wait_ctrl::<CFG: core_cfg> #(
         }
     }
 
-    assign o_hold     = hold_q;
-    assign o_perf.wfi = hold_q && !wrs_q;
-    assign o_perf.wrs = hold_q && wrs_q;
+    assign o_hold      = hold_q;
+    assign o_clk_en    = !gate_q;
+    assign o_rsv_clr   = stop;
+    assign o_perf.wfi  = hold_q && !wrs_q;
+    assign o_perf.wrs  = hold_q && wrs_q;
+    assign o_perf.gate = gate_q;
 }

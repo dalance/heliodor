@@ -77,8 +77,13 @@ pub module heliodor_core::<CFG: core_cfg> #(
     param ECC_EN   : bit = 1'b0,
     /// WFI and WRS hold the fetch until a wake condition (wait_ctrl)
     param WFI_WAIT : bit = 1'b1,
+    /// A WFI wait also stops gclk, the clock of the core but the dcache
+    /// and the interrupt files
+    param WFI_CG   : bit = 1'b1,
+    /// The FP units and the VU stop their clocks while idle (idle_gate)
+    param IDLE_CG  : bit = 1'b1,
 ) (
-    clk     : input clock,
+    clk     : input '_ clock,
     rst     : input reset,
     /// Reset of the dcache; rst resets every other unit (the
     /// core domain). A hartreset resets only the core domain:
@@ -256,6 +261,16 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var ftq_cm  : FtqCommit;
     var ic_inv  : logic    ;
 
+    // Every unit but the dcache, the interrupt files and wait_ctrl runs on
+    // gclk, which wait_ctrl stops during a WFI wait (WFI_CG).
+    var gclk   : '_ clock;
+    var gclk_en: logic   ;
+    inst u_cg: clk_gate (
+        clk           ,
+        i_en : gclk_en,
+        o_clk: gclk   ,
+    );
+
     // ---- csr state seen by the pipeline ----
 
     var priv    : csr_pkg::PrivLevel     ;
@@ -353,7 +368,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var ds_sec : pmp_pkg::PmpSec       ;
     var ds_dm  : logic                 ;
     var ds_trig: TrigCfg               ;
-    always_ff (clk) {
+    always_ff (gclk) {
         ds_on   = d_on;
         ds_ctx  = d_ctx;
         ds_pmm  = d_pmm;
@@ -369,15 +384,17 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var enq_v  : logic    ;
     var enq    : FtqEnq   ;
     var enq_rdy: logic    ;
-    // A WFI or WRS waits by holding the enqueue of fetch blocks.
+    // A WFI or WRS waits by holding the enqueue of fetch blocks; wt_rclr
+    // clears the reservation when the clock stops.
     var wait_hold: logic;
+    var wt_rclr  : logic;
     var rcv    : BpRecover;
     var upd    : BpUpdate ;
     inst u_bpu: bpu::<CFG> #(
         ORACLE     : BP_ORACLE     ,
         ORACLE_FILE: BP_ORACLE_FILE,
     ) (
-        clk                                          ,
+        clk: gclk                                    ,
         rst                                          ,
         i_reset_pc                                   ,
         o_enq_valid      : enq_v                     ,
@@ -403,7 +420,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var ftq_cm_tgt: logic<64> [CFG::COMMIT_W];
     var late_pc   : logic<64>                ;
     inst u_ftq: ftq::<CFG> (
-        clk                                  ,
+        clk: gclk                            ,
         rst                                  ,
         i_enq_valid   : enq_v && !wait_hold  ,
         i_enq         : enq                  ,
@@ -448,7 +465,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         PMA_N      : PMA_N      ,
         PMA_REGIONS: PMA_REGIONS,
     ) (
-        clk                                             ,
+        clk: gclk                                       ,
         rst                                             ,
         i_fetch_valid      : f_v                        ,
         i_xl_on            : i_on                       ,
@@ -498,7 +515,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     inst u_ic: icache::<CFG> #(
         ECC_EN  ,
     ) (
-        clk                                     ,
+        clk: gclk                               ,
         rst                                     ,
         i_req_valid   : icq_v                   ,
         i_req         : icq                     ,
@@ -531,7 +548,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     inst u_islot: islot_arb #(
         N_CL: 2,
     ) (
-        clk                                    ,
+        clk: gclk                              ,
         rst                                    ,
         i_req       : '{fill_req, unc_req}       ,
         i_addr      : '{fill_addr, unc_addr}     ,
@@ -553,7 +570,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var dq   : XOp                            [FW];
     var dq_tk: logic<tag_pkg::idx_w(FW + 1)>     ;
     inst u_ext: extract::<CFG> (
-        clk                                          ,
+        clk: gclk                                    ,
         rst                                          ,
         i_fb_valid        : fb_v                     ,
         i_fb              : fb                       ,
@@ -580,7 +597,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var dec   : DecOp  [FW];
     var rq_rdy: logic      ;
     inst u_dec: decode::<CFG> (
-        clk                       ,
+        clk: gclk                 ,
         rst                       ,
         i_valid      : dq_v       ,
         i_xop        : dq         ,
@@ -607,7 +624,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         W_OUT: RW      ,
         DEPTH: CFG::RQ_N,
     ) (
-        clk                ,
+        clk: gclk          ,
         rst                ,
         i_valid: dec_v     ,
         i_data : dec       ,
@@ -628,7 +645,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var at_rat : logic <5>              ; // atomic_unit's arch RAT read
     var at_preg: logic <PREG_W>         ;
     inst u_ren: rename::<CFG> (
-        clk                     ,
+        clk: gclk               ,
         rst                     ,
         i_valid  : rq_v         ,
         i_op     : rq           ,
@@ -656,7 +673,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     inst u_fl_int: free_list::<CFG> #(
         CLS: RegClass::INT,
     ) (
-        clk                        ,
+        clk: gclk                  ,
         rst                        ,
         i_pop_n     : popn_int     ,
         i_rel       : ren_cm       ,
@@ -669,7 +686,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     inst u_fl_fp: free_list::<CFG> #(
         CLS: RegClass::FP,
     ) (
-        clk                       ,
+        clk: gclk                 ,
         rst                       ,
         i_pop_n     : popn_fp     ,
         i_rel       : ren_cm      ,
@@ -687,7 +704,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var sp_ph_q: logic      ;
     var mp_cn  : logic [MW] ;
     var spec   : SpecRes    ;
-    always_ff (clk, rst) {
+    always_ff (gclk, rst) {
         if_reset {
             sp_ph_q = 1'b0;
         } else {
@@ -715,7 +732,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var vu_prd : PReg      [3]; // the VU head's int rs1, int rs2, fp rs1
     var vu_pdn : logic     [3];
     inst u_bt: busy_table::<CFG> (
-        clk                  ,
+        clk: gclk            ,
         rst                  ,
         i_clr_valid: bt_v    ,
         i_spec     : spec    ,
@@ -752,7 +769,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var vu_al    : VuAlloc                  ;
     var vu_rdy   : logic                    ;
     inst u_dp: dispatch::<CFG> (
-        clk                        ,
+        clk: gclk                  ,
         rst                        ,
         i_valid      : rq_v        ,
         i_op         : rq          ,
@@ -833,7 +850,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         inst u_iq: iq::<CFG> #(
             Q: q,
         ) (
-            clk                       ,
+            clk: gclk                 ,
             rst                       ,
             i_alloc_valid: av         ,
             i_alloc      : aa         ,
@@ -895,7 +912,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         XRD_N  : 2             ,
         ORD_N  : 3 * CW        ,
     ) (
-        clk                              ,
+        clk: gclk                        ,
         rst                              ,
         i_raddr : raddr                  ,
         o_rdata : rd_i                   ,
@@ -912,7 +929,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         XRD_N  : 1            ,
         ORD_N  : 3 * CW       ,
     ) (
-        clk                     ,
+        clk: gclk               ,
         rst                     ,
         i_raddr : raddr         ,
         o_rdata : rd_f          ,
@@ -935,7 +952,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         inst u_rs: wb_resv #(
             D: wb_depth(w),
         ) (
-            clk                                                                ,
+            clk: gclk                                                          ,
             rst                                                                ,
             o_ok      : ok_w[w]                                                ,
             i_resv    : rs_in[w]                                               ,
@@ -955,6 +972,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var ep_start: logic             [IW]       ;
     var ep_sys  : SysPending        [IW]       ;
     var ep_chk  : logic     <4>     [IW]       ;
+    var ep_fpoff: logic<IW>                    ;
+    var ep_cg   : logic<IW>                    ;
     var ep_perf : logic             [IW]       ;
     var csr_rd  : logic     <64>               ;
     var csr_rmw : logic     <64>               ;
@@ -980,9 +999,10 @@ pub module heliodor_core::<CFG: core_cfg> #(
         assign rs_in[p]  = resv_w[p];
 
         inst u_ep: exec_port::<CFG> #(
-            P: p,
+            P : p      ,
+            CG: IDLE_CG,
         ) (
-            clk                       ,
+            clk: gclk                 ,
             rst                       ,
             i_grant    : grant_w[p]   ,
             i_kill     : kill         ,
@@ -1010,6 +1030,8 @@ pub module heliodor_core::<CFG: core_cfg> #(
             i_frm      : frm          ,
             o_perf     : ep_perf[p]   ,
             o_chk      : ep_chk[p]    ,
+            o_fp_off   : ep_fpoff[p]  ,
+            o_cg_chk   : ep_cg[p]     ,
         );
     }
 
@@ -1113,7 +1135,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
             PMA_N  : PMA_N      ,
             PMA_TBL: PMA_REGIONS,
         ) (
-            clk                                    ,
+            clk: gclk                              ,
             rst                                    ,
             i_kill     : kill                      ,
             i_spec     : spec                      ,
@@ -1191,7 +1213,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var np_av  : logic  [NP_N];
     var np_mreq: MemReq [NP_N];
     inst u_arb: mem_port_arb::<CFG> (
-        clk                        ,
+        clk: gclk                  ,
         rst                        ,
         i_wb_ok    : arb_ok        ,
         i_lq_re    : lq_re         ,
@@ -1247,7 +1269,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
 
     var lq_hobs: LqHeadObs;
     inst u_lq: lq::<CFG> (
-        clk                          ,
+        clk: gclk                    ,
         rst                          ,
         i_kill       : kill          ,
         i_alloc_valid: lq_av         ,
@@ -1283,7 +1305,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     );
 
     inst u_sq: sq::<CFG> (
-        clk                          ,
+        clk: gclk                    ,
         rst                          ,
         i_kill       : kill          ,
         i_alloc_valid: sq_av         ,
@@ -1327,7 +1349,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var vu_push  : VuPush                ;
     var vu_prdy  : logic                 ;
     inst u_sb: sb::<CFG> (
-        clk                             ,
+        clk: gclk                       ,
         rst                             ,
         i_push          : push          ,
         o_credit        : sb_credit     ,
@@ -1371,7 +1393,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         ENTRIES     : CFG::DTLB_N,
         LOOKUP_PORTS: MW         ,
     ) (
-        clk                   ,
+        clk: gclk             ,
         rst                   ,
         i_lk  : dtlb_lk       ,
         o_lk  : dtlb_e        ,
@@ -1389,7 +1411,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         PMA_N  : PMA_N        ,
         PMA_TBL: PMA_REGIONS  ,
     ) (
-        clk                               ,
+        clk: gclk                         ,
         rst                               ,
         i_kill          : kill            ,
         i_owner_drop    : 1'b0            ,
@@ -1428,7 +1450,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         ENTRIES     : CFG::ITLB_N,
         LOOKUP_PORTS: 1          ,
     ) (
-        clk                   ,
+        clk: gclk             ,
         rst                   ,
         i_lk  : itlb_lk       ,
         o_lk  : itlb_e        ,
@@ -1448,7 +1470,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         PMA_N  : PMA_N        ,
         PMA_TBL: PMA_REGIONS  ,
     ) (
-        clk                               ,
+        clk: gclk                         ,
         rst                               ,
         i_kill          : kill            ,
         i_owner_drop    : pdr.valid       ,
@@ -1507,7 +1529,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     assign hf_g = hf_gnt[IW + HEAD_PORT];
 
     inst u_at: atomic_unit::<CFG> (
-        clk                                                 ,
+        clk: gclk                                           ,
         rst                                                 ,
         i_kill          : kill                              ,
         i_hart_id       : {56'd0, i_hart_id}                ,
@@ -1515,7 +1537,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_ready         : _                                 ,
         i_tok           : oldest                            ,
         i_head_retired  : hret                              ,
-        i_rsv_clr       : rsv_clr                           ,
+        i_rsv_clr       : rsv_clr || wt_rclr                ,
         o_rsv           : at_rsv                            ,
         i_ordering_empty: ord_empty                         ,
         o_head_req      : np_req[NP_ATOMIC]                 ,
@@ -1549,7 +1571,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     );
 
     inst u_io: io_unit::<CFG> (
-        clk                                 ,
+        clk: gclk                           ,
         rst                                 ,
         i_kill          : kill              ,
         i_tok           : oldest            ,
@@ -1644,12 +1666,29 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var vm_flt  : logic                         ;
     var vm_flts : logic                         ;
 
+    // The VU and the VRF stop while the FIFO is empty (IDLE_CG).
+    var vu_clk  : '_ clock;
+    var vu_empty: logic   ;
+    var vu_off  : logic   ;
+    var vu_cg   : logic   ;
+    inst u_vu_cg: idle_gate #(
+        EN  : IDLE_CG,
+        HOLD: 4      ,
+    ) (
+        clk   : gclk                                            ,
+        rst                                                     ,
+        i_busy: va_en || !vu_empty                              ,
+        i_act : vrf_we || vwb_req || vcdb_v || vm_preq || vm_act,
+        o_clk : vu_clk                                          ,
+        o_off : vu_off                                          ,
+        o_chk : vu_cg                                           ,
+    );
     inst u_vrf: vrf #(
         VRF_N: vector_pkg::VRF_N,
         VRF_W: vector_pkg::VRF_W,
         VLEN : vector_pkg::VLEN ,
     ) (
-        clk                   ,
+        clk: vu_clk           ,
         rst                   ,
         i_rd1_addr: vrf_a[0]  ,
         o_rd1_data: vrf_d[0]  ,
@@ -1671,7 +1710,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         VLEN : vector_pkg::VLEN ,
         PRF_W: PREG_W           ,
     ) (
-        clk                                     ,
+        clk: vu_clk                             ,
         rst                                     ,
         i_alloc_en          : va_en             ,
         i_alloc_vec_op      : va_op             ,
@@ -1754,11 +1793,12 @@ pub module heliodor_core::<CFG: core_cfg> #(
         o_cdb_vxsat_wen     : vsat_we           ,
         o_cdb_fp_dest       : vcdb_fp           ,
         o_perf              : perf.vseg         ,
+        o_empty             : vu_empty          ,
         i_kill              : kill              ,
     );
 
     inst u_vua: vu_adapter::<CFG> (
-        clk                                     ,
+        clk: gclk                               ,
         rst                                     ,
         i_kill         : kill                   ,
         i_alloc        : vu_al                  ,
@@ -1827,7 +1867,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     );
 
     inst u_vum: vu_mem_adapter::<CFG> (
-        clk                                ,
+        clk: gclk                          ,
         rst                                ,
         i_kill          : kill             ,
         i_rob           : vh.tag           ,
@@ -1947,7 +1987,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var snap_tag  : RobTag          ;
     var dsnap     : DispSnap        ;
     inst u_rob: rob::<CFG> (
-        clk                      ,
+        clk: gclk                ,
         rst                      ,
         i_alloc_valid: rob_v     ,
         i_alloc      : rob_a     ,
@@ -1972,7 +2012,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     );
 
     inst u_flush: flush_ctrl::<CFG> (
-        clk                       ,
+        clk: gclk                 ,
         rst                       ,
         i_wb       : wb           ,
         i_cm_flush : cm_flush     ,
@@ -1995,7 +2035,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         }
     }
     inst u_cpi: cpi_obs::<CFG> (
-        clk                                 ,
+        clk: gclk                           ,
         rst                                 ,
         i_retire_cnt: retire_cnt            ,
         i_head      : rob_cm[0]             ,
@@ -2057,25 +2097,30 @@ pub module heliodor_core::<CFG: core_cfg> #(
     var cm_wfi  : logic;
     var cm_wrs  : logic;
     var wfi_wake: logic;
+    var cm_quiet: logic;
     inst u_wait: wait_ctrl::<CFG> #(
         EN: WFI_WAIT,
+        CG: WFI_CG  ,
     ) (
-        clk                            ,
-        rst                            ,
-        i_wfi_ret     : cm_wfi         ,
-        i_wrs_ret     : cm_wrs         ,
-        i_wake        : wfi_wake       ,
-        i_dm_haltreq                   ,
-        i_dm_hartreset                 ,
-        i_dm          : dec_csr.dm     ,
-        i_dm_step     : dm_step        ,
-        i_rsv         : at_rsv         ,
-        o_hold        : wait_hold      ,
-        o_perf        : perf.wt        ,
+        clk                  ,
+        rst                  ,
+        i_wfi_ret: cm_wfi    ,
+        i_wrs_ret: cm_wrs    ,
+        i_wake   : wfi_wake  ,
+        i_dm_haltreq         ,
+        i_dm_hartreset       ,
+        i_dm     : dec_csr.dm,
+        i_dm_step: dm_step   ,
+        i_rsv    : at_rsv    ,
+        i_quiet  : cm_quiet  ,
+        o_hold   : wait_hold ,
+        o_clk_en : gclk_en   ,
+        o_rsv_clr: wt_rclr   ,
+        o_perf   : perf.wt   ,
     );
 
     inst u_commit: commit::<CFG> (
-        clk                                          ,
+        clk: gclk                                    ,
         rst                                          ,
         i_reset_pc                                   ,
         i_cm                 : rob_cm                ,
@@ -2153,6 +2198,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         i_dptw_idle          : dptw_idle             ,
         i_iptw_idle          : iptw_idle             ,
         o_dm_quiet                                   ,
+        o_quiet              : cm_quiet              ,
         o_bp_take            : bp_take               ,
         o_trig_hit           : trig_hit              ,
         o_icnt_cnt           : icnt_cnt              ,
@@ -2328,7 +2374,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         GEILEN       : GL          ,
         RNMI_EN      : RNMI_EN     ,
     ) (
-        clk                                 ,
+        clk: gclk                           ,
         rst                                 ,
         i_hart_id      : i_hart_id          ,
         i_rd_addr      : ep_csr_a[SYS_P]    ,
@@ -2485,7 +2531,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
     );
 
     inst u_trig: trig_unit::<CFG> (
-        clk                                                     ,
+        clk: gclk                                               ,
         rst                                                     ,
         i_rd_addr  : ep_csr_a[SYS_P]                            ,
         o_rd_data  : trig_rd                                    ,
@@ -2519,7 +2565,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
         PMA_N      : PMA_N      ,
         PMA_REGIONS: PMA_REGIONS,
     ) (
-        clk                                                     ,
+        clk: gclk                                               ,
         rst                                                     ,
         i_dm          : dec_csr.dm                              ,
         i_irq_take    : irq_take                                ,
@@ -2559,7 +2605,7 @@ pub module heliodor_core::<CFG: core_cfg> #(
                 ds_stale |= ds_pmp[e] != pmp[e];
             }
         }
-        always_ff (clk, rst) {
+        always_ff (gclk, rst) {
             if_reset {
                 ds_up_q   = 1'b0;
                 ds_kill_q = 1'b0;
@@ -2576,6 +2622,39 @@ pub module heliodor_core::<CFG: core_cfg> #(
     }
     #[ifndef(HELIODOR_CHK)]
     assign o_chk.dctx = 0;
+
+    // While gclk is stopped every valid from the stopped units into the
+    // units that keep running, and every retire record, is low.
+    #[ifdef(HELIODOR_CHK)]
+    {
+        var g_act  : logic;
+        var g_bad_q: logic;
+        always_comb {
+            g_act = kill.valid || dr_v || rfo_v || |ifile_wr || |ifile_claim || gfile_wr || gfile_claim || o_imemr_req;
+            for m in 0..MW {
+                g_act |= mreq_v[m];
+            }
+            for k in 0..NP_N {
+                g_act |= np_av[k];
+            }
+            for l in 0..CW {
+                g_act |= cm_ret[l].valid;
+            }
+        }
+        always_ff (clk, rst) {
+            if_reset {
+                g_bad_q = 1'b0;
+            } else if !gclk_en && g_act {
+                g_bad_q = 1'b1;
+            }
+        }
+        assign o_chk.gate = g_bad_q;
+    }
+    #[ifndef(HELIODOR_CHK)]
+    assign o_chk.gate = 0;
+    assign o_chk.cg   = vu_cg || |ep_cg;
+    assign perf.cg.fp = &ep_fpoff;
+    assign perf.cg.vu = vu_off;
     assign o_chk.pmpd = pmp_bad;
     assign o_chk.vhd = vu_hd_bad;
 
@@ -2596,8 +2675,15 @@ pub module heliodor_core::<CFG: core_cfg> #(
     }
 
     // Beyond hpm_ev the event wires are observation only.
+    // A stopped unit holds its event wires; only wait_ctrl's count then.
     #[ifdef(HELIODOR_OBS)]
-    assign o_perf = perf;
+    always_comb {
+        o_perf = perf;
+        if !gclk_en {
+            o_perf    = 0 as core_types::<CFG>::CorePerf;
+            o_perf.wt = perf.wt;
+        }
+    }
     #[ifndef(HELIODOR_OBS)]
     assign o_perf = 0 as core_types::<CFG>::CorePerf;
 }
