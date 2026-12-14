@@ -171,13 +171,24 @@ bad_csr:
     and     t1, t1, t0
     bnez    t1, fail
 
-    # WFI: legal in S with TW = 0, illegal in S with TW = 1 and in U
+    # WFI: legal in S with TW = 0, illegal in S with TW = 1 and in U. The
+    # legal one waits for a locally enabled interrupt: SSIP, delegated and
+    # enabled in mie, with sstatus.SIE clear so it is not taken.
     STEP 10
     RESUME
+    li      t0, 2
+    csrw    mideleg, t0
+    csrs    mie, t0
+    csrs    mip, t0
+    csrci   mstatus, 2
     TO_S    1f
 1:  wfi
     ecall
 9:  CHECK_CAUSE CAUSE_ECALL_S
+    li      t0, 2
+    csrc    mip, t0
+    csrw    mie, zero
+    csrw    mideleg, zero
     STEP 11
     RESUME
     li      t0, MSTATUS_TW
