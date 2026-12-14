@@ -129,8 +129,8 @@ pub module heliodor_soc_smp #(
     param WFI_CG: bit = soc_pkg::WFI_CG,
     // The FP units and the VU stop their clocks while idle.
     param IDLE_CG: bit = soc_pkg::IDLE_CG,
-    // The dcache flushes itself on i_dc_flush.
-    param DC_FLUSH: bit = soc_pkg::DC_FLUSH,
+    // The power controller and the harts' power sequence.
+    param PWR_EN: bit = soc_pkg::PWR_EN,
     // mem_ctrl D slots per hart, one per dcache MSHR entry.
     const D_SPH: u32 = if CORE == soc_pkg::CoreSel::W4 ? cfg_w4::MSHR_N : cfg_w2::MSHR_N,
     // AXI ID width of the DRAM port: the ARID is the mem_ctrl slot
@@ -275,13 +275,6 @@ pub module heliodor_soc_smp #(
     o_es_ready: output logic           ,
     // Per hart: the critical-error state of Smdbltrp (the hart has stopped).
     o_crit_err: output logic<N_HARTS>,
-    // DC_FLUSH, per hart, until a power controller drives them: the request
-    // level of a whole-dcache flush and its done (heliodor_core
-    // i_flush_req), and a reset of the dcache that stands for losing its
-    // contents.
-    i_dc_flush  : input  logic<N_HARTS> = 0,
-    o_dc_flushed: output logic<N_HARTS>    ,
-    i_dc_off    : input  logic<N_HARTS> = 0,
     // ECC_EN: error injection (a test hook), to every hart and the L2.
     i_ecc_inj: input soc_pkg::EccInj = 0,
     // Device-side CLINT/PLIC/UART accesses of this cycle: [0] read, [1] write.
@@ -314,10 +307,15 @@ pub module heliodor_soc_smp #(
     var sys_rst  : reset         ;
     var core_rst : reset [N_HARTS];
     var dc_rst   : reset [N_HARTS];
+    var hc_rst   : reset [N_HARTS];
+    var aon_off  : logic [N_HARTS];
+    var aon_off_v: logic<N_HARTS> ;
     assign sys_rst = rst & !dm_ndm;
     for h in 0..N_HARTS :gen_core_rst {
         assign core_rst[h] = sys_rst & !dm_hrst[h];
-        assign dc_rst[h]   = sys_rst & !i_dc_off[h];
+        assign hc_rst[h]   = core_rst[h] & !aon_off[h];
+        assign aon_off_v[h] = aon_off[h];
+        assign dc_rst[h]   = sys_rst & !aon_off[h];
     }
 
     // Per-hart core <-> SoC dmem wires (pre-decode, flat DRAM+MMIO).
@@ -368,6 +366,13 @@ pub module heliodor_soc_smp #(
         return RERI_EN && a[31:16] == soc_pkg::RERI_BASE[31:16];
     }
 
+    // The power controller's page.
+    function pwr_win (
+        a: input logic<32>,
+    ) -> logic {
+        return PWR_EN && a[31:12] == soc_pkg::PWR_BASE[31:12];
+    }
+
     // The DMA engine's window: its S and M pages.
     function dma_win (
         a: input logic<32>,
@@ -383,6 +388,7 @@ pub module heliodor_soc_smp #(
     var in_dma  : logic [N_HARTS];
     var in_iommu: logic [N_HARTS];
     var in_reri : logic [N_HARTS];
+    var in_pwr  : logic [N_HARTS];
     var in_plic : logic [N_HARTS];
     var in_imsic: logic [N_HARTS];
     var in_dram_w : logic [N_HARTS];
@@ -391,6 +397,7 @@ pub module heliodor_soc_smp #(
     var in_dma_w  : logic [N_HARTS];
     var in_iommu_w: logic [N_HARTS];
     var in_reri_w : logic [N_HARTS];
+    var in_pwr_w  : logic [N_HARTS];
     var in_plic_w : logic [N_HARTS];
     var in_imsic_w: logic [N_HARTS];
     var in_dm_w: logic [N_HARTS];
@@ -411,6 +418,7 @@ pub module heliodor_soc_smp #(
         assign in_dma[h]     = in_io[h] && dma_win(c_dmem_addr[h][31:0]);
         assign in_iommu[h]   = in_io[h] && iommu_win(c_dmem_addr[h][31:0]);
         assign in_reri[h]    = in_io[h] && reri_win(c_dmem_addr[h][31:0]);
+        assign in_pwr[h]     = in_io[h] && pwr_win(c_dmem_addr[h][31:0]);
         assign in_plic[h]    = in_io[h] && irqc_win(c_dmem_addr[h][31:24]);
         // S23: the write channel carries its own address.
         assign in_clint_w[h] = in_io_w[h] && c_dmemw_addr[h][31:24] == 8'h02;
@@ -418,6 +426,7 @@ pub module heliodor_soc_smp #(
         assign in_dma_w[h]   = in_io_w[h] && dma_win(c_dmemw_addr[h][31:0]);
         assign in_iommu_w[h] = in_io_w[h] && iommu_win(c_dmemw_addr[h][31:0]);
         assign in_reri_w[h]  = in_io_w[h] && reri_win(c_dmemw_addr[h][31:0]);
+        assign in_pwr_w[h]   = in_io_w[h] && pwr_win(c_dmemw_addr[h][31:0]);
         assign in_plic_w[h]  = in_io_w[h] && irqc_win(c_dmemw_addr[h][31:24]);
         // IMSIC M and S windows (bits 31:24 0x24 and 0x28).
         assign in_imsic[h]   = AIA && in_io[h] && (c_dmem_addr[h][31:24] == 8'h24
@@ -580,6 +589,7 @@ pub module heliodor_soc_smp #(
     let sba_dma  : logic                = sba_iocyc && dma_win(sba_req.addr[31:0]);
     let sba_iommu: logic                = sba_iocyc && iommu_win(sba_req.addr[31:0]);
     let sba_reri : logic                = sba_iocyc && reri_win(sba_req.addr[31:0]);
+    let sba_pwr  : logic                = sba_iocyc && pwr_win(sba_req.addr[31:0]);
     let sba_plic : logic                = sba_iocyc && irqc_win(sba_req.addr[31:24]);
     assign bus_dramr_addr = if sba_iocyc ? sba_addr : bus_o_raddr;
     assign bus_dramw_addr = if sba_wown ? sba_addr : if io_wown ? io_addr[io_wk] : bus_o_waddr;
@@ -705,6 +715,10 @@ pub module heliodor_soc_smp #(
     var mmu_wstrb  : logic<8>;
     var mmu_rdata  : logic<64>;
     var mmu_irq    : logic<3>;
+    var pwr_wen_w  : logic;
+    var pwr_ren_w  : logic;
+    var pwr_wstrb  : logic<8>;
+    var pwr_rdata  : logic<64>;
     var reri_wen_w : logic;
     var reri_ren_w : logic;
     var reri_wstrb : logic<8>;
@@ -1132,7 +1146,17 @@ pub module heliodor_soc_smp #(
         reri_wen_w  = 1'b0;
         reri_ren_w  = 1'b0;
         reri_wstrb  = 8'd0;
+        pwr_wen_w   = 1'b0;
+        pwr_ren_w   = 1'b0;
+        pwr_wstrb   = 8'd0;
         for h in 0..N_HARTS {
+            if c_dmem_wen[h] && in_pwr_w[h] {
+                pwr_wen_w = 1'b1;
+                pwr_wstrb = pwr_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
+            }
+            if c_dmem_ren[h] && in_pwr[h] {
+                pwr_ren_w = 1'b1;
+            }
             if c_dmem_wen[h] && in_reri_w[h] {
                 reri_wen_w = 1'b1;
                 reri_wstrb = reri_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
@@ -1193,6 +1217,11 @@ pub module heliodor_soc_smp #(
         reri_ren_w |= sba_reri && !sba_req.write;
         if sba_reri && sba_req.write {
             reri_wstrb = sba_req.strb;
+        }
+        pwr_wen_w |= sba_pwr && sba_req.write;
+        pwr_ren_w |= sba_pwr && !sba_req.write;
+        if sba_pwr && sba_req.write {
+            pwr_wstrb = sba_req.strb;
         }
     }
 
@@ -2073,6 +2102,39 @@ pub module heliodor_soc_smp #(
         assign reri_nmi   = '0;
     }
 
+    // The power controller; each hart's sequence runs in its hart_aon.
+    var pw_req   : logic    [N_HARTS];
+    var pw_wake  : logic<7> [N_HARTS];
+    var pw_start : logic    [N_HARTS];
+    var aon_clr  : logic    [N_HARTS];
+    var aon_state: logic<2> [N_HARTS];
+    var aon_down : logic    [N_HARTS];
+    if PWR_EN :g_pwr {
+        inst u_pwr: pwr_ctrl #(
+            N_HARTS: N_HARTS,
+        ) (
+            clk                                           ,
+            rst      : sys_rst                            ,
+            i_wen    : pwr_wen_w                          ,
+            i_waddr  : bus_dramw_addr[11:0]               ,
+            i_wdata  : bus_dram_wdata[bus_dramw_addr[5:3]],
+            i_wstrb  : pwr_wstrb                          ,
+            i_raddr  : bus_dramr_addr[11:0]               ,
+            o_rdata  : pwr_rdata                          ,
+            o_req    : pw_req                             ,
+            o_wake_en: pw_wake                            ,
+            o_start  : pw_start                           ,
+            i_clr    : aon_clr                            ,
+            i_state  : aon_state                          ,
+            i_down   : aon_down                           ,
+        );
+    } else :g_no_pwr {
+        assign pwr_rdata = 64'd0;
+        assign pw_req    = '{default: 1'b0};
+        assign pw_wake   = '{default: 7'd0};
+        assign pw_start  = '{default: 1'b0};
+    }
+
     var uart_wr_n: logic<32>;
     always_ff (clk, sys_rst) {
         if_reset {
@@ -2094,8 +2156,8 @@ pub module heliodor_soc_smp #(
             }
         }
     }
-    let io_ren  : logic     = clint_ren_w || uart_ren_w || plic_ren_w || dma_ren_w || mmu_ren_w || reri_ren_w || imsic_ren;
-    let io_wen  : logic     = clint_wen_w || uart_wen_w || plic_wen_w || dma_wen_w || mmu_wen_w || reri_wen_w || imsic_wen;
+    let io_ren  : logic     = clint_ren_w || uart_ren_w || plic_ren_w || dma_ren_w || mmu_ren_w || reri_ren_w || pwr_ren_w || imsic_ren;
+    let io_wen  : logic     = clint_wen_w || uart_wen_w || plic_wen_w || dma_wen_w || mmu_wen_w || reri_wen_w || pwr_wen_w || imsic_wen;
     let io_rdat : logic<64> = if clint_ren_w ?
         clint_rdata
     : if plic_ren_w ?
@@ -2106,6 +2168,8 @@ pub module heliodor_soc_smp #(
         mmu_rdata
     : if reri_ren_w ?
         reri_rdata
+    : if pwr_ren_w ?
+        pwr_rdata
     : if imsic_ren ?
         64'd0
     :
@@ -2119,10 +2183,10 @@ pub module heliodor_soc_smp #(
         io_whart = 3'd0;
         io_wstrb = 8'd0;
         for h in 0..N_HARTS {
-            if c_dmem_ren[h] && (in_clint[h] || in_uart[h] || in_plic[h] || in_dma[h] || in_iommu[h] || in_reri[h] || in_imsic[h]) {
+            if c_dmem_ren[h] && (in_clint[h] || in_uart[h] || in_plic[h] || in_dma[h] || in_iommu[h] || in_reri[h] || in_pwr[h] || in_imsic[h]) {
                 io_rhart = io_rhart | (h as 3);
             }
-            if c_dmem_wen[h] && (in_clint_w[h] || in_uart_w[h] || in_plic_w[h] || in_dma_w[h] || in_iommu_w[h] || in_reri_w[h] || in_imsic_w[h]) {
+            if c_dmem_wen[h] && (in_clint_w[h] || in_uart_w[h] || in_plic_w[h] || in_dma_w[h] || in_iommu_w[h] || in_reri_w[h] || in_pwr_w[h] || in_imsic_w[h]) {
                 io_whart = io_whart | (h as 3);
                 io_wstrb = io_wstrb | c_dmem_wstrb[h * 8 + c_dmemw_addr[h][5:3]];
             }
@@ -2219,6 +2283,7 @@ pub module heliodor_soc_smp #(
         o_hobs     : dm_hobs     ,
         i_sys_idle : mc_idle     ,
         i_quiet    : dm_quiet    ,
+        i_off      : aon_off_v   ,
         o_drain    : sys_drain   ,
         o_ndmreset : dm_ndm      ,
         o_hartreset: dm_hreq     ,
@@ -2289,6 +2354,8 @@ pub module heliodor_soc_smp #(
             mmu_rdata
         : if in_reri[h] ?
             reri_rdata
+        : if in_pwr[h] ?
+            pwr_rdata
         : if in_imsic[h] ?
             64'd0
         : if in_dm[h] ?
@@ -2365,26 +2432,53 @@ pub module heliodor_soc_smp #(
             assign c_dmem_wstrb[h * 8 + l] = core_wstrb[l];
         }
         assign c_dmem_iread[h] = 1'b0;
-        // The hart's always-on block: its interrupt files, on sys_rst.
+        // The hart's always-on block: its interrupt files and its power
+        // sequence, on sys_rst.
         var c_imsic_q: soc_pkg::ImsicReq;
         var c_imsic_r: soc_pkg::ImsicRsp;
-        if AIA :g_aon {
-            inst u_aon: hart_aon #(
-                IMSIC_IDS: IMSIC_IDS,
-                GEILEN   : GL       ,
-            ) (
-                clk                       ,
-                rst        : sys_rst      ,
-                i_msi_v    : core_msi_v[h],
-                i_msi_s    : msi_s        ,
-                i_msi_guest: msi_g        ,
-                i_msi_id   : msi_id       ,
-                i_imsic    : c_imsic_q    ,
-                o_imsic    : c_imsic_r    ,
-            );
-        } else :g_no_aon {
-            assign c_imsic_r = 0;
-        }
+        var c_wfi    : logic            ;
+        var c_sleep  : logic            ;
+        var c_flushed: logic            ;
+        var c_pack   : logic            ;
+        var aon_flush: logic            ;
+        var aon_clken: logic            ;
+        var aon_erase: logic            ;
+        var aon_proxy: logic            ;
+        inst u_aon: hart_aon #(
+            AIA      : AIA      ,
+            IMSIC_IDS: IMSIC_IDS,
+            GEILEN   : GL       ,
+            PWR      : PWR_EN   ,
+        ) (
+            clk                                         ,
+            rst        : sys_rst                        ,
+            i_req      : pw_req[h]                      ,
+            i_wake_en  : pw_wake[h]                     ,
+            i_start    : pw_start[h]                    ,
+            o_clr      : aon_clr[h]                     ,
+            o_state    : aon_state[h]                   ,
+            o_down     : aon_down[h]                    ,
+            i_mtip     : clint_t_irq[h]                 ,
+            i_msip     : clint_s_irq[h]                 ,
+            i_ext      : plic_irq_m[h] || plic_irq_s[h] ,
+            i_haltreq  : dm_haltreq[h]                  ,
+            i_wfi      : c_wfi                          ,
+            i_sleep    : c_sleep                        ,
+            i_flushed  : c_flushed                      ,
+            o_flush    : aon_flush                      ,
+            o_off      : aon_off[h]                     ,
+            o_clk_en   : aon_clken                      ,
+            o_erase    : aon_erase                      ,
+            o_proxy    : aon_proxy                      ,
+            i_msi_v    : core_msi_v[h]                  ,
+            i_msi_s    : msi_s                          ,
+            i_msi_guest: msi_g                          ,
+            i_msi_id   : msi_id                         ,
+            i_imsic    : c_imsic_q                      ,
+            o_imsic    : c_imsic_r                      ,
+        );
+        // A hart in OFF or UP holds no line; its probes are answered here.
+        assign core_probe_ack[h] = if aon_proxy ? ctrl_probe_v[h] : c_pack;
         if CORE == soc_pkg::CoreSel::W2 :g_w2 {
             var ret: retire_pkg::RetireRec          [cfg_w2::COMMIT_W];
             var chk: core_types::<cfg_w2>::CoreChk                 ;
@@ -2401,11 +2495,13 @@ pub module heliodor_soc_smp #(
                 WFI_WAIT      : WFI_WAIT      ,
                 WFI_CG        : WFI_CG        ,
                 IDLE_CG       : IDLE_CG       ,
-                DC_FLUSH      : DC_FLUSH      ,
+                DC_FLUSH      : PWR_EN        ,
             ) (
                 clk                                            ,
-                rst                  : core_rst[h]             ,
+                rst                  : hc_rst[h]               ,
                 i_dc_rst             : dc_rst[h]               ,
+                i_erase              : aon_erase               ,
+                i_clk_en             : aon_clken               ,
                 i_hart_id            : h as 8                  ,
                 i_reset_pc           : RESET_PC                ,
                 o_dmem_addr          : d_addr                  ,
@@ -2438,7 +2534,7 @@ pub module heliodor_soc_smp #(
                 i_probe_addr         : ctrl_probe_addr         ,
                 i_probe_self         : ctrl_probe_self         ,
                 i_probe_keep         : ctrl_probe_keep         ,
-                o_probe_ack          : core_probe_ack[h]       ,
+                o_probe_ack          : c_pack                  ,
                 i_inv_v              : core_inv_valid[h]       ,
                 i_inv_addr           : core_inv_addr[h]        ,
                 i_inv2_v             : 1'b0                    , // one invalidate per cycle
@@ -2449,8 +2545,10 @@ pub module heliodor_soc_smp #(
                 i_irq_ext_s          : plic_irq_s[h]           ,
                 o_imsic              : c_imsic_q               ,
                 i_imsic              : c_imsic_r               ,
-                i_flush_req          : i_dc_flush[h]           ,
-                o_flush_done         : o_dc_flushed[h]         ,
+                i_flush_req          : aon_flush               ,
+                o_flush_done         : c_flushed               ,
+                o_wfi                : c_wfi                   ,
+                o_sleep              : c_sleep                 ,
                 i_mtime              : clint_mtime             ,
                 i_es_valid           : i_es_valid && es_rr == h,
                 i_es_data            : i_es_data               ,
@@ -2503,11 +2601,13 @@ pub module heliodor_soc_smp #(
                 WFI_WAIT      : WFI_WAIT      ,
                 WFI_CG        : WFI_CG        ,
                 IDLE_CG       : IDLE_CG       ,
-                DC_FLUSH      : DC_FLUSH      ,
+                DC_FLUSH      : PWR_EN        ,
             ) (
                 clk                                            ,
-                rst                  : core_rst[h]             ,
+                rst                  : hc_rst[h]               ,
                 i_dc_rst             : dc_rst[h]               ,
+                i_erase              : aon_erase               ,
+                i_clk_en             : aon_clken               ,
                 i_hart_id            : h as 8                  ,
                 i_reset_pc           : RESET_PC                ,
                 o_dmem_addr          : d_addr                  ,
@@ -2540,7 +2640,7 @@ pub module heliodor_soc_smp #(
                 i_probe_addr         : ctrl_probe_addr         ,
                 i_probe_self         : ctrl_probe_self         ,
                 i_probe_keep         : ctrl_probe_keep         ,
-                o_probe_ack          : core_probe_ack[h]       ,
+                o_probe_ack          : c_pack                  ,
                 i_inv_v              : core_inv_valid[h]       ,
                 i_inv_addr           : core_inv_addr[h]        ,
                 i_inv2_v             : 1'b0                    , // one invalidate per cycle
@@ -2551,8 +2651,10 @@ pub module heliodor_soc_smp #(
                 i_irq_ext_s          : plic_irq_s[h]           ,
                 o_imsic              : c_imsic_q               ,
                 i_imsic              : c_imsic_r               ,
-                i_flush_req          : i_dc_flush[h]           ,
-                o_flush_done         : o_dc_flushed[h]         ,
+                i_flush_req          : aon_flush               ,
+                o_flush_done         : c_flushed               ,
+                o_wfi                : c_wfi                   ,
+                o_sleep              : c_sleep                 ,
                 i_mtime              : clint_mtime             ,
                 i_es_valid           : i_es_valid && es_rr == h,
                 i_es_data            : i_es_data               ,

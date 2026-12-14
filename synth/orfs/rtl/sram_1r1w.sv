@@ -1,6 +1,6 @@
 // The macro-based bodies of heliodor_sram_1r1w and heliodor_sram_1r1w_wm:
 // same names, parameters, ports and read-old behaviour as the generated
-// modules.
+// modules. i_erase only models a power-down in simulation and is unused.
 module heliodor_sram_1r1w #(
     parameter int unsigned DEPTH = 1024,
     parameter int unsigned WIDTH = 32
@@ -11,7 +11,8 @@ module heliodor_sram_1r1w #(
     output var logic [WIDTH-1:0]         o_rdata,
     input  var logic                     i_we   ,
     input  var logic [$clog2(DEPTH)-1:0] i_waddr,
-    input  var logic [WIDTH-1:0]         i_wdata
+    input  var logic [WIDTH-1:0]         i_wdata,
+    input  var logic                     i_erase
 );
     heliodor_orfs_sram #(.DEPTH(DEPTH), .WIDTH(WIDTH)) u_core (
         .clk, .i_re, .i_raddr, .o_rdata, .i_we, .i_waddr, .i_wdata, .i_wmask('1));
@@ -30,7 +31,8 @@ module heliodor_sram_1r1w_wm #(
     input  var logic                     i_we   ,
     input  var logic [$clog2(DEPTH)-1:0] i_waddr,
     input  var logic [WIDTH-1:0]         i_wdata,
-    input  var logic [WM_W-1:0]          i_wmask
+    input  var logic [WM_W-1:0]          i_wmask,
+    input  var logic                     i_erase
 );
     logic [WIDTH-1:0] bm;
 
