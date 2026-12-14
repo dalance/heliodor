@@ -1,10 +1,12 @@
 # Performance
 
 This chapter gives cycle counts, not times: they do not depend on the clock
-frequency, which is a property of the synthesis flow and the target. All figures
-are from the Veryl simulator with the memory model of the test harness (a fixed
-latency AXI4 slave), so DRAM latency is whatever that model provides. Real systems
-differ, mostly in how long a cache miss takes.
+frequency, which is a property of the synthesis flow and the target. The
+frequency, area and power are results of the synthesis flows, in
+[Synthesis](synthesis.md). All figures are from the Veryl simulator with the
+memory model of the test harness (a fixed latency AXI4 slave), so DRAM latency
+is whatever that model provides. Real systems differ, mostly in how long a cache
+miss takes.
 
 ## Benchmarks
 
@@ -143,8 +145,3 @@ the other harts move the count; the benchmarks above are the measure.
 The Veryl simulator with the default `cc` backend runs the 2-wide core at roughly
 35,000 cycles per second on one hart and 4,200 on four harts. The 4-wide
 core is slower. Speeds depend on the machine.
-
-## Area
-
-[Synthesis](synthesis.md) has the logic size of the SoC and the core on a
-Xilinx UltraScale+ part, and the area of the core on IHP SG13G2.

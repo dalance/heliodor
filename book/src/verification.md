@@ -51,9 +51,9 @@ and memory effects, and trap information. The reference models consume that stre
   the IOMMU's translation modes, caches, queues, faults and performance counters;
 - the riscv-tests suites, on both configurations (`test_w2_*` and `test_w4_*`).
 
-Most 2-wide arch tests also run in lockstep against golden traces: retire
-streams recorded from the previous generation of the core, which was verified
-independently. A test fails at the first record that differs.
+Most 2-wide arch tests also run in lockstep against golden traces: recorded
+retire streams that a change must reproduce, so they catch any change in what
+the core retires. A test fails at the first record that differs.
 
 A full run is about 930 tests and takes well under an hour on a quiet machine. It
 needs no cross toolchain, because the hex images are committed, but it does need
@@ -147,8 +147,8 @@ ACT4 is the RISC-V Architectural Compliance Test framework (`riscv/riscv-arch-te
 Its tests cover the RVA23 profile, including the vector, hypervisor, PMP,
 state-enable and counter extensions. Their expected results come from Sail, the
 formal model of the RISC-V specification, so they check Heliodor against the
-specification itself. The spike co-simulation and the golden trace, by contrast,
-compare Heliodor with another implementation.
+specification itself. The spike co-simulation, by contrast, compares Heliodor
+with another implementation, and the golden trace with its own recorded behavior.
 Heliodor pins the framework to an exact commit and Sail to 0.16
 (`toolchain/versions.env`, `test/act/Makefile`). `test/act/README.md` has the
 details of the configuration.
