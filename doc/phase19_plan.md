@@ -145,6 +145,33 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 - シミュレーションでの電源断のモデル: リセットの保持とクロック停止に加えて、領域内の SRAM の中身を壊す (`sram_1r1w` にシミュレーション用の消去を足す)。そうしないと、SRAM の中身が電源断を越えて残ることに頼るバグが隠れる。
 - Debug Module: 電源断の hart を `dmstatus` の unavail として見せる。
 
+### P4 の結果 (2026-12-14、`19b58f53`)
+
+- 新しい試験 `test_{w2,w4}_dc_flush_n2` が通る。フラッシュは 1,053 サイクル (要求から完了まで、hart 1 の dirty なライン 140 本と FLAG の行)。フラッシュを待たずに dcache を消す対照では失敗する (取りこぼしを検出できる)。
+- `DC_FLUSH=0` が既定で、エンジンは畳まれる。suite: W2 の arch 試験 420/420。それ以外のバッチは worktree で回す (下の運用の変更)。
+- 運用の変更 (2026-12-14、ユーザ): suite は worktree で回し、本体では次の実装を続ける。段階ごとは関係する試験と W2 の arch 試験、W4 の arch 試験は幅に依存する変更のときだけ、全 suite は区切りと節目で回す。
+
+### P5 の設計 (2026-12-14)
+
+- 電源制御器 `pwr_ctrl`: SoC の MMIO (`0x0305_0000`、4 KiB、RERI の次) に置く。hart ごとに 3 つのレジスタを持つ。
+  - `CTRL`: bit 0 を立てると、次の WFI で電源を落とす要求になる。bit 1 から上は起床要因の許可 (start、IMSIC の M、IMSIC の S とゲスト、CLINT の MTIP と MSIP、デバッガ)。hotplug の停止は start だけを許し、cpuidle の非保持の suspend は割込みも許す。
+  - `START`: 書くと、その hart の start の起床要因になる (HSM の hart_start)。
+  - `STATUS`: 状態 (ON、FLUSH、OFF、UP) と、最後の停止要求が電源断まで進んだかどうか。
+- hart ごとの状態機械は `hart_aon` に置く。`hart_aon` は AIA でなくても置き、IMSIC の部分だけを AIA で入れる。
+  - ON: 要求があり、コアが WFI で静止したら (コアの新しい出力 `o_sleep`) FLUSH へ進む。
+  - FLUSH: dcache のフラッシュ (P4)。終わったときに許可された起床要因があれば、電源を落とさずに ON へ戻り、要求を下ろす (WFI はそのまま起きる)。無ければ OFF へ進む。
+  - OFF: コアの領域 (L1D を含む) のクロックを止め、リセットを保持する。probe には `hart_aon` が即座に ack を返し、invalidate は捨てる (コアは何も持っていない)。許可された起床要因で UP へ進む。
+  - UP: 数サイクルのリセットの後、ON へ進む。コアはリセットの番地 (OpenSBI の入口) から実行し、OpenSBI がウォームブートとして扱う。
+- 分離: コアの出力は全て「valid が 0 なら意味が無い」形で、リセット中は全て 0 になる。実際の分離セルは UPF で入れ、RTL には置かない。HELIODOR_CHK で、OFF の間にコアの出力の valid が立たないことを調べる。
+- クロック: hart の領域全体 (コアと L1D) にもう 1 段の `clk_gate` を置き、`hart_aon` が OFF の間止める。WFI の `gclk` はその内側に残る。
+- シミュレーションでの電源断: リセットの保持とクロック停止に加え、OFF に入るときに領域内の SRAM の中身を壊す (`sram_1r1w` 等にシミュレーション用の消去の入力を足し、固定の模様で埋める)。リセットで消えない配列 (TLB の中身、BTB、TAGE など) も含まれる。
+- Debug Module: OFF の hart は `dmstatus` の `anyunavail`/`allunavail` に出す。halt 要求は起床要因の 1 つ (許可されているとき)。
+- co-simulation: 電源断から戻った hart はリセットの番地から退役を始める。spike 側でその hart をリセットし直すフックが要るかを実装中に確かめる。
+- P4 の仮のポート (`i_dc_flush`、`o_dc_flushed`、`i_dc_off`) は外し、`hart_aon` が駆動する。
+- 構成定数 `PWR_EN` (soc_pkg、既定 0): 0 では `pwr_ctrl` が無く、`hart_aon` の状態機械は ON のまま畳まれる。
+- 試験: 素の試験で、1 hart を停止要求と WFI で落とし、他の hart が `START` で起こす。落ちている間に、他の hart が落ちた hart の持っていたラインに書く (probe の代理応答)。戻った hart がリセットの番地から走り、前のデータを読めることを確かめる。suspend の形 (MSI で起こす) と、起床要因がフラッシュ中に来て電源断を取りやめる形も試す。
+- 完了条件: 新しい試験と suite が通る。`DC_FLUSH`、`PWR_EN` を既定で有効にするのは P6 で Linux が使う形になってから (P7)。
+
 ### P6 ファームウェアと Linux
 
 - OpenSBI: 電源制御器の fdt_hsm ドライバ (`patches/opensbi-*.patch`) を足し、hart_stop と hart_start を本物の電源断にする。非保持の suspend (`SBI_HSM_SUSPEND_NON_RET_DEFAULT`) も同じ経路に載せる。M モードの CSR はウォームブートでの再初期化に任せ、S モードの文脈は Linux が保存する。
