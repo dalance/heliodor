@@ -51,6 +51,14 @@
 /// - the drain merges into an owned line, writes a full line through and
 ///   drops the own copy, or allocates a read for ownership; a partial line
 ///   whose read for ownership ended with FILL_ERR is acked without a write
+/// - with FLUSH, a flush walks the sets in order: it reads a set on the
+///   victim's tag channel when no launch needs it, takes the first valid
+///   line and runs it through the CMO's self-probe (written back if dirty,
+///   dropped, departed), and moves on once the set reads empty; it ends
+///   after the last set with the writeback buffer empty. External probes
+///   and the slot's CMO go first; a line the core brings in behind the
+///   walk stays, so the cache is empty at the end only if the core was
+///   quiet throughout
 /// - a waiter is bound to its fill when it is answered MISS(id) (at the
 ///   allocation or by the line of a live entry); every event and the
 ///   critical dword come from the entry's registers, and only a request of
@@ -71,6 +79,7 @@
 pub module dcache::<CFG: core_cfg> #(
     param INDEX_W: u32 = 6   ,
     param ECC_EN : bit = 1'b0,
+    param FLUSH  : bit = 1'b0,
 ) (
     clk: input clock,
     rst: input reset,
@@ -211,6 +220,14 @@ pub module dcache::<CFG: core_cfg> #(
     /// uncached read or write-through, no writeback buffered,
     /// no pinned line and (ECC_EN) no pending repair or ECC action
     o_idle: output logic,
+    /// FLUSH: the request level of a whole-cache flush. It starts when
+    /// i_flush_ok is also high; o_flush_done holds from its end until the
+    /// request falls, and the fall abandons a flush still running
+    i_flush     : input  logic = 1'b0,
+    /// See i_flush.
+    i_flush_ok  : input  logic = 1'b0,
+    /// See i_flush.
+    o_flush_done: output logic       ,
     /// Sticky checker flags (HELIODOR_CHK only, else 0), see
     /// chk_dcache
     o_chk: output logic<core_types::<CFG>::CHK_DC_W>,
@@ -534,13 +551,30 @@ pub module dcache::<CFG: core_cfg> #(
     var lk_hit   : logic         [LK_N];
     var lk_full  : logic         [LK_N];
     let clean_sel: logic                = sl_cmo && !i_probe_v && !lk_hit[MW];
-    let pr_v     : logic                = i_probe_v || clean_sel;
-    let pr_line  : pma_pkg::Line        = if clean_sel ?
+
+    // The flush's line, read on the victim's tag channel and probed the
+    // next cycle. It waits for the writeback buffer, a live MSHR entry
+    // (which may be upgrading the line in place) and a pin of the line.
+    var fl_q      : logic                  ;
+    var fl_lv_q   : logic                  ;
+    var fl_done_q : logic                  ;
+    var fl_set_q  : logic        <INDEX_W> ;
+    var fl_ln_q   : pma_pkg::Line          ;
+    var mshr_lc_v : logic                  ;
+    var mshr_live1: logic                  ;
+    let fl_rd     : logic                   = fl_q && !fl_lv_q && !mshr_lc_v;
+    let flush_sel : logic                   = fl_lv_q && !i_probe_v && !sl_cmo && !wb_v_q && !mshr_live1
+        && !(!pin_cnt_q[6] && pin_line_q == fl_ln_q);
+
+    let pr_v   : logic         = i_probe_v || clean_sel || flush_sel;
+    let pr_line: pma_pkg::Line = if clean_sel ?
         sl_q.pa[pma_pkg::PALEN - 1:6]
+    : if flush_sel ?
+        fl_ln_q
     :
         i_probe_addr[pma_pkg::PALEN - 1:6]
     ;
-    let pr_self  : logic                = i_probe_self || clean_sel;
+    let pr_self: logic = i_probe_self || clean_sel || flush_sel;
 
     let pin_live: logic = !pin_cnt_q[6];
     let pinned  : logic = pin_live && pin_line_q == pr_line && !pr_self;
@@ -561,7 +595,6 @@ pub module dcache::<CFG: core_cfg> #(
 
     // ---- launch ----
 
-    var mshr_lc_v   : logic                 ;
     var mshr_lc_line: pma_pkg::Line         ;
     var mshr_lc_rsv : logic        <WAYS>    ;
     let ls          : logic        <INDEX_W> = set_of(mshr_lc_line);
@@ -656,7 +689,7 @@ pub module dcache::<CFG: core_cfg> #(
         tc_ln[TC_I1] = inv_line;
         tc_ln[TC_I2] = inv2_line;
         tc_ln[TC_P]  = pr_line;
-        tc_ln[TC_V]  = mshr_lc_line;
+        tc_ln[TC_V]  = if fl_rd ? {0 as TAG_W, fl_set_q} : mshr_lc_line;
         tc_ln[TC_W]  = w_line;
         for r in TC_E..TC_N {
             tc_ln[r] = e_ea_ln;
@@ -906,7 +939,6 @@ pub module dcache::<CFG: core_cfg> #(
     }
 
     var mshr_free  : logic ;
-    var mshr_live1 : logic ;
     var mshr_live2 : logic ;
     var mshr_newfid: FillId;
 
@@ -2087,5 +2119,41 @@ pub module dcache::<CFG: core_cfg> #(
     #[ifndef(HELIODOR_CHK)]
     assign o_chk = 0;
 
-    assign o_idle = !mshr_live1 && !sl_v && !own_unc_q && !wb_v_q && !pin_live && !e_busy;
+    assign o_idle = !mshr_live1 && !sl_v && !own_unc_q && !wb_v_q && !pin_live && !e_busy && !fl_q;
+
+    // ---- whole-cache flush ----
+
+    let fl_vw  : logic<WAYS> = tc_valid[TC_V];
+    let fl_last: logic       = fl_set_q == (SETS - 1) as INDEX_W;
+    always_ff (clk, rst) {
+        if_reset {
+            fl_q      = 1'b0;
+            fl_lv_q   = 1'b0;
+            fl_done_q = 1'b0;
+            fl_set_q  = 0;
+            fl_ln_q   = '0;
+        } else if !FLUSH || !i_flush {
+            fl_q      = 1'b0;
+            fl_lv_q   = 1'b0;
+            fl_done_q = 1'b0;
+        } else if !fl_q {
+            if !fl_done_q && i_flush_ok {
+                fl_q     = 1'b1;
+                fl_set_q = 0;
+            }
+        } else if flush_sel {
+            fl_lv_q = 1'b0;
+        } else if fl_rd {
+            if fl_vw != '0 {
+                fl_lv_q = 1'b1;
+                fl_ln_q = {tc_tag[TC_V][way_enc(tree_first::<WAYS>(fl_vw))], fl_set_q};
+            } else if !fl_last {
+                fl_set_q = fl_set_q + 1;
+            } else if !wb_v_q {
+                fl_q      = 1'b0;
+                fl_done_q = 1'b1;
+            }
+        }
+    }
+    assign o_flush_done = fl_done_q;
 }
