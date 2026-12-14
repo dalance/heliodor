@@ -186,6 +186,23 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 - Sstc の `stimecmp` は電源断で失われる。非保持の suspend の間のタイマー起床は、ファームウェアが `stimecmp` を退避して `mtimecmp` に移す形を候補とする (P6 の設計で決める)。
 - `/init` の検査: CPU hotplug で hart の電源が実際に落ちて戻ること、cpuidle の非保持の状態に入った回数が 0 でないこと。
 
+### P6 の設計 (2026-12-14)
+
+- 起床後の経路: 戻った hart はリセットの番地の ROM の前段から OpenSBI の `_start` に入る。OpenSBI はコールドブートのくじが済んでいるので、hart 0 でもウォームブートに進む (`_wait_for_boot_hart` から `_start_warm`)。HSM の状態 (START_PENDING または SUSPENDED) に従って Linux へ戻る。前段とくじの扱いは変えない。
+- OpenSBI のドライバ `heliodor,pwr-ctrl` (fdt_hsm、`patches/opensbi-*.patch` に足す):
+  - `hart_start`: その hart の `START` に書く。
+  - `hart_stop`: `CTRL` = REQ と start の起床を書き、WFI。戻ってきたら (取りやめ) OpenSBI の既定の待ちに任せる。
+  - `hart_suspend` (非保持の既定 `0x80000000`): `stimecmp` を退避して同じ値を CLINT の `mtimecmp` に書き、`CTRL` = REQ と、IMSIC の M と S、MTIP、MSIP、外部線の起床を書いて WFI。取りやめで戻ったら `CTRL` を下ろし、`mtimecmp` を戻して保持の suspend と同じに扱う。
+  - `hart_resume` (ウォームブートの後): `stimecmp` を戻し、`mtimecmp` を遠くへ戻す。
+  - 保持の suspend は今の WFI (P2 のクロック停止) のまま。
+- Sstc の `stimecmp` の扱いは上のとおり、ファームウェアが `mtimecmp` へ移す。Linux には、タイマーが起床できる (`local-timer-stop` を付けない) と見せる。
+- DT (`test/linux/dts/*.dts`): `pwr-controller@3050000` のノードと、`idle-states` に非保持の状態 (`riscv,idle-state`、`riscv,sbi-suspend-param = <0x80000000>`、短めの滞在時間) を足し、各 cpu に `cpu-idle-states` を付ける。boot の harness の PMA の表に、そのページを IO として足す。
+- Linux: `CONFIG_CPU_IDLE` と `CONFIG_RISCV_SBI_CPUIDLE` を `kernel.frag` に足す。
+- `/init` の検査: CPU hotplug (今もある) で hart の電源が実際に落ちて戻ることと、非保持の状態の使用回数 (`/sys/devices/system/cpu/cpu*/cpuidle/state*/usage`) が 0 でないこと。harness は hart ごとの電源断の回数を数えて表示し、`PWR_EN` では 1 回以上を合格の条件にする。
+- co-simulation: spike は電源断を知らない。SoC が hart の領域のリセットの解除 (UP から ON) を観測の出力に出し、cosim はその hart の spike の processor をリセットして、リセットの番地から比べ直す。`pwr_ctrl` の読み出しは他の MMIO と同じく DUT の値を渡す。
+- 構成: `PWR_EN=1` で Linux のゲート (N=1、N=2、hvlinux、I/O) を回す。基準のサイクル数は変わる (アイドルの hart が電源を落とすため)。既定の切り替えと基準の更新は P7 で行う。
+- 完了条件: `PWR_EN=1` で cosim N=1、N=2 の boot が 0 mismatch で通り、`/init` の検査が通る。
+
 ### P7 節目
 
 - 全ゲート、新しい試験 (下記)、文書 (book の SoC integration に電源の章、CLAUDE.md の基準値)。
