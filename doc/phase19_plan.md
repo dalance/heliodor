@@ -203,6 +203,28 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 - 構成: `PWR_EN=1` で Linux のゲート (N=1、N=2、hvlinux、I/O) を回す。基準のサイクル数は変わる (アイドルの hart が電源を落とすため)。既定の切り替えと基準の更新は P7 で行う。
 - 完了条件: `PWR_EN=1` で cosim N=1、N=2 の boot が 0 mismatch で通り、`/init` の検査が通る。
 
+### P6 の結果 (2026-12-15、`bbddbcc4`)
+
+- OpenSBI のドライバ `heliodor,pwr-ctrl` (`test/linux/patches/opensbi-heliodor-hsm.patch`、`CONFIG_FDT_HSM_HELIODOR`)。`hart_stop` は電源断の後 `SBI_ENOTSUPP` を返し、OpenSBI の既定のウォームブートの待ちに入る。Smepmp の下では M モードも電源制御器のページに触れないため、probe でルートドメインにそのページを足す。
+- `stimecmp` は `hart_suspend` で退避し、OpenSBI のタイマー (`mtimecmp`) で起床を予約し、`hart_resume` で戻す。
+- `hart_aon` の変更: フラッシュの終わりに起床の要因が出ていても電源断を取りやめない。コアが WFI に留まっていれば OFF へ進み、すぐ UP に戻る。取りやめはコアが WFI を出たときだけ。Linux の hart は自分のものでない割込み (例えば mie にない MTIP) を待つことがあり、取りやめにすると REQ が下りないまま WFI で止まり続けるため。`pwr_wake` の試験はこの形に書き換えた。
+- Linux: 周期ティック (`HZ_PERIODIC`) では ladder governor が短いブートの中で深い状態に入らないため、`NO_HZ_IDLE` と menu governor にした。`/init` は 5 ms の nanosleep を最大 10 回挟み、非保持の状態の使用回数が 0 でないことを確かめる。
+- co-simulation: SoC に hart ごとの `o_pwr_off` を出し、cosim はその立ち上がりで spike の hart をリセットする (`hc_reset`)。電源断で失われた x レジスタは、書かれるまで DUT の値を取る。spike はリセットで PMP の entry 0 を全許可にするが、heliodor はリセットで PMP を全て無効にするので、spike 側を消す (コールドブートの比較もこれに揃った)。
+- 電源断の回数は boot の harness が表示する (合格の条件にはしていない。cpuidle は `/init` が検査する)。
+- 結果 (`PWR_EN=1`、全て pass):
+
+| ブート | サイクル | 電源断 |
+|---|---|---|
+| cosim W2 N=1 | 26,789,335 (0 mismatch) | 2 |
+| cosim W2 N=2 | 33,317,676 (0 mismatch) | 72 |
+| cosim W4 N=1 | 22,999,583 (0 mismatch) | 2 |
+| cosim W4 N=2 | 29,175,620 (0 mismatch) | 75 |
+| W2 I/O N=1 | 31,984,721 | 0 |
+| W2 I/O N=2 | 32,531,549 | 54 |
+
+- N=1 の増分 (+2.2M) は主に `/init` の nanosleep による。I/O の `/init` (`init_io.c`) は眠らないので N=1 では電源断が起きない。
+- suite: `test_w2_` 421/421、残りのバッチ (test_a〜test_v、`test_w4_pwr`) 全 pass。hvlinux、litmus N=4、N=4 boot、ioload は P7 で回す。
+
 ### P7 節目
 
 - 全ゲート、新しい試験 (下記)、文書 (book の SoC integration に電源の章、CLAUDE.md の基準値)。
