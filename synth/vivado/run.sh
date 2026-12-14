@@ -48,9 +48,11 @@ mkdir -p "$out"
 
 # The design sources, plus the tb packages that the
 # generated core_types refers to (cfg_bad, cfg_w4_sb8) and the boot memory map.
+# The clock gate passes its clock through (clk_gate.sv here).
 files="$out/files.f"
 {
-    grep '/src/' "$root/heliodor.f"
+    grep '/src/' "$root/heliodor.f" \
+        | sed "s|^$root/src/core/common/clk_gate.sv\$|$here/clk_gate.sv|"
     printf '%s\n' "$root/tb/cfg_bad.sv" "$root/tb/cfg_w4_sb8.sv" \
         "$root/tb/tb_platform_pkg.sv" "$here/syn_soc_w2.sv" "$here/syn_core.sv" "$here/syn_pmp.sv"
 } > "$files.in"
