@@ -42,6 +42,31 @@ Phase 15 の原則 (パラメータ化、1 概念 1 モジュール、DEAD scaff
 - WRS.NTO は予約セットの無効化 (probe か invalidate) でも起きる。WRS.STO は短いタイムアウトで起きる。WFI と同じ待ちの機構に載せる。
 - まだクロックは止めない。機能だけを入れ、ゲート (step 1、litmus、cosim N1、N2、hvlinux) を通す。spike との co-simulation は退役の列だけを比べるので、待つ周期が増えても比較は崩れないはずだが、割込みを取る位置の扱いは確かめる。
 
+### P1 の設計 (2026-12-14、`69775502`)
+
+- 退役の仕方: FlushKind に `WFI` と `WRS` を足した (2 ビットから 3 ビット)。トラップしない WFI と WRS (WRS.STO と、`mstatus.TW` と `hstatus.VTW` の規則に当たらない WRS.NTO) は fu NONE、alone で、退役すると後続を全て消して次の PC へ redirect する (NEXT_PC と同じ SERIAL の redirect)。commit はそのサイクルに `o_wfi_ret` と `o_wrs_ret` を出す。
+- 待ち: `wait_ctrl` (`src/core/commit/wait_ctrl.veryl`) が眠りの状態 `hold_q` を持つ。退役の辺で立ち、起床条件の次の辺で落ちる。`hold_q` の間は BPU から FTQ への積み込みを止める。退役で後続は全て消えているので、眠っている間は WFI より若い命令を 1 つも取り出さない。積み込みは全てのフェッチが通る 1 か所なので、ここで止めれば足りる。
+- 起床条件: CSR の `o_wfi_wake` (M、HS、VS のいずれかの水準で pending かつ局所的に有効な割込み、または RNMI の要求。グローバルな許可は見ない)、デバッガの halt 要求と hartreset 要求。WRS は加えて LR の予約が消えたとき (probe による無効化を含む) と、`WRS_WAIT` (256) 周期待ったとき。起床が早すぎるのは仕様上かまわないが、遅れてはいけないので、条件は広めに取る。割込みと halt はグループの先頭で取るので、起床でフェッチを再開し、次の命令が先頭に来たところで取る (mepc は WFI の次)。
+- Debug Mode の中と `dcsr.step` が立っている間は待たない。
+- 構成定数 `WFI_WAIT` (`soc_pkg`、`heliodor_soc_smp`、`heliodor_core`): 0 なら WFI と WRS は今までどおり即座に完了する。既定は 1 (ゲート緑の後)。
+- 観測: `perf.wt.wfi` と `perf.wt.wrs` (眠っている周期)。
+- 試験 `p19_wait` (`test/directed/p19_wait.S`、W2 と W4): Sstc のタイマーを起床要因にして、(1) MIE が 0 の WFI が `time >= stimecmp` まで戻らない、(2) 既に pending なら即座に戻る、(3) MIE が 1 なら WFI の次の命令で割込みを取る、(4)(5) 予約を持った WRS.NTO と WRS.STO が有限の待ちの後に戻り、即座には戻らない、(6) 予約が無い WRS.NTO は即座に戻る。no-op の WFI では (1) で落ちる。
+
+### P1 の結果 (2026-12-14、`69775502`、試験の修正 `453e14fc`、`29411872`)
+
+| ゲート | 結果 | 周期 (基準) |
+|---|---|---|
+| 既定スイート (`test_w2_`、`test_w4_`、残りを分けて) | 936 件中 933 件が通過。3 件は試験側の修正で通過 (下記) | |
+| `test_w2_litmus_n4` | 通過 | 4,393,917 (同じ) |
+| `test_cosim_w2_linux_n1` | 通過、不一致 0 | 24,611,564 (同じ) |
+| `test_w2_linux_n2` | 通過 | 30,915,488 (33,628,872、−8.1 %) |
+| `test_w2_hvlinux_n1` | 通過 | 15,464,605 (同じ) |
+
+- 落ちた 3 件は、WFI が即座に完了することを前提にした試験だった。`privd/priv` (W2、W4) は割込みを 1 つも有効にせずに S モードで WFI を実行していた。起床要因の無い WFI はいつまでも眠ってよいので、委譲して `mie` で有効にした SSIP を、`sstatus.SIE` を 0 にしたまま pending にして起きられるようにした。`test_decode` は WFI の期待値を FlushKind `WFI`、alone にした。
+- N=1 のブートと hvlinux は眠る場面が無く、周期は変わらない。N=2 は副 hart が眠るようになり、共有の資源の取り合いが減って 8.1 % 短くなった。
+- 眠っている周期 (`perf.wt`、`test_w2_linux_n2`、全 30,915,488 周期): hart 0 は WFI 4,535,680 (15 %)、WRS 2,208、hart 1 は WFI 27,638,170 (89 %)、WRS 15,811。P2 でクロックを止めたときの効果の上限はこの割合になる。
+- 基準値 (CLAUDE.md、book) の更新は P7 の節目でまとめて行う。
+
 ### P2 WFI のクロック停止と粗いゲーティング
 
 - コアを「WFI で止める領域」と「動き続ける領域」に分ける。止める領域はフロントエンド、rename、スケジューラ、実行ユニット、FPU、VU、ROB と commit。動き続ける領域は割込みの pending の計算 (CSR の一部と IMSIC)、デバッグの要求、dcache のスヌープ口。
