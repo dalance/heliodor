@@ -1,4 +1,4 @@
-# A hart's power-down and restart (2 harts, PWR_EN). Hart 1 dirties REG_A
+# A hart's power-down and restart (2 harts). Hart 1 dirties REG_A
 # (dwords 0 and 7 of 128 lines, every set twice) and REG_S (12 lines of one
 # set, more than its ways), asks pwr_ctrl to power it down with only a
 # start to wake it, raises FLAG and sleeps in WFI with no interrupt enabled.

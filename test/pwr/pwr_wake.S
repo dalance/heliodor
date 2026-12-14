@@ -1,4 +1,4 @@
-# Wake sources of the power sequence (2 harts, PWR_EN), with the CLINT.
+# Wake sources of the power sequence (2 harts), with the CLINT.
 #   A  hart 1 asks for a power-down that MTIP may end while MTIP is already
 #      pending (mtimecmp 0). MTIP is not in mie, so the core keeps waiting;
 #      the hart goes off after the flush and at once up again, and restarts
