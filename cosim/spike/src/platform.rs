@@ -218,6 +218,9 @@ pub const AIA_GEILEN: u64 = 1;
 /// The RERI error banks' window (soc_pkg::RERI_BASE), 16 pages.
 pub const RERI_BASE: u64 = 0x0304_0000;
 
+/// The power controller's page (soc_pkg::PWR_BASE).
+pub const PWR_BASE: u64 = 0x0305_0000;
+
 pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
     let dev = |base, size| Region { base, size, device: true };
     let mem = |base, size| Region { base, size, device: false };
@@ -244,14 +247,15 @@ pub fn memory_map(name: &str) -> Result<(Vec<Region>, u64)> {
             v.push(dev(RERI_BASE, 0x1_0000));
             (v, DRAM_BASE)
         }
-        // 32 MiB of DRAM, the firmware ROM at 0, the RERI banks, the APLIC S
-        // domain and the IMSIC windows (MAP_LINUX); the APLIC M domain
-        // sits in the PLIC window.
+        // 32 MiB of DRAM, the firmware ROM at 0, the RERI banks, the power
+        // controller, the APLIC S domain and the IMSIC windows (MAP_LINUX);
+        // the APLIC M domain sits in the PLIC window.
         "linux" => {
             let mut v = vec![mem(DRAM_BASE, 32 << 20), mem(0, 0x4000)];
             v.extend(devices);
             v.extend([
                 dev(RERI_BASE, 0x1_0000),
+                dev(PWR_BASE, 0x1000),
                 dev(0x0d00_0000, 0x4000),
                 dev(IMSIC_M_BASE, 0x10_0000),
                 dev(IMSIC_S_BASE, 0x10_0000),

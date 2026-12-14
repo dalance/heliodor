@@ -30,3 +30,12 @@ CONFIG_HVC_RISCV_SBI=y
 # The command line comes from the DT bootargs, as a standard boot passes it.
 CONFIG_CMDLINE=""
 # CONFIG_CMDLINE_FORCE is not set
+
+# cpuidle through SBI HSM suspend: the DT's non-retentive state powers the
+# hart down (heliodor,pwr-ctrl). The idle tick is stopped, so the menu governor
+# picks the state from the time to the next timer.
+# CONFIG_HZ_PERIODIC is not set
+CONFIG_NO_HZ_IDLE=y
+CONFIG_CPU_IDLE=y
+CONFIG_CPU_IDLE_GOV_MENU=y
+CONFIG_RISCV_SBI_CPUIDLE=y

@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn hc_step(h: *mut c_void, t: u32, irq: i32, dut: *const HcDutMem, out: *mut HcStep, flags: u64);
     fn hc_msi(h: *mut c_void, t: u32, s_file: u32, guest: u32, id: u32);
     fn hc_rnmi(h: *mut c_void, t: u32) -> u64;
+    fn hc_reset(h: *mut c_void, t: u32);
 }
 
 /// Owns one spike instance. The host serializes calls into an instance, and
@@ -333,6 +334,9 @@ struct HartState {
     irq_pending: Option<IrqEv>,
     /// (priv, virt) of the last record.
     last_mode: Option<(u64, u64)>,
+    /// x registers not written since the hart powered down: their values
+    /// were lost, so a read takes the DUT's value.
+    lost_x: u32,
 }
 
 fn mode_name(prv: u64, virt: u64) -> &'static str {
@@ -416,6 +420,10 @@ struct Engine {
     /// taken from the DUT (several harts only).
     reads_forced: u64,
     amo_forced: u64,
+    /// Power-downs: each resets its spike hart.
+    resets: u64,
+    /// Harts powered down (the off port) in the last cycle.
+    off_q: u64,
     at_tohost: bool,
     done: bool,
     tohost_pa: u64,
@@ -867,6 +875,10 @@ impl Engine {
         let pair_hi = if r.on(field!("rd2_valid")) { Some(r.get(field!("rd_addr")) + 1) } else { None };
         for (i, &(k, a, d)) in srcs.iter().enumerate() {
             let (sk, addr, v) = (r.get(k), r.get(a), r.get(d));
+            if sk == 1 && self.harts[t as usize].lost_x >> addr & 1 != 0 {
+                unsafe { hc_set_xpr(h, t, addr as u32, v) };
+                continue;
+            }
             let want = match sk {
                 1 if pair_hi == Some(addr) => r.get(field!("rd2_wdata")),
                 1 => unsafe { hc_get_xpr(h, t, addr as u32) },
@@ -949,6 +961,7 @@ impl Engine {
         let pre = if self.fcov.on() { Some(self.cov_pre(t, insn)) } else { None };
         let mut s = HcStep::default();
         unsafe { hc_step(h, t, -1, &dm, &mut s, self.step_flags(r)) };
+        self.harts[t as usize].lost_x &= !(s.xpr_written as u32);
         if self.aia && !self.msi_tap && !dtrap && r.get(field!("mem_wmask")) != 0 {
             self.msi(paddr, r.get(field!("mem_wdata")));
         }
@@ -1256,6 +1269,27 @@ impl Engine {
 
     /// One cycle of hart `t`: the interrupt it took, then its records in
     /// order. False once the comparison has ended.
+    /// Resets the spike hart of each hart the DUT powered down in this cycle:
+    /// the hart restarts from its reset state, keeping only its IMSIC.
+    fn power(&mut self, ctx: &mut SimCtx, off: u64) -> bool {
+        let rise = off & !self.off_q;
+        self.off_q = off;
+        for t in 0..self.harts.len() {
+            if rise >> t & 1 == 0 {
+                continue;
+            }
+            if let Some(p) = self.harts[t].irq_pending {
+                ctx.fail(format!("hart {t} powered down before the handler of the interrupt at order {}", p.order));
+                self.done = true;
+                return false;
+            }
+            unsafe { hc_reset(self.spike.0, t as u32) };
+            self.harts[t] = HartState { lost_x: !1, ..HartState::default() };
+            self.resets += 1;
+        }
+        true
+    }
+
     fn hart_cycle(&mut self, ctx: &mut SimCtx, t: u32, irq: Option<IrqEv>, recs: &[Rec]) -> bool {
         let ti = t as usize;
         if let Some(ev) = irq {
@@ -1304,7 +1338,7 @@ impl Engine {
             String::new()
         };
         ctx.log(&format!(
-            "spike cosim: {} records and {} interrupts compared ({} source, {} CSR, {} vector, {} device values, {} MSIs){}{}",
+            "spike cosim: {} records and {} interrupts compared ({} source, {} CSR, {} vector, {} device values, {} MSIs, {} power-downs){}{}",
             self.compared,
             self.irqs,
             self.src_checked,
@@ -1312,6 +1346,7 @@ impl Engine {
             self.vec_checked,
             self.dev_checked,
             self.msis,
+            self.resets,
             smp,
             if self.at_tohost { ", stopped at the tohost store" } else { "" }
         ));
@@ -1353,6 +1388,9 @@ struct SpikeCosim {
     /// soc_pkg::MsiObs, or a 1-bit zero where the harness has no IMSIC
     /// (stores to an IMSIC window of the AIA map are then the MSIs).
     msi: InputPort,
+    /// The hart is powered down (soc_pkg power sequence OFF or UP), or a
+    /// zero where the harness has no power control.
+    off: InputPort,
     /// `$readmemh` image (32-bit words) loaded at PA 0x8000_0000.
     #[param(name = "HEX_FILE")]
     hex_file: Option<String>,
@@ -1415,6 +1453,11 @@ impl SpikeCosim {
             }
         }
         recs.sort_by_key(|r| r.get(field!("order")));
+        let mut ow = [0u64; 1];
+        ctx.read_words(self.off, &mut ow);
+        if !self.eng.power(ctx, ow[0] & 1) {
+            return Ok(());
+        }
         let mut iw = [0u64; 3];
         ctx.read_words(self.irq, &mut iw);
         if self.eng.hart_cycle(ctx, 0, irq_event(&iw, 0), &recs) && self.eng.msi_tap {
@@ -1445,6 +1488,9 @@ struct SpikeCosimSmp {
     irq: InputPort,
     /// See SpikeCosim's msi.
     msi: InputPort,
+    /// Every hart's power-down flag (see SpikeCosim's off), hart 0 in bit
+    /// 0; one zero bit where the harness has no power control.
+    off: InputPort,
     /// `$readmemh` image (32-bit words) loaded at PA 0x8000_0000.
     #[param(name = "HEX_FILE")]
     hex_file: Option<String>,
@@ -1511,6 +1557,11 @@ impl SpikeCosimSmp {
         }
         ctx.read_words(self.rec, &mut self.buf);
         ctx.read_words(self.irq, &mut self.ibuf);
+        let mut ow = [0u64; 1];
+        ctx.read_words(self.off, &mut ow);
+        if !self.eng.power(ctx, ow[0]) {
+            return Ok(());
+        }
         let rw = rec_width();
         for t in 0..self.eng.harts.len() as u32 {
             let mut recs = Vec::new();

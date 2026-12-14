@@ -1,0 +1,186 @@
+From 5c8c2d6d51b96cf1df460938dde5d426749172b8 Mon Sep 17 00:00:00 2001
+From: Naoya Hatta <dalance@gmail.com>
+Date: Mon, 14 Dec 2026 19:05:45 +0900
+Subject: [PATCH] lib: utils/hsm: Add the Heliodor power controller driver
+
+---
+ lib/utils/hsm/Kconfig            |   4 ++
+ lib/utils/hsm/fdt_hsm_heliodor.c | 140 +++++++++++++++++++++++++++++++++++++++
+ lib/utils/hsm/objects.mk         |   3 +
+ 3 files changed, 147 insertions(+)
+
+diff --git a/lib/utils/hsm/Kconfig b/lib/utils/hsm/Kconfig
+index 1dfb243..8eb0792 100644
+--- a/lib/utils/hsm/Kconfig
++++ b/lib/utils/hsm/Kconfig
+@@ -13,6 +13,10 @@ config FDT_HSM_ANDES_ATCSMU
+ 	bool "FDT Andes ATCSMU driver"
+ 	default n
+ 
++config FDT_HSM_HELIODOR
++	bool "FDT Heliodor power controller driver"
++	default n
++
+ config FDT_HSM_RPMI
+ 	bool "FDT RPMI HSM driver"
+ 	depends on FDT_MAILBOX && RPMI_MAILBOX
+diff --git a/lib/utils/hsm/fdt_hsm_heliodor.c b/lib/utils/hsm/fdt_hsm_heliodor.c
+new file mode 100644
+index 0000000..230a9fe
+--- /dev/null
++++ b/lib/utils/hsm/fdt_hsm_heliodor.c
+@@ -0,0 +1,140 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Heliodor power controller (heliodor,pwr-ctrl).
++ *
++ * Each hart has two 64-bit registers at 16 * hartid: CTRL and STATUS.
++ * Setting CTRL.REQ powers the hart down at its next WFI; the dcache is
++ * flushed in hardware and the hart restarts from its reset address when
++ * one of the wake sources set in CTRL holds. A write of 1 to STATUS
++ * starts the hart.
++ */
++
++#include <libfdt.h>
++#include <sbi/riscv_asm.h>
++#include <sbi/riscv_encoding.h>
++#include <sbi/riscv_io.h>
++#include <sbi/sbi_domain.h>
++#include <sbi/sbi_ecall_interface.h>
++#include <sbi/sbi_error.h>
++#include <sbi/sbi_hart.h>
++#include <sbi/sbi_hartmask.h>
++#include <sbi/sbi_hsm.h>
++#include <sbi/sbi_timer.h>
++#include <sbi_utils/fdt/fdt_driver.h>
++#include <sbi_utils/fdt/fdt_helper.h>
++
++#define PWR_CTRL(h)		(16 * (h))
++#define PWR_STATUS(h)		(16 * (h) + 8)
++
++#define PWR_REQ			(1UL << 0)
++#define PWR_WAKE_START		(1UL << 1)
++#define PWR_WAKE_MFILE		(1UL << 2)
++#define PWR_WAKE_SFILE		(1UL << 3)
++#define PWR_WAKE_MTIP		(1UL << 4)
++#define PWR_WAKE_MSIP		(1UL << 5)
++#define PWR_WAKE_EXT		(1UL << 6)
++#define PWR_WAKE_HALT		(1UL << 7)
++
++static unsigned long pwr_base;
++static u64 saved_stimecmp[SBI_HARTMASK_MAX_BITS];
++
++static void pwr_write(unsigned long off, u64 val)
++{
++	writeq(val, (void *)(pwr_base + off));
++}
++
++static int heliodor_hart_start(u32 hartid, ulong saddr)
++{
++	pwr_write(PWR_STATUS(hartid), 1);
++	return 0;
++}
++
++/*
++ * The hart does not come back from a power-down: it restarts at the warm
++ * boot entry. A return means the core left its WFI on an interrupt first,
++ * and the caller then waits in the warm boot path as without the device.
++ */
++static int heliodor_hart_stop(void)
++{
++	u32 hartid = current_hartid();
++
++	csr_write(CSR_STIMECMP, -1UL);
++	pwr_write(PWR_CTRL(hartid), PWR_REQ | PWR_WAKE_START | PWR_WAKE_HALT);
++	wfi();
++	pwr_write(PWR_CTRL(hartid), 0);
++	return SBI_ENOTSUPP;
++}
++
++/*
++ * A non-retentive suspend powers the hart down. The supervisor timer
++ * (stimecmp) is lost with the hart, so its deadline goes to the hart's
++ * mtimecmp, whose MTIP is a wake source; hart_resume undoes it. A return
++ * (the core left its WFI first) resumes through the warm boot path too.
++ */
++static int heliodor_hart_suspend(u32 suspend_type, ulong mmode_resume_addr)
++{
++	u32 hartid = current_hartid();
++	const struct sbi_timer_device *tdev = sbi_timer_get_device();
++
++	if (!(suspend_type & SBI_HSM_SUSP_NON_RET_BIT) || !tdev ||
++	    !tdev->timer_event_start)
++		return SBI_ENOTSUPP;
++
++	saved_stimecmp[sbi_hartid_to_hartindex(hartid)] = csr_read(CSR_STIMECMP);
++	tdev->timer_event_start(saved_stimecmp[sbi_hartid_to_hartindex(hartid)]);
++	pwr_write(PWR_CTRL(hartid), PWR_REQ | PWR_WAKE_START | PWR_WAKE_MFILE |
++		  PWR_WAKE_SFILE | PWR_WAKE_MTIP | PWR_WAKE_MSIP |
++		  PWR_WAKE_EXT | PWR_WAKE_HALT);
++	wfi();
++	pwr_write(PWR_CTRL(hartid), 0);
++	return 0;
++}
++
++static void heliodor_hart_resume(void)
++{
++	u32 hartid = current_hartid();
++	const struct sbi_timer_device *tdev = sbi_timer_get_device();
++
++	if (tdev && tdev->timer_event_stop)
++		tdev->timer_event_stop();
++	csr_write(CSR_STIMECMP, saved_stimecmp[sbi_hartid_to_hartindex(hartid)]);
++}
++
++static const struct sbi_hsm_device heliodor_hsm = {
++	.name		= "heliodor-pwr-ctrl",
++	.hart_start	= heliodor_hart_start,
++	.hart_stop	= heliodor_hart_stop,
++	.hart_suspend	= heliodor_hart_suspend,
++	.hart_resume	= heliodor_hart_resume,
++};
++
++static int heliodor_hsm_probe(const void *fdt, int nodeoff,
++			      const struct fdt_match *match)
++{
++	uint64_t addr, size;
++	int rc;
++
++	rc = fdt_get_node_addr_size(fdt, nodeoff, 0, &addr, &size);
++	if (rc)
++		return rc;
++	rc = sbi_domain_root_add_memrange(addr, size, size,
++					  SBI_DOMAIN_MEMREGION_MMIO |
++					  SBI_DOMAIN_MEMREGION_M_READABLE |
++					  SBI_DOMAIN_MEMREGION_M_WRITABLE);
++	if (rc)
++		return rc;
++	pwr_base = (unsigned long)addr;
++	sbi_hsm_set_device(&heliodor_hsm);
++	return 0;
++}
++
++static const struct fdt_match heliodor_hsm_match[] = {
++	{ .compatible = "heliodor,pwr-ctrl" },
++	{ },
++};
++
++const struct fdt_driver fdt_hsm_heliodor = {
++	.match_table = heliodor_hsm_match,
++	.init = heliodor_hsm_probe,
++};
+diff --git a/lib/utils/hsm/objects.mk b/lib/utils/hsm/objects.mk
+index f76af03..96ff7f1 100644
+--- a/lib/utils/hsm/objects.mk
++++ b/lib/utils/hsm/objects.mk
+@@ -18,3 +18,6 @@ libsbiutils-objs-$(CONFIG_FDT_HSM_SPACEMIT) += hsm/fdt_hsm_spacemit.o
+ 
+ carray-fdt_early_drivers-$(CONFIG_FDT_HSM_SIFIVE_TMC0) += fdt_hsm_sifive_tmc0
+ libsbiutils-objs-$(CONFIG_FDT_HSM_SIFIVE_TMC0) += hsm/fdt_hsm_sifive_tmc0.o
++
++carray-fdt_early_drivers-$(CONFIG_FDT_HSM_HELIODOR) += fdt_hsm_heliodor
++libsbiutils-objs-$(CONFIG_FDT_HSM_HELIODOR) += hsm/fdt_hsm_heliodor.o
+-- 
+2.29.2
+

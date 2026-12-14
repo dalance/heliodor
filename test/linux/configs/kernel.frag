@@ -30,3 +30,12 @@ CONFIG_CMDLINE=""
 # With sysfs, registering the 256 legacy BSD pty pairs costs as much as the rest
 # of the boot; /dev/pts covers every user.
 # CONFIG_LEGACY_PTYS is not set
+
+# cpuidle through SBI HSM suspend: the DT's non-retentive state powers the
+# hart down (heliodor,pwr-ctrl). The idle tick is stopped, so the menu governor
+# picks the state from the time to the next timer.
+# CONFIG_HZ_PERIODIC is not set
+CONFIG_NO_HZ_IDLE=y
+CONFIG_CPU_IDLE=y
+CONFIG_CPU_IDLE_GOV_MENU=y
+CONFIG_RISCV_SBI_CPUIDLE=y

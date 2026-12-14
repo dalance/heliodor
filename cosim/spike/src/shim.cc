@@ -123,6 +123,7 @@ class hc_mnstatus_t : public basic_csr_t {
 class plat_sim_t : public simif_t {
  public:
   bool misa_ro = false;
+  hc_cfg_t cfg;
 
   bool rnmi = false;
   uint64_t rnmi_irq_pc = 0, rnmi_exc_pc = 0;
@@ -130,7 +131,7 @@ class plat_sim_t : public simif_t {
   std::vector<std::shared_ptr<hc_mnstatus_t>> mnstatus;
 
   plat_sim_t(const hc_cfg_t& c, const hc_region_t* r, size_t n)
-      : misa_ro(c.misa_ro), rnmi(c.rnmi), rnmi_irq_pc(c.rnmi_irq_pc), rnmi_exc_pc(c.rnmi_exc_pc) {
+      : misa_ro(c.misa_ro), cfg(c), rnmi(c.rnmi), rnmi_irq_pc(c.rnmi_irq_pc), rnmi_exc_pc(c.rnmi_exc_pc) {
     for (size_t i = 0; i < n; i++) {
       region_t g{r[i].base, r[i].size, r[i].kind == 1, {}};
       if (!g.device) {
@@ -292,6 +293,44 @@ void enter_rnmi(plat_sim_t* s, unsigned t, reg_t epc, reg_t cause, reg_t prv, bo
 
 extern "C" {
 
+// Resets hart t to the DUT's reset state. spike's reset rebuilds the CSR
+// map, so the changes to it follow every reset. The IMSIC is kept: it is
+// outside the hart's power domain.
+static void reset_hart(plat_sim_t* s, unsigned t) {
+  const hc_cfg_t* c = &s->cfg;
+  auto* p = s->proc(t);
+  p->reset();
+  p->get_mmu()->yield_load_reservation();
+  // spike resets PMP entry 0 to allow all memory; heliodor's PMP resets off.
+  if (c->pmp_regions) {
+    p->put_csr(CSR_PMPCFG0, 0);
+    p->put_csr(CSR_PMPADDR0, 0);
+  }
+  auto* st = p->get_state();
+  // Without Smcntrpmf, spike's Smcdeleg setup leaves null entries for
+  // mcyclecfg/minstretcfg in the CSR map, and an access dereferences
+  // them; dropped, the access is the illegal instruction it is on the DUT.
+  for (auto it = st->csrmap.begin(); it != st->csrmap.end();)
+    it = it->second ? std::next(it) : st->csrmap.erase(it);
+  // spike defines all 64 PMP entries' CSRs; heliodor implements only
+  // those of its entries (16), as the privileged spec allows, and the
+  // others are illegal. pmpcfg k (even) holds entries 4k to 4k + 7.
+  for (unsigned e = unsigned(c->pmp_regions); e < 64; e++) st->csrmap.erase(CSR_PMPADDR0 + e);
+  for (unsigned k = 0; k < 16; k += 2)
+    if (4 * k >= c->pmp_regions) st->csrmap.erase(CSR_PMPCFG0 + k);
+  st->mstatus->write((st->mstatus->read() & ~c->mstatus_reset_mask) | c->mstatus_reset_val);
+  if (st->stimecmp) st->stimecmp->write(c->stimecmp_reset);
+  if (st->vstimecmp) st->vstimecmp->write(c->stimecmp_reset);
+  st->pc = c->reset_pc;
+  if (c->rnmi) {
+    s->mncause[t] = std::make_shared<hc_mncause_t>(p, CSR_MNCAUSE);
+    s->mnstatus[t] = std::make_shared<hc_mnstatus_t>(p, CSR_MNSTATUS);
+    st->csrmap[CSR_MNCAUSE] = s->mncause[t];
+    st->mnstatus = s->mnstatus[t];
+    st->csrmap[CSR_MNSTATUS] = st->mnstatus;
+  }
+}
+
 void* hc_new(const hc_cfg_t* c, const hc_region_t* r, size_t n) {
   try {
     if (c->harts == 0) throw std::runtime_error("no harts");
@@ -304,30 +343,11 @@ void* hc_new(const hc_cfg_t* c, const hc_region_t* r, size_t n) {
       if (p->imsic) p->imsic = std::make_shared<imsic_t>(p, p->extension_enabled('H') ? p->geilen : 0);
       p->set_max_vaddr_bits(unsigned(c->max_vaddr_bits));
       p->enable_log_commits();
-      p->reset();
-      auto* st = p->get_state();
-      // Without Smcntrpmf, spike's Smcdeleg setup leaves null entries for
-      // mcyclecfg/minstretcfg in the CSR map, and an access dereferences
-      // them; dropped, the access is the illegal instruction it is on the DUT.
-      for (auto it = st->csrmap.begin(); it != st->csrmap.end();)
-        it = it->second ? std::next(it) : st->csrmap.erase(it);
-      // spike defines all 64 PMP entries' CSRs; heliodor implements only
-      // those of its entries (16), as the privileged spec allows, and the
-      // others are illegal. pmpcfg k (even) holds entries 4k to 4k + 7.
-      for (unsigned e = unsigned(c->pmp_regions); e < 64; e++) st->csrmap.erase(CSR_PMPADDR0 + e);
-      for (unsigned k = 0; k < 16; k += 2)
-        if (4 * k >= c->pmp_regions) st->csrmap.erase(CSR_PMPCFG0 + k);
-      st->mstatus->write((st->mstatus->read() & ~c->mstatus_reset_mask) | c->mstatus_reset_val);
-      if (st->stimecmp) st->stimecmp->write(c->stimecmp_reset);
-      if (st->vstimecmp) st->vstimecmp->write(c->stimecmp_reset);
-      st->pc = c->reset_pc;
       if (c->rnmi) {
-        s->mncause.push_back(std::make_shared<hc_mncause_t>(p, CSR_MNCAUSE));
-        s->mnstatus.push_back(std::make_shared<hc_mnstatus_t>(p, CSR_MNSTATUS));
-        st->csrmap[CSR_MNCAUSE] = s->mncause.back();
-        st->mnstatus = s->mnstatus.back();
-        st->csrmap[CSR_MNSTATUS] = st->mnstatus;
+        s->mncause.push_back(nullptr);
+        s->mnstatus.push_back(nullptr);
       }
+      reset_hart(s, i);
     }
     return s;
   } catch (std::exception& e) {
@@ -337,6 +357,8 @@ void* hc_new(const hc_cfg_t* c, const hc_region_t* r, size_t n) {
 }
 
 void hc_free(void* h) { delete S(h); }
+
+void hc_reset(void* h, unsigned t) { reset_hart(S(h), t); }
 
 uint8_t* hc_region_mem(void* h, size_t i) { return S(h)->region_mem(i); }
 

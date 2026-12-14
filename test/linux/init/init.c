@@ -7,6 +7,8 @@
  *     a syscall (a vector context save and restore) vmul.vx scales them;
  *   - SBI HSM stop and start: cpu1 goes offline and comes back online
  *     through sysfs (skipped when the system has one CPU);
+ *   - cpuidle through SBI HSM suspend: across sleeps of 5 ms, the harts
+ *     enter the DT's non-retentive state, which powers a hart down;
  *   - SBI PMU: user-space counts of cycles, instructions and branch misses
  *     over a loop with data-dependent branches are non-zero, and the
  *     instruction count covers the loop;
@@ -28,6 +30,7 @@
 #define SYS_read            63
 #define SYS_write           64
 #define SYS_ioctl           29
+#define SYS_nanosleep       101
 #define SYS_reboot          142
 #define SYS_perf_event_open 241
 
@@ -308,11 +311,37 @@ static void check_reri(void) {
     putu("71s init: reri ue=", read_count(RERI_DIR "ue_count"));
 }
 
+/* State 0 is WFI; state 1 is the DT's non-retentive state. */
+static unsigned long idle_entries(void) {
+    static char path[] = "/sys/devices/system/cpu/cpu0/cpuidle/state1/usage";
+    char buf[24];
+    unsigned long n = 0;
+    for (char c = '0'; c <= '3'; c++) {
+        path[27] = c;
+        if (read_file(path, buf, sizeof(buf)) > 0)
+            n += read_count(path);
+    }
+    return n;
+}
+
+static void check_cpuidle(void) {
+    static const long ts[2] = {0, 5000000};
+    unsigned long n = idle_entries();
+    for (int i = 0; i < 10 && n == 0; i++) {
+        syscall6(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+        n = idle_entries();
+    }
+    if (n == 0)
+        fail("cpuidle: the non-retentive state was never entered");
+    putu("71s init: cpuidle non-retentive entries=", n);
+}
+
 void _start(void) {
     puts_("71s init: start\n");
 #ifndef GUEST
     check_vec();
     check_hotplug();
+    check_cpuidle();
     check_pmu();
     check_reri();
 #endif
