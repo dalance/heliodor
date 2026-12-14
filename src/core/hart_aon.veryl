@@ -1,0 +1,114 @@
+/// The always-on part of a hart: its AIA interrupt files (machine,
+/// supervisor and guest files 1 to GEILEN), outside the core so that an MSI
+/// to a hart in reset or without power is kept and can wake it.
+///
+/// # Owns
+///
+/// - an MSI sets its file whatever the state of the core
+/// - the files reset with the system, not with the hart
+///
+/// # Rationale
+///
+/// - the core reaches the files through soc_pkg::ImsicReq and ImsicRsp;
+///   the reads are combinational on CSR registers of the core, so no loop
+///   crosses the boundary, and every write is a pulse that a clamp to 0
+///   turns off
+pub module hart_aon #(
+    /// Identities of each interrupt file
+    param IMSIC_IDS: u32 = 255,
+    /// Guest interrupt files
+    param GEILEN: u32 = 1,
+) (
+    clk: input clock,
+    rst: input reset,
+
+    /// A seteipnum write to this hart's M (i_msi_s = 0) or S file, or with
+    /// i_msi_s to guest file i_msi_guest (0: the S file)
+    i_msi_v: input logic,
+    /// See i_msi_v.
+    i_msi_s: input logic,
+    /// See i_msi_v.
+    i_msi_guest: input logic<6>,
+    /// See i_msi_v.
+    i_msi_id: input logic<32>,
+
+    /// The core's accesses
+    i_imsic: input soc_pkg::ImsicReq,
+    /// See i_imsic.
+    o_imsic: output soc_pkg::ImsicRsp,
+) {
+    const IW: u32 = $clog2(IMSIC_IDS + 1);
+
+    // 0 is M (read at miselect), 1 is S (siselect).
+    var rd : logic<64> [2];
+    var top: logic<IW> [2];
+    for f in 0..2 :g_file {
+        let sel: logic<12> = if f == 0 ? i_imsic.miselect : i_imsic.siselect;
+        inst u_file: imsic_file #(
+            IDS: IMSIC_IDS,
+        ) (
+            clk                                                              ,
+            rst                                                              ,
+            i_set_v   : i_msi_v && i_msi_s == (f == 1) && i_msi_guest == 6'd0,
+            i_set_id  : i_msi_id                                             ,
+            i_rd_sel  : sel                                                  ,
+            o_rd_data : rd[f]                                                ,
+            i_wr_v    : i_imsic.wr[f]                                        ,
+            i_wr_sel  : sel                                                  ,
+            i_wr_data : i_imsic.wr_data                                      ,
+            i_wr_old  : i_imsic.wr_old                                       ,
+            i_claim   : i_imsic.claim[f]                                     ,
+            i_claim_id: i_imsic.wr_old[16+:IW]                               ,
+            o_topei   : top[f]                                               ,
+            o_irq     : o_imsic.irq[f]                                       ,
+        );
+    }
+    assign o_imsic.rd_m    = rd[0];
+    assign o_imsic.rd_s    = rd[1];
+    assign o_imsic.topei_m = top[0] as 11;
+    assign o_imsic.topei_s = top[1] as 11;
+
+    // Guest files 1 to GEILEN, at vsiselect; the one hstatus.VGEIN selects
+    // is vsireg and vstopei.
+    if GEILEN >: 0 :g_guest {
+        var g_rd : logic<64> [GEILEN + 1];
+        var g_top: logic<IW> [GEILEN + 1];
+        var g_irq: logic     [GEILEN + 1];
+        assign g_rd[0]  = 64'd0;
+        assign g_top[0] = 0;
+        assign g_irq[0] = 1'b0;
+        for g in 1..GEILEN + 1 :g_file {
+            inst u_file: imsic_file #(
+                IDS: IMSIC_IDS,
+            ) (
+                clk                                               ,
+                rst                                               ,
+                i_set_v   : i_msi_v && i_msi_s && i_msi_guest == g,
+                i_set_id  : i_msi_id                              ,
+                i_rd_sel  : i_imsic.vsiselect                     ,
+                o_rd_data : g_rd[g]                               ,
+                i_wr_v    : i_imsic.gwr && i_imsic.vgein == g     ,
+                i_wr_sel  : i_imsic.vsiselect                     ,
+                i_wr_data : i_imsic.wr_data                       ,
+                i_wr_old  : i_imsic.wr_old                        ,
+                i_claim   : i_imsic.gclaim && i_imsic.vgein == g  ,
+                i_claim_id: i_imsic.wr_old[16+:IW]                ,
+                o_topei   : g_top[g]                              ,
+                o_irq     : g_irq[g]                              ,
+            );
+        }
+        always_comb {
+            o_imsic.girq = 64'd0;
+            for g in 1..GEILEN + 1 {
+                o_imsic.girq[g] = g_irq[g];
+            }
+        }
+        let sel: logic<6> = if i_imsic.vgein <= GEILEN ? i_imsic.vgein : 6'd0;
+        assign o_imsic.rd_g   = g_rd[sel];
+        assign o_imsic.vtopei = g_top[sel] as 11;
+    } else :g_no_guest {
+        assign o_imsic.rd_g   = 64'd0;
+        assign o_imsic.vtopei = 11'd0;
+        assign o_imsic.girq   = 64'd0;
+    }
+}
