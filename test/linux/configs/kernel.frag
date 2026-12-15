@@ -8,6 +8,11 @@
 CONFIG_HOTPLUG_CPU=y
 CONFIG_SYSFS=y
 
+# The boot-time probe always finds misaligned vector accesses slow on heliodor
+# and is a large share of the simulated boot, so state the result instead.
+CONFIG_RISCV_SLOW_VECTOR_UNALIGNED_ACCESS=y
+# CONFIG_RISCV_PROBE_VECTOR_UNALIGNED_ACCESS is not set
+
 CONFIG_PERF_EVENTS=y
 CONFIG_RISCV_PMU=y
 CONFIG_RISCV_PMU_SBI=y
