@@ -5,11 +5,6 @@
 # the heliodor-reri driver (patches/linux-reri.patch) handles in S-mode, and runs
 # a user-space vector self-test (V comes from the base config).
 
-# The vector unaligned-access probe runs in a kthread whose function is __init:
-# when it outlives free_initmem it returns into freed text and the kernel oopses.
-CONFIG_RISCV_SLOW_VECTOR_UNALIGNED_ACCESS=y
-# CONFIG_RISCV_PROBE_VECTOR_UNALIGNED_ACCESS is not set
-
 CONFIG_HOTPLUG_CPU=y
 CONFIG_SYSFS=y
 

@@ -29,7 +29,7 @@ repo="$(cd "$here/../.." && pwd)"
 variant="${1:?usage: build.sh <linux|io|guest|uboot>}"
 
 # The kernel release the images are built from.
-KERNEL_TAG=v7.1
+KERNEL_TAG=v7.3.9
 
 CC="${RISCV_LINUX_PREFIX:-riscv64-unknown-linux-gnu-}"
 command -v "${CC}gcc" >/dev/null || { echo "need ${CC}gcc on PATH — source toolchain/env.sh"; exit 1; }
@@ -234,9 +234,8 @@ LIST
 # (CC_OPTIMIZE_FOR_SIZE) gcc turns the unaligned __builtin_memcpy accesses of
 # lib/vdso/getrandom.c into calls to memcpy and memset, which the vDSO link
 # rejects as dynamic relocations. -O2 inlines them; gate the vDSO off instead.
-grep -q 'VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT && BROKEN' "$KERNEL_SRC/arch/riscv/Kconfig" || \
-  sed -i 's/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT$/select VDSO_GETRANDOM if HAVE_GENERIC_VDSO \&\& 64BIT \&\& BROKEN/' \
-    "$KERNEL_SRC/arch/riscv/Kconfig"
+grep -q 'select VDSO_GETRANDOM if .* && BROKEN$' "$KERNEL_SRC/arch/riscv/Kconfig" || \
+  sed -i 's/\(select VDSO_GETRANDOM if .*\)$/\1 \&\& BROKEN/' "$KERNEL_SRC/arch/riscv/Kconfig"
 
 # The variant's kernel patch and out-of-tree driver (idempotent).
 p="$here/patches/$kpatch"

@@ -119,7 +119,7 @@ static void putu(const char *name, unsigned long v) {
 }
 
 static void fail(const char *why) {
-    puts_("71s init: FAIL ");
+    puts_("init: FAIL ");
     puts_(why);
     puts_("\n");
     syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART, 0, 0, 0);
@@ -171,7 +171,7 @@ static void check_hotplug(void) {
     if (syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0) != 0)
         fail("mount sysfs");
     if (read_file("/sys/devices/system/cpu/cpu1/online", buf, sizeof(buf)) < 0) {
-        puts_("71s init: hotplug skipped (one CPU)\n");
+        puts_("init: hotplug skipped (one CPU)\n");
         return;
     }
     read_file("/sys/devices/system/cpu/online", all, sizeof(all));
@@ -183,7 +183,7 @@ static void check_hotplug(void) {
     read_file("/sys/devices/system/cpu/online", buf, sizeof(buf));
     if (!streq(buf, all) || !cpu1_is("1\n"))
         fail("hotplug: cpu1 not back online");
-    puts_("71s init: hotplug cpu1 off and on\n");
+    puts_("init: hotplug cpu1 off and on\n");
 }
 
 static long open_counter(unsigned long config) {
@@ -216,7 +216,7 @@ static void check_pmu(void) {
     static const unsigned long cfg[3] = {
         PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES};
     static const char *const name[3] = {
-        "71s init: pmu cycles=", "71s init: pmu instructions=", "71s init: pmu branch-misses="};
+        "init: pmu cycles=", "init: pmu instructions=", "init: pmu branch-misses="};
     long fd[3];
     unsigned long v[3];
     for (int i = 0; i < 3; i++) {
@@ -274,7 +274,7 @@ static void check_vec(void) {
     for (unsigned long i = 0; i < vl && i < 8; i++)
         if (vc[i] != (va[i] + vb[i]) * 3)
             fail("vec: vmul.vx after a syscall");
-    putu("71s init: vec ok vl=", vl);
+    putu("init: vec ok vl=", vl);
 }
 #endif
 
@@ -307,8 +307,8 @@ static void check_reri(void) {
     wait_count(RERI_DIR "ce_count", 1, "reri: injected CE not handled");
     write_file(RERI_DIR "inject", "1 1 ued", "reri: inject ued");
     wait_count(RERI_DIR "ue_count", 1, "reri: injected UED not handled");
-    putu("71s init: reri ce=", read_count(RERI_DIR "ce_count"));
-    putu("71s init: reri ue=", read_count(RERI_DIR "ue_count"));
+    putu("init: reri ce=", read_count(RERI_DIR "ce_count"));
+    putu("init: reri ue=", read_count(RERI_DIR "ue_count"));
 }
 
 /* State 0 is WFI; state 1 is the DT's non-retentive state. */
@@ -333,11 +333,11 @@ static void check_cpuidle(void) {
     }
     if (n == 0)
         fail("cpuidle: the non-retentive state was never entered");
-    putu("71s init: cpuidle non-retentive entries=", n);
+    putu("init: cpuidle non-retentive entries=", n);
 }
 
 void _start(void) {
-    puts_("71s init: start\n");
+    puts_("init: start\n");
 #ifndef GUEST
     check_vec();
     check_hotplug();
@@ -345,7 +345,7 @@ void _start(void) {
     check_pmu();
     check_reri();
 #endif
-    puts_("71s init: all checks passed\n");
+    puts_("init: all checks passed\n");
     syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
     for (;;)
         ;
