@@ -22,7 +22,7 @@ to build it locally, run `toolchain/fetch.sh book` and `book/build.sh`, and open
 | Getting started | Install the tools, build, run the tests, run on Verilator |
 | Architecture | Pipeline, module map, directory layout |
 | Configuration | The 2-wide and 4-wide configurations and what each value controls |
-| SoC integration | Ports, AXI4 memory interface, memory map, interrupts, the I/O path, DMA engine and IOMMU, debug, firmware requirements |
+| SoC integration | Ports, AXI4 memory interface, memory map, interrupts, the I/O path, DMA engine and IOMMU, power management, debug, firmware requirements |
 | Synthesis | FPGA synthesis with Vivado, the ASIC flow on IHP SG13G2 |
 | Running Linux | Boot images, boots on the Veryl simulator and Verilator, the hypervisor guest |
 | Verification | Long tests, riscv-tests, ACT4, litmus, spike co-simulation, random programs |
@@ -38,7 +38,9 @@ memory, a decoupled in-order vector unit (VLEN = 128), the two-stage MMU of the
 hypervisor extension, a RISC-V Debug Module and a coherent 1, 2 or 4-hart SoC
 (8 harts is a declared configuration, not yet verified) with the AIA interrupt
 controllers, an I/O-coherent AXI4 slave port for DMA, a DMA engine and a RISC-V
-IOMMU. The design synthesizes
+IOMMU. WFI stops the hart's clock, idle FP and vector units stop theirs, and
+a hart can be powered down and woken by an interrupt, which Linux uses for CPU
+hotplug and cpuidle through an OpenSBI driver. The design synthesizes
 with Vivado (`synth/vivado/`), and one core goes through to GDS on IHP SG13G2 with
 OpenROAD (`synth/orfs/`).
 

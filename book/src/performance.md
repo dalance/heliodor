@@ -124,17 +124,17 @@ at the default time base).
 
 | Test | Harts | 2-wide | 4-wide |
 |---|---|---|---|
-| Linux | 1 | 24,611,564 | 20,889,355 |
-| Linux | 2 | 33,628,872 | 28,789,733 |
-| Linux | 4 | 39,035,437 | 34,149,855 |
-| Linux, AXI responses reordered | 1 | 25,954,189 | |
-| Linux with the IOMMU and `dmatest` | 1 | 31,274,955 | 24,645,922 |
-| Linux with the IOMMU and `dmatest` | 2 | 29,315,487 | 24,378,396 |
-| Linux through OpenSBI and U-Boot | 1 | 31,538,057 | |
-| Guest Linux under the hypervisor | 1 | 15,464,605 | 13,964,422 |
-| RVWMO litmus battery | 4 | 4,393,917 | 4,312,710 |
-| RVWMO litmus battery under DMA load | 4 | 4,467,868 | |
-| Linux under DMA load | 4 | 39,469,837 | |
+| Linux | 1 | 26,789,335 | 22,999,583 |
+| Linux | 2 | 33,317,676 | 29,175,620 |
+| Linux | 4 | 42,086,521 | |
+| Linux, AXI responses reordered | 1 | 28,657,249 | |
+| Linux with the IOMMU and `dmatest` | 1 | 31,984,721 | 25,461,642 |
+| Linux with the IOMMU and `dmatest` | 2 | 32,531,549 | 26,458,682 |
+| Linux through OpenSBI and U-Boot | 1 | 31,525,563 | |
+| Guest Linux under the hypervisor | 1 | 15,464,547 | 13,969,124 |
+| RVWMO litmus battery | 4 | 4,393,918 | 4,312,711 |
+| RVWMO litmus battery under DMA load | 4 | 4,472,645 | |
+| Linux under DMA load | 4 | 41,803,214 | |
 
 All the Linux boots run Linux 7.1 through OpenSBI v1.9. A boot is a poor
 measure of throughput, because kernel waits tied to `mtime` and the timing of

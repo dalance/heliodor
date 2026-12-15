@@ -307,6 +307,7 @@ so an `EXT` region never reaches an internal device. Give an `EXT` region
 | CLINT | `0x0200_0000` | 64 KiB | `IO` |
 | IOMMU (`IOMMU_EN`) | `0x0301_0000` | 4 KiB | `IO` |
 | RERI error banks (`RERI_EN`) | `0x0304_0000` | 4 KiB per bank, `N_HARTS + 1` banks | `IO` |
+| Power controller | `0x0305_0000` | 4 KiB | `IO` |
 | APLIC machine domain (`AIA`) or PLIC (`PLIC`) | `0x0C00_0000` | 4 MiB | `IO` |
 | APLIC supervisor domain (`AIA`) | `0x0D00_0000` | 16 KiB | `IO` |
 | UART | `0x1000_0000` | 4 KiB | `IO` |
@@ -321,18 +322,18 @@ The reference tables are in `tb/tb_platform_pkg.veryl`:
 | Table | Content |
 |---|---|
 | `MAP_HV` | Boot ROM, 32 MiB of DRAM and the AIA devices: for the guest boot under the hypervisor |
-| `MAP_LINUX` | `MAP_HV` with the RERI banks: for the Linux boots on the default SoC |
+| `MAP_LINUX` | `MAP_HV` with the RERI banks and the power controller: for the Linux boots on the default SoC |
 | `MAP_BOOT` | Boot ROM, 32 MiB of DRAM and the PLIC devices only |
 | `MAP_AIA` | No ROM, 4 MiB of DRAM and the AIA devices: for the bare-metal tests |
 | `MAP_ARCH` | The same with the PLIC devices only |
 | `MAP_EXT` | `MAP_ARCH` with a 1 GiB `EXT` region at `0x4000_0000` |
 | `MAP_AIA_DMA`, `MAP_AIA_IOMMU` | `MAP_AIA` with the DMA engine's pages, and also the IOMMU's page |
-| `MAP_LINUX_IO` | `MAP_HV` with the DMA engine's and the IOMMU's pages: for the Linux image that uses them |
+| `MAP_LINUX_IO` | `MAP_HV` with the DMA engine's, the IOMMU's and the power controller's pages: for the Linux image that uses them |
 | `MAP_LINUX_64M` | `MAP_LINUX` with 64 MiB of DRAM |
 
 Copy one and change the sizes to match your memory, and add `EXT` regions for
 the devices behind the external MMIO port. The device windows (CLINT at
-`0x0200_0000`, IOMMU at `0x0301_0000`, APLIC or PLIC at `0x0C00_0000`, APLIC
+`0x0200_0000`, IOMMU at `0x0301_0000`, power controller at `0x0305_0000`, APLIC or PLIC at `0x0C00_0000`, APLIC
 supervisor domain at `0x0D00_0000`, UART at `0x1000_0000`, DMA engine at
 `0x1001_0000`, IMSIC at `0x2400_0000` and `0x2800_0000`) are fixed in the SoC;
 only their PMA attributes come from the table. A device window that the table
@@ -356,6 +357,7 @@ Module cannot run.
 | DMA engine (`DMA_EN`) | See [DMA engine](#dma-engine) |
 | IOMMU (`IOMMU_EN`) | RISC-V IOMMU 1.0 register layout; see [IOMMU](#iommu) |
 | RERI (`RERI_EN`) | RISC-V RERI 1.0 error banks; see [Errors and RNMI](#errors-and-rnmi) |
+| Power controller | See [Power management](#power-management) |
 
 ## Time and interrupts {#time-and-interrupts}
 
@@ -427,6 +429,72 @@ data that leaves the core is reported as an uncontained error. Every error is
 logged in the RERI banks. The check bits widen the SRAM arrays; without errors
 the timing is the same, except that a store of less than a dword reads the
 L1D line first.
+
+## Power management {#power-management}
+
+Power is managed at three levels, all of them always present.
+
+- A WFI holds the hart's fetch until an interrupt is pending and enabled in
+  `mie` (whatever `mstatus.MIE`), or the debugger requests a halt. A WRS waits
+  the same way, until its reservation is lost, or for at most 256 cycles.
+- A hart that waits in a WFI also stops the clock of its core, except the
+  D-cache, which keeps answering the coherence probes. The stop clears the
+  hart's LR reservation. The FP units and the vector unit stop their clocks
+  whenever they have nothing to do. The gates are instances of `clk_gate`
+  (`src/core/common/clk_gate.veryl`), which a technology flow replaces with
+  its clock-gating cell; the Vivado flow passes the clock through.
+- Machine-mode software can power a hart down: its core, L1 caches and TLBs.
+  The hart's interrupt files (`AIA`) are outside this domain and keep their
+  state, so an MSI to a hart that is off is kept and can wake it. Software
+  that never writes the power controller sees no power-down.
+
+### Power-down sequence
+
+The power controller at `0x0305_0000` has two dwords per hart `h`, at
+`16 * h`. Writes of less than a dword are ignored.
+
+| Register | Offset | Content |
+|---|---|---|
+| `CTRL` | `16 * h` | Bit 0 `REQ`: power the hart down at its next WFI. Bits 7:1, the wake sources that end the power-down: 1 a start, 2 the machine interrupt file, 3 the supervisor and guest files, 4 MTIP, 5 MSIP, 6 an external interrupt line (MEIP or SEIP), 7 a debugger halt request. A write also clears `DOWN`. |
+| `STATUS` | `16 * h + 8` | Bits 1:0 the state (0 on, 1 flushing, 2 off, 3 powering up); bit 2 `DOWN`, the hart went off since `CTRL` was last written. Writing 1 starts the hart. |
+
+With `REQ` set, the hart's sequence starts when the core waits in a WFI:
+
+1. The L1 D-cache writes back its dirty lines and leaves the coherence
+   domain. The other harts keep running.
+2. If the core still waits in the WFI, the domain is held in reset, its SRAM
+   arrays are erased and its clock stops (state off). If the core has left
+   the WFI, the hart stays on and `REQ` falls.
+3. An allowed wake source powers the domain up. The core starts at
+   `RESET_PC` from its reset state, and `REQ` falls.
+
+A wake source that is already present at the end of the flush does not cancel
+the power-down: the hart goes off and comes back at once. The output
+`o_pwr_off` (one bit per hart) is high while a hart is off or powering up. The
+Debug Module reports a hart that is off as unavailable.
+
+Everything in the core is lost, including `stimecmp` (Sstc) and the
+reservation. The CLINT's `mtimecmp` and `msip` and the interrupt files are
+kept. Firmware that suspends a hart moves its next timer event from
+`stimecmp` to `mtimecmp` and allows MTIP as a wake source.
+
+### Firmware and Linux
+
+The Linux boots use an OpenSBI HSM driver for the power controller
+(`test/linux/patches/opensbi-heliodor-hsm.patch`, compatible
+`heliodor,pwr-ctrl`). It implements:
+
+- `hart_start` by writing 1 to the hart's `STATUS`.
+- `hart_stop` by a power-down that only a start ends.
+- The non-retentive `hart_suspend` (`0x80000000`) by a power-down that the
+  timer, the software interrupt, the interrupt files and the external lines
+  end.
+
+A hart that comes back enters OpenSBI's warm boot through the ROM pre-stage.
+With Smepmp, machine mode needs a PMP region for the controller's page; the
+driver adds it to OpenSBI's root domain. In the device tree, the cpus carry a
+non-retentive `riscv,idle-state`, which Linux's cpuidle driver
+(`CONFIG_RISCV_SBI_CPUIDLE`) enters when the next timer is far enough away.
 
 ## I/O path {#io-path}
 
@@ -555,6 +623,7 @@ hypervisor boot, is a minimal hand-written example.
 | `mcounteren` | Set the bits for the counters (`cycle`, `time`, `instret`) that supervisor software reads. |
 | Trap delegation | `medeleg` and `mideleg` select which traps go to supervisor mode. |
 | Smrnmi (`RNMI_EN`) | Clear `mstatus.MDT` (bit 42) and set `mnstatus.NMIE` (CSR `0x744`, bit 3) on every hart before anything can trap: until then no interrupt is taken and a trap into machine mode does not reach `mtvec`. Put an RNMI handler at `RNMI_IRQ_VEC` and one at `RNMI_EXC_VEC`; the ROM pre-stage does all of this before it jumps to OpenSBI. |
+| Power-down | A hart that comes back from a power-down starts at `RESET_PC` in its reset state, as at a cold boot. Tell the two apart (OpenSBI's cold-boot lottery has already been won) and set up the hart again, including everything in this table. |
 
 The `time` CSR reads the CLINT `mtime`; see
 [Time and interrupts](#time-and-interrupts). The device trees

@@ -50,13 +50,15 @@ selector 9, which counts every retired instruction. The kernel takes its command
 line from the device tree and writes to the SBI debug console (`hvc0`). Its
 `/init` (`test/linux/init/init.c`) runs a vector self-test in user space across
 a system call, takes hart 1 offline and back online through SBI HSM (with more
-than one hart), counts cycles, instructions and branch misses with
+than one hart), sleeps until a hart has entered the non-retentive idle state
+(a [power-down](soc-integration.md#power-management)) through cpuidle, counts cycles, instructions and branch misses with
 `perf_event_open`, and injects a corrected and an uncorrected error into the
 RERI banks, which the kernel driver `test/linux/drivers/heliodor-reri.c`
 (compatible `heliodor,reri`) must report. The tests also check, from the
 retired CSR writes, that OpenSBI set `mseccfg.MML` and `mseccfg.SSEED` and that
-supervisor mode read an entropy word from `seed`. They use `MAP_LINUX`, the
-PMA table of the AIA platform with the RERI window.
+supervisor mode read an entropy word from `seed`, and print the number of
+power-downs. They use `MAP_LINUX`, the PMA table of the AIA platform with the
+RERI window and the power controller.
 
 The `io` image adds the [IOMMU](soc-integration.md#iommu) and the
 [DMA engine](soc-integration.md#dma-engine). The kernel has the `riscv-iommu`
@@ -79,7 +81,10 @@ OpenSBI is built with only the drivers this platform uses
 (`test/linux/configs/opensbi_defconfig`), the pre-stage turns off its boot
 banner, and `build.sh` applies the patches in
 `test/linux/patches/opensbi-*.patch`, which remove repeated walks of the device
-tree from OpenSBI's start-up.
+tree from OpenSBI's start-up and add the HSM driver of the power controller
+(`heliodor,pwr-ctrl`). A hart that is offline or in the non-retentive idle
+state is powered down; the kernel stops the idle tick (`NO_HZ_IDLE`), so the
+menu governor picks the idle state from the time to the next timer.
 
 The device tree has no `ucb,htif0` node: the HTIF driver of OpenSBI v1.9 keeps
 its pointers to custom `tohost` and `fromhost` addresses in non-volatile

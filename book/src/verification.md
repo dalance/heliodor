@@ -68,18 +68,18 @@ says which of them to run for which change.
 
 | Test | Expected | What it catches |
 |---|---|---|
-| `test_w2_litmus_n4` | pass, 4,393,917 cycles | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
-| `test_w2_linux_n1` | pass, 24,611,564 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, and RERI error reporting |
+| `test_w2_litmus_n4` | pass, 4,393,918 cycles | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
+| `test_w2_linux_n1` | pass, 26,789,335 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, RERI error reporting, and a power-down from cpuidle |
 | `test_cosim_w2_linux_n1` | pass, the same cycles, no difference | Any difference in the retired instructions of the whole boot, against spike |
-| `test_w2_linux_n2` | pass, 33,628,872 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start |
+| `test_w2_linux_n2` | pass, 33,317,676 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start with a power-down, wake-up by MSI |
 | `test_cosim_w2_linux_n2` | pass, the same cycles, no difference | The same comparison with spike on two harts |
-| `test_w2_linux_n4` | pass, 39,035,437 cycles | Livelocks and races that no smaller test shows |
-| `test_w2_hvlinux_n1` | pass, 15,464,605 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
-| `test_w2_linux_axi_n1` | pass, 25,954,189 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
-| `test_w2_linux_io_n1` | pass, 31,274,955 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
-| `test_w2_linux_io_n2` | pass, 29,315,487 cycles | The same on two harts |
-| `test_w2_litmus_ioload_n4` | pass, 4,467,868 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
-| `test_w2_linux_ioload_n4` | pass, 39,469,837 cycles | The four-hart boot with the same DMA load |
+| `test_w2_linux_n4` | pass, 42,086,521 cycles | Livelocks and races that no smaller test shows |
+| `test_w2_hvlinux_n1` | pass, 15,464,547 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
+| `test_w2_linux_axi_n1` | pass, 28,657,249 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
+| `test_w2_linux_io_n1` | pass, 31,984,721 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
+| `test_w2_linux_io_n2` | pass, 32,531,549 cycles | The same on two harts |
+| `test_w2_litmus_ioload_n4` | pass, 4,472,645 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
+| `test_w2_linux_ioload_n4` | pass, 41,803,214 cycles | The four-hart boot with the same DMA load |
 
 All of them build the SoC's default I/O path; only the `io` boots and the
 `ioload` tests put traffic on it. `test_w2_hvlinux_n1` runs
@@ -219,7 +219,10 @@ harts it runs one spike hart per core over a shared memory and feeds the values 
 reads that may observe another hart from the core, since the retire order is not
 the coherence order. The one-hart and two-hart Linux boots run under
 co-simulation as well (`test_cosim_w2_linux_n1` and `test_cosim_w2_linux_n2`),
-from the first instruction of the boot ROM to the shutdown.
+from the first instruction of the boot ROM to the shutdown. When a hart powers
+down (`o_pwr_off` rises), the component resets its spike hart; until the core
+writes an integer register again, a read of it takes the core's value, since
+the value before the power-down is lost.
 
 spike is not fetched by default. `toolchain/fetch.sh spike` builds the pinned
 version, and `veryl build` and `veryl test` need it because `Veryl.toml` declares

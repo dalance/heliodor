@@ -44,6 +44,10 @@ This book is for three kinds of reader:
   DRAM, coherent with the caches of the harts. The SoC also holds a DMA engine
   and a RISC-V IOMMU (specification 1.0, one- and two-stage translation, MSI
   translation) that translates the DMA of both.
+- **Power management.** WFI stops the clock of the hart's core, idle FP and
+  vector units stop theirs, and a power controller powers a hart down at a WFI
+  and back up on an interrupt or a start, with its interrupt files kept. An
+  OpenSBI driver uses it for SBI HSM stop, start and non-retentive suspend.
 - **Debug.** A RISC-V Debug Module (Debug Specification 1.0) behind an APB slave
   port, with System Bus Access and Sdtrig triggers. OpenOCD and GDB connect
   through a JTAG transport that the integrator supplies.
