@@ -69,17 +69,17 @@ says which of them to run for which change.
 | Test | Expected | What it catches |
 |---|---|---|
 | `test_w2_litmus_n4` | pass, 4,393,918 cycles | Memory-model errors, under four-way barrier and bus stress. A hit on a forbidden outcome is a memory-model bug. |
-| `test_w2_linux_n1` | pass, 26,789,335 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, RERI error reporting, and a power-down from cpuidle |
+| `test_w2_linux_n1` | pass, 26,586,926 cycles | Errors in a real operating-system boot on one hart, through OpenSBI on the AIA interrupt controllers: the APLIC and the IMSIC files and their CSRs, what OpenSBI uses (PMP with Smepmp, the PMU counters, Zkr), the vector unit under the kernel, RERI error reporting, and a power-down from cpuidle |
 | `test_cosim_w2_linux_n1` | pass, the same cycles, no difference | Any difference in the retired instructions of the whole boot, against spike |
-| `test_w2_linux_n2` | pass, 33,317,676 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start with a power-down, wake-up by MSI |
+| `test_w2_linux_n2` | pass, 34,234,647 cycles | Errors that appear only with more than one hart: inter-processor MSIs, HSM stop and start with a power-down, wake-up by MSI |
 | `test_cosim_w2_linux_n2` | pass, the same cycles, no difference | The same comparison with spike on two harts |
-| `test_w2_linux_n4` | pass, 42,086,521 cycles | Livelocks and races that no smaller test shows |
-| `test_w2_hvlinux_n1` | pass, 15,464,547 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
-| `test_w2_linux_axi_n1` | pass, 28,657,249 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
-| `test_w2_linux_io_n1` | pass, 31,984,721 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
-| `test_w2_linux_io_n2` | pass, 32,531,549 cycles | The same on two harts |
+| `test_w2_linux_n4` | pass, 40,451,015 cycles | Livelocks and races that no smaller test shows |
+| `test_w2_hvlinux_n1` | pass, 15,180,247 cycles | Errors in the two-stage (hypervisor) MMU under load, and in a guest interrupt file, with the guest Linux taking its interrupts from it |
+| `test_w2_linux_axi_n1` | pass, 27,989,561 cycles | The one-hart boot with the AXI4 memory model reordering responses between IDs and stalling every ready signal now and then |
+| `test_w2_linux_io_n1` | pass, 31,435,217 cycles | Errors in the IOMMU and the DMA engine under Linux: the `riscv-iommu` driver translates the DMA of `dmatest` |
+| `test_w2_linux_io_n2` | pass, 32,708,941 cycles | The same on two harts |
 | `test_w2_litmus_ioload_n4` | pass, 4,472,645 cycles | The four-hart litmus battery with random DMA on the I/O slave port: errors in the I/O path's coherence, and DMA that starves the harts |
-| `test_w2_linux_ioload_n4` | pass, 41,803,214 cycles | The four-hart boot with the same DMA load |
+| `test_w2_linux_ioload_n4` | pass, 40,938,739 cycles | The four-hart boot with the same DMA load |
 
 All of them build the SoC's default I/O path; only the `io` boots and the
 `ioload` tests put traffic on it. `test_w2_hvlinux_n1` runs
@@ -201,7 +201,7 @@ python3 test/glt/run_glt.py run --core w2 --harts 2             # the default se
 
 ## Linux and hypervisor boots {#linux-and-hypervisor-boots}
 
-The boots are the largest tests: unmodified Linux 7.1 through OpenSBI on one,
+The boots are the largest tests: unmodified Linux 7.3 through OpenSBI on one,
 two and four harts, on the AIA interrupt controllers, with a kernel built with
 vector support whose `/init` runs a vector self-test; a kernel with the
 drivers of the DMA engine and the IOMMU, running `dmatest` through the IOMMU; and a guest Linux under the bundled hypervisor, taking its interrupts

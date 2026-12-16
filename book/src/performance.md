@@ -124,19 +124,19 @@ at the default time base).
 
 | Test | Harts | 2-wide | 4-wide |
 |---|---|---|---|
-| Linux | 1 | 26,789,335 | 22,999,583 |
-| Linux | 2 | 33,317,676 | 29,175,620 |
-| Linux | 4 | 42,086,521 | |
-| Linux, AXI responses reordered | 1 | 28,657,249 | |
-| Linux with the IOMMU and `dmatest` | 1 | 31,984,721 | 25,461,642 |
-| Linux with the IOMMU and `dmatest` | 2 | 32,531,549 | 26,458,682 |
-| Linux through OpenSBI and U-Boot | 1 | 31,525,563 | |
-| Guest Linux under the hypervisor | 1 | 15,464,547 | 13,969,124 |
+| Linux | 1 | 26,586,926 | 22,998,338 |
+| Linux | 2 | 34,234,647 | 29,121,550 |
+| Linux | 4 | 40,451,015 | |
+| Linux, AXI responses reordered | 1 | 27,989,561 | |
+| Linux with the IOMMU and `dmatest` | 1 | 31,435,217 | 25,322,050 |
+| Linux with the IOMMU and `dmatest` | 2 | 32,708,941 | 26,941,261 |
+| Linux through OpenSBI and U-Boot | 1 | 33,829,356 | |
+| Guest Linux under the hypervisor | 1 | 15,180,247 | 14,104,554 |
 | RVWMO litmus battery | 4 | 4,393,918 | 4,312,711 |
 | RVWMO litmus battery under DMA load | 4 | 4,472,645 | |
-| Linux under DMA load | 4 | 41,803,214 | |
+| Linux under DMA load | 4 | 40,938,739 | |
 
-All the Linux boots run Linux 7.1 through OpenSBI v1.9. A boot is a poor
+All the Linux boots run Linux 7.3 through OpenSBI v1.9. A boot is a poor
 measure of throughput, because kernel waits tied to `mtime` and the timing of
 the other harts move the count; the benchmarks above are the measure.
 

@@ -1,6 +1,6 @@
 # Running Linux
 
-Heliodor boots unmodified mainline Linux 7.1 to an SBI shutdown through
+Heliodor boots unmodified mainline Linux 7.3 to an SBI shutdown through
 OpenSBI, and boots a Linux guest under a small type-1 hypervisor. This chapter
 explains what a boot consists of and how to run one.
 
@@ -93,15 +93,15 @@ variables, so a compiler may drop the final store of its shutdown loop.
 ## Build an image
 
 `test/linux/build.sh` regenerates the images of one variant with the pinned
-Linux toolchain. The kernel release is `KERNEL_TAG` in the script (`v7.1`).
+Linux toolchain. The kernel release is `KERNEL_TAG` in the script (`v7.3.9`).
 You need your own checkout of that kernel source, which the script expects in
 `test/linux/src/<tag>/` (git ignores it).
 
 ```bash
 toolchain/fetch.sh linux
 source toolchain/env.sh
-git clone --depth 1 --branch v7.1 \
-    https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git test/linux/src/v7.1
+git clone --depth 1 --branch v7.3.9 \
+    https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git test/linux/src/v7.3.9
 test/linux/build.sh linux      # variants: linux | io | guest | uboot
 ```
 

@@ -1,7 +1,7 @@
 # Heliodor
 
 RV64GC RISC-V processor core written in [Veryl](https://veryl-lang.org/). Boots
-mainline Linux 7.1 (1/2/4-hart SMP) through OpenSBI to SBI shutdown. See `README.md` for the
+mainline Linux 7.3 (1/2/4-hart SMP) through OpenSBI to SBI shutdown. See `README.md` for the
 status and `book/` (the user book, `book/build.sh`) for the architecture,
 configuration, SoC integration, verification and performance; this file covers
 the development workflow.
@@ -117,7 +117,7 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   `test_w4_linux_n{1,2}`, `test_cosim_w4_linux_n{1,2}`, `test_w4_hvlinux_n1`,
   `test_w4_linux_io_n{1,2}`); run them too when a change can differ between the
   configs. Cycle counts are the W2 values, W4 in parentheses where given. The Linux
-  boots run Linux 7.1 through OpenSBI v1.9 `fw_dynamic` on the AIA platform (APLIC +
+  boots run Linux 7.3 through OpenSBI v1.9 `fw_dynamic` on the AIA platform (APLIC +
   IMSICs) and pass on OpenSBI's `syscon-poweroff` store; see `book/src/running-linux.md`.
   Test names are `test_<core>_<target>[_<variant>]_n<harts>`.
   1. `veryl test`: fast tests **+ the arch suite** (~930 tests, tens of minutes).
@@ -130,8 +130,8 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      (IRIW + 4-way barrier/bus stress; **4,393,918 cycles**, W4 4,312,711). Any
      forbidden-outcome hit is a memory-model bug; see `test/litmus/litmus.S` for the
      tohost encoding.
-  3. `--ignored --test test_w2_linux_n1` (**26,789,335 cycles**, W4 22,999,583) and
-     `--ignored --test test_w2_linux_n2` (**33,317,676 cycles**, W4 29,175,620). `/init`
+  3. `--ignored --test test_w2_linux_n1` (**26,586,926 cycles**, W4 22,998,338) and
+     `--ignored --test test_w2_linux_n2` (**34,234,647 cycles**, W4 29,121,550). `/init`
      checks V in user space, CPU hotplug (SBI HSM, a hart power-down), cpuidle,
      the SBI PMU and RERI error reporting; the harness checks that OpenSBI enables
      Smepmp and Zkr. The same boots
@@ -139,15 +139,15 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
      (0 mismatches, the same cycle counts), compare every retired instruction of the
      whole boot. They report the same cycles as the native boots, so where the cadence
      below lists a cosim boot it replaces the native one.
-     `test_w2_linux_axi_n1` (**28,657,249 cycles**) is the N=1 boot behind the AXI4
+     `test_w2_linux_axi_n1` (**27,989,561 cycles**) is the N=1 boot behind the AXI4
      slave model's REORDER setting; run it after a change to the AXI port.
   4. `veryl test --ignored --test test_w2_linux_n4`: N=4 SMP Linux boot
-     (**42,086,521 cycles**). There is no W4 N=4 gate: the W4 core is covered by the
+     (**40,451,015 cycles**). There is no W4 N=4 gate: the W4 core is covered by the
      W4 N=1 and N=2 boots and `test_w4_litmus_n4`, the N=4 memory system by the W2
      boot, and a W4 N=4 boot costs about a day. The Verilator wrappers give identical
      cycle counts and serve as the NBA cross-check, not the gate.
   5. `veryl test --ignored --test test_w2_hvlinux_n1`: guest Linux under the type-1
-     hypervisor (**15,464,547 cycles**, W4 13,969,124; the guest runs 2,048 CBOs and
+     hypervisor (**15,180,247 cycles**, W4 14,104,554; the guest runs 2,048 CBOs and
      takes its interrupts from guest interrupt file 1). The only gate that runs the
      two-stage (V=1) MMU under load; the native boots never leave single-stage
      translation, so a change to the dmem MMU or the load path can pass steps 1-4
@@ -156,13 +156,13 @@ Pins live in `toolchain/versions.env`; keep the **ubuntu-22.04** GCC builds
   6. The I/O path (IO_SLOTS 4, IO_SLV, DMA_EN, IOMMU_EN), on by default in the SoC
      and in `boot_soc_harness`; the gates above build it but leave it idle.
      `--ignored --test test_w2_linux_io_n1` (Linux with the IOMMU and dmatest on the
-     DMA engine, **31,984,721 cycles**, W4 25,461,642) and `--ignored --test
-     test_w2_linux_io_n2` (**32,531,549 cycles**, W4 26,458,682). Under DMA load
+     DMA engine, **31,435,217 cycles**, W4 25,322,050) and `--ignored --test
+     test_w2_linux_io_n2` (**32,708,941 cycles**, W4 26,941,261). Under DMA load
      (`tb/io_load_master.veryl` on the I/O slave port: random reads of the software's
      memory, random writes to a region it never uses, checked against a shadow and
      read back at the end): `--ignored --test test_w2_litmus_ioload_n4`
      (**4,472,645 cycles**) and `--ignored --test test_w2_linux_ioload_n4` (the N=4
-     boot on a 64 MiB DRAM, **41,803,214 cycles**). Run them after any change to
+     boot on a 64 MiB DRAM, **40,938,739 cycles**). Run them after any change to
      mem_ctrl or the I/O path.
 
   Cadence: after each change, run step 1, `test_w2_litmus_n4`,

@@ -600,7 +600,7 @@ untranslated, unprivileged (user) request. The performance monitor counts events
 cycle events without filters: 16384 (the walker reads a page table), 16385 (it
 reads the DDT or a PDT) and 16386 (a burst waits while another is translated).
 
-Linux 7.1 drives the IOMMU with its `riscv-iommu` driver, and the DMA engine
+Linux 7.3 drives the IOMMU with its `riscv-iommu` driver, and the DMA engine
 with the driver in `test/linux/drivers/heliodor-dma.c`; see
 [Running Linux](running-linux.md).
 
@@ -628,7 +628,7 @@ hypervisor boot, is a minimal hand-written example.
 The `time` CSR reads the CLINT `mtime`; see
 [Time and interrupts](#time-and-interrupts). The device trees
 `test/linux/dts/linux_n*.dts` describe the `AIA` platform to OpenSBI and
-Linux 7.1: the IMSIC machine and supervisor files (`riscv,imsics`; the
+Linux 7.3: the IMSIC machine and supervisor files (`riscv,imsics`; the
 supervisor files have 255 identities and one guest index bit) and the APLIC
 machine domain, which delegates every source to the supervisor domain
 (`riscv,aplic`). OpenSBI disables the machine-level nodes before it passes the

@@ -4,7 +4,7 @@ Heliodor is an out-of-order RV64 RISC-V application-processor core written in
 [Veryl](https://veryl-lang.org/). Veryl transpiles it to SystemVerilog, so the
 same source runs in the Veryl simulator, in Verilator, and in any tool that reads
 SystemVerilog. It implements every mandatory extension of the RVA23 profile
-(RVA23U64 and RVA23S64), boots unmodified mainline Linux 7.1
+(RVA23U64 and RVA23S64), boots unmodified mainline Linux 7.3
 through OpenSBI on one to four harts, and runs a Linux guest under a hypervisor.
 
 This book is for three kinds of reader:
@@ -93,7 +93,7 @@ The core passes the official RISC-V riscv-tests integer, privileged, floating-po
 and vector suites, and 3,790 of the 3,800 tests of the pinned ACT4 suite in both
 the 2-wide and the 4-wide configurations. Every failing ACT4 test has a
 known cause that is not a defect of the core's architecture; see
-[Verification](verification.md). Linux 7.1 boots through OpenSBI on one, two and four harts on the AIA
+[Verification](verification.md). Linux 7.3 boots through OpenSBI on one, two and four harts on the AIA
 interrupt controllers, also with DMA through the IOMMU, and a guest Linux boots
 under the bundled hypervisor, taking its interrupts from a guest interrupt file. Eight harts are a declared configuration that has not been
 verified on the current core.
