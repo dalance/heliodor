@@ -47,12 +47,15 @@ LUTs, 151,000 flip-flops, 64 block RAM tiles, 33 URAMs and 124 DSP blocks, and
 flip-flops.
 These figures change as the design changes; use them as an order of magnitude.
 
-## ASIC (IHP SG13G2) {#asic}
+## ASIC {#asic}
 
-The scripts in `synth/orfs/` take one core from RTL to GDS on IHP SG13G2, an
-open 130 nm process, with [OpenROAD-flow-scripts](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts)
+The scripts in `synth/orfs/` take one core from RTL to GDS with
+[OpenROAD-flow-scripts](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts)
 (ORFS). The core is the same top as the Vivado `core_w2` and `core_w4` targets:
-the functional ports only, without the L2.
+the functional ports only, without the L2. The flow supports two platforms, each
+with its settings in `synth/orfs/<platform>/`: IHP SG13G2, an open 130 nm
+process and the default, and ASAP7, a predictive 7 nm process.
+`HELIODOR_PLATFORM=asap7` before `run.sh`, `eco.sh` or `images.sh` selects ASAP7.
 
 ```bash
 veryl build
@@ -62,7 +65,7 @@ NUM_CORES=4 synth/orfs/run.sh core_w2 finish   # synthesis through GDS on four t
 
 ORFS runs from its Docker image (`openroad/orfs:latest`, or `ORFS_IMAGE`).
 `run.sh` stages the sources, the macros and the flow configuration under
-`$HELIODOR_ORFS_DIR/<target>` (default `synth/orfs/ihp-sg13g2/out`), which the
+`$HELIODOR_ORFS_DIR/<target>` (default `synth/orfs/<platform>/out`), which the
 container must be able to mount, and leaves the ORFS results, logs and reports
 under `work/` there. The make targets after the design target are ORFS stages
 (`synth`, `floorplan`, `place`, `cts`, `route`, `finish`); a later stage reruns
@@ -70,42 +73,22 @@ only what is out of date.
 
 ### Memories
 
-`fetch_sram.sh` downloads the dual-port SRAM macros of the IHP open PDK (256, 512
-and 1024 rows of 32 bits), which ORFS does not ship. `synth/orfs/rtl/` replaces
-`sram_1r1w` and `sram_1r1w_wm` with modules of the same names and ports built on
-them: a wide or deep array becomes a grid of macros, and a narrow one packs
+`synth/orfs/rtl/` replaces `sram_1r1w` and `sram_1r1w_wm` with modules of the
+same names and ports built on dual-port macros of 256, 512 and 1024 rows of 32
+bits: a wide or deep array becomes a grid of macros, and a narrow one packs
 several rows into one macro row. `synth/orfs/test/tb_sram_1r1w.sv` runs these
-modules in lockstep with the generated ones on random traffic.
-
-### Floorplan
-
-![Floorplan of the 2-wide core](img/floorplan.svg)
-
-The macros are placed by hand along the core edges, each with its pin edge
-facing the logic: the I-cache arrays at the top, the instruction-side
-second-level TLB (I-STLB) and the BTB on the left, the direction predictor at
-the bottom, and the data-side one (D-STLB) and the D-cache data on the
-right. Each group takes as few rows or columns as fit its edge. The gaps
-between macros are wide enough for a power stripe, so the standard cell rows
-in them are powered. The figure colors each tile of the core by the unit with the
-most cell area in it, with the colors of the [block diagram](architecture.md);
-the paler a tile, the fewer cells it holds.
-
-The flow configuration in `synth/orfs/ihp-sg13g2/platform.mk` keeps the design routable
-rather than small:
-
-- The core is sized for 55% utilization, and the placer spreads the cells to a
-  density of 0.65.
-- Routing goes up to TopMetal1, the only vertical layer that crosses the
-  macros freely.
-- The clock period is 20 ns (`HELIODOR_CLOCK_PERIOD`).
+modules in lockstep with the generated ones on random traffic. Each platform
+maps one macro in its `ram2p.sv`. On IHP SG13G2 they are the SRAM macros of the
+IHP open PDK, which ORFS does not ship and `fetch_sram.sh` downloads. ASAP7 has
+no SRAM macros: `asap7/fakeram.py` generates their views with FakeRAM2.0, so the
+timing through them is an estimate.
 
 ### Post-route ECO
 
 The flow repairs hold after clock tree synthesis and global routing, on
 parasitics estimated from the placement and the global routes. On the
-parasitics extracted from the detailed routing, endpoints of the 2-wide core
-still miss hold, most of them at the data inputs of the SRAM macros. `eco.sh`
+parasitics extracted from the detailed routing, endpoints of the 2-wide core on
+IHP SG13G2 still miss hold, most of them at the data inputs of the SRAM macros. `eco.sh`
 repairs them on the routed design and routes only what the repair changes:
 
 ```bash
@@ -141,13 +124,37 @@ and stops with DRT-1010.
 
 Antenna repair then alternates with detailed routing, up to four times, and
 `eco.sh` runs the fill, report and GDS stages again on the result. The routed
-design before the first ECO is kept as `5_2_route_pre_eco.odb`. For the 2-wide
-core the ECO inserts 2,499 hold buffers and 187 diodes and ends with no
-detailed routing violations. Four hold endpoints at SRAM data inputs miss by up
-to 0.09 ns on the parasitics extracted after it, and two nets in the I-cache
-array keep an antenna violation on Metal3.
+design before the first ECO is kept as `5_2_route_pre_eco.odb`.
 
-### Results
+### IHP SG13G2 {#ihp-sg13g2}
+
+The default platform. This section shows its floorplan and flow settings, and
+the results for the 2-wide core.
+
+#### Floorplan
+
+![Floorplan of the 2-wide core](img/floorplan.svg)
+
+The macros are placed by hand along the core edges, each with its pin edge
+facing the logic: the I-cache arrays at the top, the instruction-side
+second-level TLB (I-STLB) and the BTB on the left, the direction predictor at
+the bottom, and the data-side one (D-STLB) and the D-cache data on the
+right. Each group takes as few rows or columns as fit its edge. The gaps
+between macros are wide enough for a power stripe, so the standard cell rows
+in them are powered. The figure colors each tile of the core by the unit with the
+most cell area in it, with the colors of the [block diagram](architecture.md);
+the paler a tile, the fewer cells it holds.
+
+The flow configuration in `synth/orfs/ihp-sg13g2/platform.mk` keeps the design routable
+rather than small:
+
+- The core is sized for 55% utilization, and the placer spreads the cells to a
+  density of 0.65.
+- Routing goes up to TopMetal1, the only vertical layer that crosses the
+  macros freely.
+- The clock period is 20 ns (`HELIODOR_CLOCK_PERIOD`).
+
+#### Results
 
 For the 2-wide core:
 
@@ -166,11 +173,18 @@ For the 2-wide core:
 The worst paths end at the output ports. Without the L2 in the block, the
 memory ports cross the die, and the constraints give the logic outside the
 block 20% of the period at each port; the register-to-register paths measure
-the core itself. The run takes about 42 hours on four threads: about 19 hours in the
-timing repair after global routing and 12 in detailed routing. The ECO adds
-about 6 hours, and the final report after it 3. Timing does not close at 20
-ns, and slew and capacitance violations remain. These figures change as the design changes; use them as an order
-of magnitude.
+the core itself.
+
+The ECO inserts 2,499 hold buffers and 187 diodes and ends with no detailed
+routing violations. Four hold endpoints at SRAM data inputs miss by up to 0.09 ns
+on the parasitics extracted after it, and two nets in the I-cache array keep an
+antenna violation on Metal3.
+
+The run takes about 42 hours on four threads: about 19 hours in the timing
+repair after global routing and 12 in detailed routing. The ECO adds about 6
+hours, and the final report after it 3. Timing does not close at 20 ns, and slew
+and capacitance violations remain. These figures change as the design changes;
+use them as an order of magnitude.
 
 ![Layout of the 2-wide core](img/layout.png)
 
@@ -193,12 +207,8 @@ load the layer properties `platforms/ihp-sg13g2/sg13g2.lyp` of ORFS (File, Load
 Layer Properties). `synth/orfs/images.sh <target>` redraws the floorplan and
 these figures from a finished run.
 
-### ASAP7
+### ASAP7 {#asap7}
 
-`HELIODOR_PLATFORM=asap7` before `run.sh`, `eco.sh` or `images.sh` runs the same
-flow on ASAP7, a predictive 7 nm process, with its settings in
-`synth/orfs/asap7/`. ASAP7 has no SRAM macros: `asap7/fakeram.py` generates
-their views with FakeRAM2.0, so the timing through them is an estimate. On an
-earlier version of the design, the 2-wide core fits a die of 0.84 mm × 0.84 mm
-at 46% utilization and meets a clock period of 6.5 ns, about 155 MHz, with 21
+On an earlier version of the design, the 2-wide core fits a die of 0.84 mm ×
+0.84 mm at 46% utilization and meets a clock period of 6.5 ns, about 155 MHz, with 21
 detailed routing violations left before the ECO.
