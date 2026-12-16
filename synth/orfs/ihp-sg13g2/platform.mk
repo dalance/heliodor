@@ -5,7 +5,7 @@ export ADDITIONAL_SLOW_LIBS += $(wildcard $(MACROS)/lib/*_slow_*.lib)
 export ADDITIONAL_FAST_LIBS += $(wildcard $(MACROS)/lib/*_fast_*.lib)
 
 # ns
-export HELIODOR_CLOCK_PERIOD = 30.0
+export HELIODOR_CLOCK_PERIOD = 20.0
 
 export GLOBAL_CONNECT_TCL = $(HELIODOR_STAGE)/global_connect.tcl
 export PDN_TCL            = $(HELIODOR_STAGE)/pdn.tcl
@@ -17,8 +17,8 @@ export FASTROUTE_TCL     = $(HELIODOR_STAGE)/fastroute.tcl
 # Metal4; the detailed router resolves them.
 export GLOBAL_ROUTE_ARGS = -congestion_report_iter_step 5 -verbose -allow_congestion
 
-export CORE_UTILIZATION    = 45
-export PLACE_DENSITY       = 0.55
+export CORE_UTILIZATION    = 55
+export PLACE_DENSITY       = 0.65
 export PRE_MACRO_PLACE_TCL = $(HELIODOR_STAGE)/macro_halo.tcl
 # The macros are placed by hand; the halo (um, x y) keeps cells off them.
 # All signal pins sit on one long side, so the vertical halo sets the channel

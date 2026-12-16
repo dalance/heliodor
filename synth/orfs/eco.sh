@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Post-route ECO of a core that synth/orfs/run.sh has routed: hold and antenna
-# repair on the routed design (eco.tcl), then fill and GDS from the result.
+# Post-route ECO of a core that synth/orfs/run.sh has routed: parasitics of the
+# routed design (eco_rcx.tcl), hold and antenna repair on it (eco.tcl), then
+# fill and GDS from the result.
 #
 #   [HELIODOR_PLATFORM=asap7] synth/orfs/eco.sh <target>
 #
@@ -26,7 +27,7 @@ results=$stage/work/results/$platform/heliodor_$target/base
 [ -f "$results/5_2_route.odb" ] || { echo "route $target with run.sh first" >&2; exit 2; }
 rm -rf "$stage/eco"
 mkdir -p "$stage/eco"
-cp -p "$here/eco.tcl" "$stage/"
+cp -p "$here/eco_rcx.tcl" "$here/eco.tcl" "$stage/"
 flow=$(git -C "$root" rev-parse --short=12 HEAD)
 git -C "$root" diff --quiet HEAD -- synth/orfs || flow+="+dirty"
 printf '%s eco flow=%s\n' "$(date '+%F %T')" "$flow" >> "$stage/revisions.log"
@@ -40,6 +41,7 @@ orfs() {
                  HELIODOR_TARGET=$target HELIODOR_W4=$w4 $*"
 }
 
+orfs run RUN_SCRIPT="$stage/eco_rcx.tcl"
 orfs run RUN_SCRIPT="$stage/eco.tcl"
 [ -f "$results/5_2_route_pre_eco.odb" ] || mv "$results/5_2_route.odb" "$results/5_2_route_pre_eco.odb"
 cp -p "$stage/eco/5_2_route.odb" "$results/5_2_route.odb"

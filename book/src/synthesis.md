@@ -94,27 +94,26 @@ the paler a tile, the fewer cells it holds.
 The flow configuration in `synth/orfs/ihp-sg13g2/platform.mk` keeps the design routable
 rather than small:
 
-- The core is sized for 45% utilization, and the placer spreads the cells to a
-  density of 0.55.
+- The core is sized for 55% utilization, and the placer spreads the cells to a
+  density of 0.65.
 - Routing goes up to TopMetal1, the only vertical layer that crosses the
   macros freely.
-- The clock period is 30 ns (`constraint.sdc`).
+- The clock period is 20 ns (`HELIODOR_CLOCK_PERIOD`).
 
 ### Post-route ECO
 
 The flow repairs hold after clock tree synthesis and global routing, on
 parasitics estimated from the placement and the global routes. On the
-parasitics extracted from the detailed routing, 732 endpoints of the 2-wide core
-still miss hold by up to 1.7 ns, all but ten of them at the data inputs of the
-SRAM macros. `eco.sh` repairs them on the routed design and routes only what
-the repair changes:
+parasitics extracted from the detailed routing, endpoints of the 2-wide core
+still miss hold, most of them at the data inputs of the SRAM macros. `eco.sh`
+repairs them on the routed design and routes only what the repair changes:
 
 ```bash
 NUM_CORES=4 synth/orfs/eco.sh core_w2   # after run.sh core_w2 finish
 ```
 
-`eco.tcl`, which it runs, extracts the parasitics of the routed design and
-repairs hold on them with a margin of 0.1 ns. The routed cells stay fixed while
+It extracts the parasitics of the routed design with `eco_rcx.tcl`, and
+`eco.tcl` repairs hold on them with a margin of 0.1 ns. The routed cells stay fixed while
 the detailed placer places the new buffers in the gaps between them. The global
 router runs in incremental mode around the repair and routes only the nets the
 repair changed, and the detailed router routes only the nets without wires and
@@ -135,11 +134,18 @@ drops a via on it inside a pin, the worker across the boundary takes the pin
 and finds no access point for it. The script routes those few nets again from
 their guides, which a router without the bug does not need.
 
-Antenna repair then alternates with detailed routing until no violation
-remains, and `eco.sh` runs the fill, report and GDS stages again on the result.
-The routed design before the first ECO is kept as `5_2_route_pre_eco.odb`.
-For the 2-wide core the ECO inserts 1,729 hold buffers and 80 diodes and ends
-with no hold, antenna or detailed routing violations.
+The extraction runs in a process of its own for another bug of that router.
+The extractor rewrites the wires of the nets it orders, and the router reads a
+point with an extension after a turn as the end of a non-orthogonal segment
+and stops with DRT-1010.
+
+Antenna repair then alternates with detailed routing, up to four times, and
+`eco.sh` runs the fill, report and GDS stages again on the result. The routed
+design before the first ECO is kept as `5_2_route_pre_eco.odb`. For the 2-wide
+core the ECO inserts 2,499 hold buffers and 187 diodes and ends with no
+detailed routing violations. Four hold endpoints at SRAM data inputs miss by up
+to 0.09 ns on the parasitics extracted after it, and two nets in the I-cache
+array keep an antenna violation on Metal3.
 
 ### Results
 
@@ -147,19 +153,23 @@ For the 2-wide core:
 
 | | |
 |---|---|
-| Die | 11.0 mm × 11.0 mm |
-| Standard cell area | 34.7 mm² |
+| Die | 10.0 mm × 10.0 mm |
+| Standard cell area | 35.3 mm² |
 | SRAM macro area | 15.9 mm² (139 macros) |
-| Utilization | 42% |
-| Minimum clock period | 33.1 ns (setup slack −3.1 ns at 30 ns) |
-| Power | 1.14 W (OpenROAD estimate) |
-| Worst IR drop | 16 mV (1.4%) |
+| Utilization | 52% |
+| Minimum clock period | 31.3 ns (setup slack −11.3 ns at 20 ns) |
+| Minimum clock period, register to register | 25.7 ns (setup slack −5.7 ns) |
+| Power | 1.71 W (OpenROAD estimate) |
+| Worst IR drop | 22 mV (1.8%) |
 | Detailed routing violations | 0 |
 
-The run takes about 38 hours on four threads: about 15 hours in the timing
-repair after global routing and 8 in detailed routing. The ECO adds about 5
-hours, and the final report after it 3. Timing does not close at 30 ns, and
-slew and capacitance violations remain. These figures change as the design changes; use them as an order
+The worst paths end at the output ports. Without the L2 in the block, the
+memory ports cross the die, and the constraints give the logic outside the
+block 20% of the period at each port; the register-to-register paths measure
+the core itself. The run takes about 42 hours on four threads: about 19 hours in the
+timing repair after global routing and 12 in detailed routing. The ECO adds
+about 6 hours, and the final report after it 3. Timing does not close at 20
+ns, and slew and capacitance violations remain. These figures change as the design changes; use them as an order
 of magnitude.
 
 ![Layout of the 2-wide core](img/layout.png)
@@ -180,5 +190,15 @@ yellow, without the filler and decap cells.
 The GDS is `work/results/ihp-sg13g2/heliodor_<target>/base/6_final.gds` in the
 staging directory. To view it, open it in [KLayout](https://www.klayout.de/) and
 load the layer properties `platforms/ihp-sg13g2/sg13g2.lyp` of ORFS (File, Load
-Layer Properties). `synth/orfs/ihp-sg13g2/images.sh <target>` redraws the
-floorplan and these figures from a finished run.
+Layer Properties). `synth/orfs/images.sh <target>` redraws the floorplan and
+these figures from a finished run.
+
+### ASAP7
+
+`HELIODOR_PLATFORM=asap7` before `run.sh`, `eco.sh` or `images.sh` runs the same
+flow on ASAP7, a predictive 7 nm process, with its settings in
+`synth/orfs/asap7/`. ASAP7 has no SRAM macros: `asap7/fakeram.py` generates
+their views with FakeRAM2.0, so the timing through them is an estimate. On an
+earlier version of the design, the 2-wide core fits a die of 0.84 mm × 0.84 mm
+at 46% utilization and meets a clock period of 6.5 ns, about 155 MHz, with 21
+detailed routing violations left before the ECO.

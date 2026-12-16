@@ -7,9 +7,6 @@ set_propagated_clock [all_clocks]
 set eco $::env(HELIODOR_STAGE)/eco
 set block [ord::get_db_block]
 
-set_extraction_rules_file $::env(RCX_RULES)
-extract_parasitics
-write_spef $eco/pre.spef
 read_spef $eco/pre.spef
 
 # The routed cells stay where they are; only the new buffers are placed.

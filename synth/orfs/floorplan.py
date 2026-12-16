@@ -1,11 +1,12 @@
 # Draw the floorplan of a finished run from the dump of floorplan.tcl:
-#   python3 synth/orfs/ihp-sg13g2/floorplan.py <dump> book/src/img
+#   python3 synth/orfs/floorplan.py <dump> book/src/img <images.json>
 # Each tile takes the color of the unit with the most cell area in it, at an
 # opacity that follows the cell density. The palette is the one of the book's
 # block diagrams (book/diagrams.py).
-import re, sys
+import json, re, sys
 
 DUMP, OUT = sys.argv[1], sys.argv[2]
+CONF = json.load(open(sys.argv[3]))
 
 C = {
     "front": "#4a7fc1",
@@ -35,13 +36,11 @@ L = {
     "en": dict(front="Front end", ren="Decode · rename · dispatch", exe="Schedule · execute",
                mem="Load / store · memory", cm="Commit", vu="Vector unit", sram="SRAM macro",
                ic="I-cache", btb="BTB", dir="Direction predictor", dc="D-cache data",
-               itlb="I-STLB", dtlb="D-STLB",
-               mm="1 mm"),
+               itlb="I-STLB", dtlb="D-STLB"),
     "ja": dict(front="フロントエンド", ren="デコード · リネーム · ディスパッチ", exe="スケジュール · 実行",
                mem="ロード / ストア · メモリ", cm="コミット", vu="ベクトルユニット", sram="SRAM マクロ",
                ic="I-cache", btb="BTB", dir="方向予測器", dc="D-cache データ",
-               itlb="I-STLB", dtlb="D-STLB",
-               mm="1 mm"),
+               itlb="I-STLB", dtlb="D-STLB"),
 }
 
 STYLE = """<style>
@@ -120,8 +119,8 @@ def draw(t):
             b += f'<text class="{c}" x="{cx:.1f}" y="{cy + 4:.1f}" text-anchor="middle"{rot}>{t[g]}</text>'
     # Scale bar and legend.
     lx = PAD + DIE + 30
-    b += f'<path d="M{lx},{PAD + 10} L{lx + 1000 * dbu * S},{PAD + 10}" stroke="#3e4c59" stroke-width="2"/>'
-    b += f'<text x="{lx}" y="{PAD + 30}">{t["mm"]}</text>'
+    b += f'<path d="M{lx},{PAD + 10} L{lx + CONF["scale_um"] * dbu * S},{PAD + 10}" stroke="#3e4c59" stroke-width="2"/>'
+    b += f'<text x="{lx}" y="{PAD + 30}">{CONF["scale_label"]}</text>'
     for i, k in enumerate(list(C) + ["sram"]):
         y = PAD + 60 + 26 * i
         fill = 'fill="#e4e7eb" stroke="#52606d" stroke-width="0.6"' if k == "sram" else f'fill="{C[k]}"'
@@ -133,4 +132,4 @@ def draw(t):
 
 for lang, t in L.items():
     sfx = "" if lang == "en" else ".ja"
-    open(f"{OUT}/floorplan{sfx}.svg", "w").write(draw(t))
+    open(f"{OUT}/floorplan{CONF['suffix']}{sfx}.svg", "w").write(draw(t))
